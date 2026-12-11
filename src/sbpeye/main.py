@@ -91,7 +91,14 @@ from .auth_routes import (
     router as auth_router,
     verify_auth_configuration,
 )
+from .api_tokens import (
+    bearer_path_allowed,
+    bearer_secret,
+    is_mcp_path,
+    resolve_request_token,
+)
 from . import laws_upload
+from .mcp_server import MCP_ROUTE, mcp_lifespan
 from .env import CIRCULAR_FILES_DIR, LAWS_ARCHIVE_DIR
 from .scraper.laws import download_law_file
 from .scraper.clean_html import clean_sbp_html, extract_sbp_text
@@ -403,6 +410,9 @@ async def _serving_lifespan(_app: FastAPI):
     # sbp.org.pk, and doing it inside the lifespan would hold the container short of
     # ready for as long as SBP takes to answer.
     _ecodata_stop.clear()
+    # The MCP session manager's task group lives exactly as long as the app.
+    mcp_context = mcp_lifespan()
+    await mcp_context.__aenter__()
     ecodata_thread = threading.Thread(
         target=_ecodata_refresh_loop, name="ecodata-refresh", daemon=True
     )
@@ -414,6 +424,7 @@ async def _serving_lifespan(_app: FastAPI):
         # not leave a scraper running against a database the next process owns.
         _ecodata_stop.set()
         ecodata_thread.join(timeout=5)
+        await mcp_context.__aexit__(None, None, None)
         if migration_console.console.worker and migration_console.console.worker.is_alive():
             # Keep the process lease until a clean shutdown finishes migration. A
             # forced container stop is recovered from its durable journal at boot.
@@ -436,6 +447,8 @@ app = FastAPI(
 # Keep routes flat in the application router. The FastAPI version used by this
 # project defers ``app.include_router`` behind an internal placeholder, which would
 # make literal-route shadow checks see the placeholder instead of the API routes.
+# First, ahead of the SPA's catch-all: `/mcp` is the MCP server (MCP_SERVER_PLAN.md).
+app.router.routes.insert(0, MCP_ROUTE)
 app.router.routes.extend(admin_router.routes)
 app.router.routes.extend(migration_router.routes)
 app.router.routes.extend(debug_router.routes)
@@ -527,6 +540,35 @@ async def require_authentication(request: Request, call_next):
     """
     if is_public_path(request.url.path):
         return await call_next(request)
+
+    # A bearer token (`api_tokens`, MCP_SERVER_PLAN.md §4) stands in for the cookie, but
+    # only on the MCP endpoint and the file routes `get_file` links to. Checked before the
+    # cookie so a request carrying both is judged as the token it presents.
+    path = request.url.path
+    authorization = request.headers.get("authorization")
+    if bearer_secret(authorization) is not None:
+        identity = await run_in_threadpool(resolve_request_token, authorization)
+        if identity is None:
+            return JSONResponse(
+                {"error": "Invalid or revoked token."},
+                status_code=401,
+                headers={"WWW-Authenticate": 'Bearer error="invalid_token"'},
+            )
+        if not bearer_path_allowed(path):
+            return JSONResponse(
+                {"error": "This token grants read access to the MCP server and its files only."},
+                status_code=403,
+            )
+        request.state.user = identity.user
+        request.state.api_token = identity
+        return await call_next(request)
+    if is_mcp_path(path):
+        # No cookie fallback: every MCP call is attributable to a token in the audit log.
+        return JSONResponse(
+            {"error": "The MCP server needs an API token: Authorization: Bearer <token>."},
+            status_code=401,
+            headers={"WWW-Authenticate": "Bearer"},
+        )
 
     # Off the event loop, because `resolve_request_user` opens a session and queries the
     # user table — and unlike a route, this runs on *every* authenticated request. A

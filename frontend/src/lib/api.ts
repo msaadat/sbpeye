@@ -897,6 +897,65 @@ export async function deleteUser(id: string): Promise<void> {
   })
 }
 
+/* ------------------------------------------------------------------ API tokens (MCP)
+ *
+ * Bearer tokens for the MCP server at /mcp (docs/MCP_SERVER_PLAN.md §4). The secret is
+ * returned once, by `createApiToken`, and never again.
+ */
+
+export interface ApiToken {
+  id: string
+  name: string
+  prefix: string
+  user_id: string
+  user_email: string | null
+  scopes: string[]
+  created_at: string | null
+  last_used_at: string | null
+  revoked_at: string | null
+}
+
+export async function listApiTokens(): Promise<ApiToken[]> {
+  const result = await requestJson<{ items: ApiToken[] }>('/admin/tokens')
+  return result.items
+}
+
+export async function createApiToken(payload: {
+  name: string
+  user_id?: string
+}): Promise<ApiToken & { secret: string }> {
+  return requestJson<ApiToken & { secret: string }>('/admin/tokens', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function revokeApiToken(id: string): Promise<ApiToken> {
+  return requestJson<ApiToken>(`/admin/tokens/${encodeURIComponent(id)}/revoke`, {
+    method: 'POST',
+  })
+}
+
+export interface McpToolCall {
+  id: number
+  token_id: string | null
+  session_id: string | null
+  tool: string
+  arguments: Record<string, unknown>
+  result_chars: number | null
+  max_chars_used: number | null
+  truncated: boolean
+  latency_ms: number | null
+  error: string | null
+  created_at: string | null
+}
+
+export async function listMcpCalls(limit = 50): Promise<McpToolCall[]> {
+  const result = await requestJson<{ items: McpToolCall[] }>(`/admin/mcp/calls?limit=${limit}`)
+  return result.items
+}
+
 /* ------------------------------------------------------------------ admin console
  *
  * Operator status, and the two corpus writes the console can trigger.

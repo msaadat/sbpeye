@@ -44,7 +44,10 @@ SBPEye/
 │   ├── models.py                   # SQLAlchemy models (Circular, ChatSession, Settings, etc.)
 │   ├── database.py                 # DB engine, session factory, ChromaDB client, migrations
 │   ├── search.py                   # Hybrid search engine (SQLite FTS5 + ChromaDB + RRF)
-│   ├── ai.py                       # AI client module (LM Studio, OpenAI, Google Gemini)
+│   ├── ai.py                       # AI client module (LM Studio, OpenAI, Google Gemini); CorpusTools base class
+│   ├── corpus_tools.py             # Provider-free corpus reads for MCP: CorpusSession, analysis, relationships, files
+│   ├── mcp_server.py               # MCP server mounted at /mcp (read-only tools, audit, rate limits)
+│   ├── api_tokens.py               # Bearer tokens for /mcp and the file routes it links to
 │   ├── api/
 │   │   ├── __init__.py
 │   │   └── serializers.py          # Pure payload/serialization + workspace/settings helpers
@@ -72,6 +75,8 @@ SBPEye/
 - **RegDocument** (`reg_documents`): a law/regulation/guideline from SBP's `/laws-regulations` listing. `id` (UUID5 from normalized title), `normalized_title` (identity basis, version suffixes stripped), `doc_type` (law/regulation/guideline/gazette/licensing), `parent_id` (self-referencing — FE Manual chapters and appendices), `part_label`/`part_order`, `circular_id` (set when the listing row is really an indexed circular), `is_external`, `delisted_at` (rows are never deleted). See `docs/LAWS_REGULATIONS_PLAN.md`
 - **RegDocumentVersion** (`reg_document_versions`): one captured state per `content_hash` — SBP replaces PDFs in place and keeps no history, so hashes are the only change detector and every fetched file is archived immutably under `attachments/laws/<document_id>/`. `is_current` is decided per document per sync from `effective_from` (parallel editions), not by recency; `source` is live/wayback
 - **RegDocumentLink** (`reg_document_links`): circular ↔ regulation edge; `link_type` (amends/annexure_of/references/implements/listing), `detected_via` (url_scan/ai/listing), `confidence`
+- **ApiToken** (`api_tokens`, app DB): bearer token for the MCP server — `token_hash` (SHA-256; the secret is shown once), `prefix`, `user_id`, `scopes`, `last_used_at`, `revoked_at` (revocation is a timestamp, never a delete)
+- **McpToolCall** (`mcp_tool_calls`, debug DB): one audited MCP tool call — token, session, tool, arguments, result size, `max_chars_used`, `truncated`, latency, error
 - **ChatSession** (`chat_sessions`): `id` (UUID), `title`, `created_at`
 - **ChatMessage** (`chat_messages`): `id` (UUID), `session_id`, `role`, `content`, `circular_ids` (JSON), `created_at`
 - **EcoDataSeries**, **EcoDataEntry**, **EcoDataCache**, **SyncStatus** — unchanged
@@ -189,6 +194,33 @@ behind the same admin gate as research steps. **Only `_CHAT_VISIBLE_CHECKS` (mai
 chat: supersession is turned off there** (stored and traced, not shown). Pinned by
 `tests/test_answer_checks.py`.
 
+## MCP server (`mcp_server.py`, `corpus_tools.py`)
+
+Read-only access to the corpus for another project's agent, at `/mcp` (Streamable HTTP, JSON
+responses, stateful). Plan and as-built notes: `docs/MCP_SERVER_PLAN.md`. Pinned by
+`tests/test_mcp_server.py`.
+
+- **Tools:** the chat's `search_corpus`, `open_document`, `list_documents` and (coverage-gated)
+  `query_regulatory_values`, plus `get_analysis`, `get_relationships`, `get_consolidation`,
+  `list_facets` and `get_file`. No tool calls a model, syncs or generates: missing analysis is
+  `not_generated`, a stale chain is served as `stale`. The chat loop is **not** exposed.
+- **The tool code is shared with chat.** `ai.CorpusTools` is the provider-free base class of
+  `AIClient` holding the retrieval tools and ledgers; `corpus_tools.CorpusSession` subclasses it
+  per MCP session (so the passage ledger spans the session, with `fresh: true` to bypass it).
+  Change a reader and both surfaces change. `CorpusTools` must never need an `AIConfig` or
+  provider — the MCP path has none.
+- **Budgets are the caller's.** Every text tool takes `max_chars` (2,000–120,000, default
+  20,000); `fit_to_budget` guarantees the JSON fits and names what it clipped.
+- **Ids are real.** Rows carry `{kind, id, label}` citations (the chat's handles exist for
+  model-written prose, not for tool arguments); tools accept an id, reference or title.
+- **Every circular row carries `status` and `amended_by`/`replaced_by`**, even though the chat
+  hides its supersession warning.
+- **Auth:** `/mcp` requires `Authorization: Bearer <token>` — a cookie is refused there. A
+  token reaches only `api_tokens.BEARER_PATHS` (`/mcp` and the three file routes); anything
+  else is 403. Tokens: `sbpeye tokens create|list|revoke` or Admin → Users. Limits:
+  `MCP_RATE_PER_MINUTE`, `MCP_MAX_CONCURRENT`, `MCP_INLINE_FILE_MAX_BYTES`; download links use
+  `SBPEYE_PUBLIC_URL` when set.
+
 ## CLI Commands
 
 ```bash
@@ -220,6 +252,11 @@ sbpeye laws tags                        # Taxonomy tags (drawn from the summary)
 sbpeye laws checklist                   # Cited obligations, page-anchored via Docling
 sbpeye laws entities                    # Structured regulatory values (CAR, MCR, limits)
 sbpeye laws relationships               # Type law↔law edges and the circulars acting on each law
+
+# API tokens for the MCP server at /mcp
+sbpeye tokens create --email you@example.com --name compliance-agent   # secret printed once
+sbpeye tokens list [--all]
+sbpeye tokens revoke <token_id>
 
 # Other commands
 sbpeye stats                        # Show DB statistics
@@ -273,6 +310,10 @@ sbpeye dry-run --dept bprd --year 2025  # Preview what would be scraped
 | GET | `/api/settings` | Get current AI settings |
 | POST | `/api/settings` | Save AI settings |
 | POST | `/api/settings/test` | Test AI connection |
+| GET/POST/DELETE | `/mcp` | MCP server (Streamable HTTP). Bearer token only |
+| GET | `/api/admin/tokens` | List API tokens (admin; never the secrets) |
+| POST | `/api/admin/tokens` | Issue a token. Body `{name, user_id?}`; the response carries the secret, once |
+| POST | `/api/admin/tokens/{id}/revoke` | Revoke a token |
 
 ### Admin console (`api/admin.py`)
 
@@ -293,6 +334,7 @@ re-indexing and generation remain CLI commands. The UI is `/admin`, whose tabs a
 | GET | `/api/admin/runs` | Sync runs (both corpora) and AI generation jobs, newest first |
 | GET | `/api/admin/environment` | Data root, database and file-tree sizes, and capability flags (docling, vector store, tracing) |
 | GET | `/api/admin/users` | User management (in `auth_routes.py`; shares the prefix) |
+| GET | `/api/admin/mcp/calls` | Recent MCP tool calls from the audit log. Query: `limit`, `token_id` |
 
 ## Running the Project
 

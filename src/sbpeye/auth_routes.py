@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import logging
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Body, Depends, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from sqlalchemy.orm import Session
 
@@ -491,3 +491,55 @@ __all__ = [
     "HTMLResponse",
     "RedirectResponse",
 ]
+
+
+# --------------------------------------------------------------------------- API tokens
+#
+# Tokens for the MCP server (docs/MCP_SERVER_PLAN.md §4). Here beside users, not in
+# `api/admin.py`: that module is read-only by contract, and issuing or revoking a token is
+# a write behind an explicit operator action.
+
+
+@router.get("/api/admin/tokens")
+def list_api_tokens(
+    _: User = Depends(require_admin), app_db: Session = Depends(get_app_db)
+):
+    from .api_tokens import list_tokens, token_payload
+
+    return {"items": [token_payload(row) for row in list_tokens(app_db)]}
+
+
+@router.post("/api/admin/tokens")
+def create_api_token(
+    data: dict = Body(default_factory=dict),
+    admin: User = Depends(require_admin),
+    app_db: Session = Depends(get_app_db),
+):
+    """Issue a token. The response carries the secret, the only time it is ever shown."""
+    from .api_tokens import create_token, token_payload
+
+    user_id = str(data.get("user_id") or admin.id)
+    owner = app_db.get(User, user_id)
+    if owner is None:
+        return JSONResponse({"error": "No such user."}, status_code=404)
+    try:
+        row, secret = create_token(app_db, owner, str(data.get("name") or ""))
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    logging.warning("%s issued API token %s (%s) for %s", admin.email, row.id, row.name, owner.email)
+    return {**token_payload(row), "secret": secret}
+
+
+@router.post("/api/admin/tokens/{token_id}/revoke")
+def revoke_api_token(
+    token_id: str,
+    admin: User = Depends(require_admin),
+    app_db: Session = Depends(get_app_db),
+):
+    from .api_tokens import revoke_token, token_payload
+
+    row = revoke_token(app_db, token_id)
+    if row is None:
+        return JSONResponse({"error": "No such token."}, status_code=404)
+    logging.warning("%s revoked API token %s (%s)", admin.email, row.id, row.name)
+    return token_payload(row)

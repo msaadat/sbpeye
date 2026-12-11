@@ -626,6 +626,29 @@ class LLMTraceEvent(DebugBase):
     elapsed_ms = Column(Integer, nullable=True)
 
 
+class McpToolCall(DebugBase):
+    """One MCP tool call, for the audit view (`docs/MCP_SERVER_PLAN.md` §5).
+
+    On ``DebugBase`` beside the LLM traces, so it shares their retention and never ships
+    with the corpus. Arguments are kept (query text included); file bytes never are.
+    """
+
+    __tablename__ = "mcp_tool_calls"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    token_id = Column(String, nullable=True, index=True)
+    user_id = Column(String, nullable=True, index=True)
+    session_id = Column(String, nullable=True, index=True)
+    tool = Column(String, nullable=False, index=True)
+    arguments_json = Column(Text, nullable=False, default="{}")
+    result_chars = Column(Integer, nullable=True)
+    max_chars_used = Column(Integer, nullable=True)
+    truncated = Column(Integer, nullable=False, default=0)
+    latency_ms = Column(Integer, nullable=True)
+    error = Column(Text, nullable=True)
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow, index=True)
+
+
 def upsert_settings(db, values: dict[str, str]) -> None:
     """Insert or update the given Settings key/value rows, then commit."""
     for key, value in values.items():
@@ -675,6 +698,32 @@ class User(AppBase):
     # Fernet ciphertext, never the key itself. See `auth.encrypt_secret` for what that
     # does and does not protect against.
     ai_api_key_encrypted = Column(Text, nullable=True)
+
+
+class ApiToken(AppBase):
+    """A bearer token an outside agent presents to the MCP server (`docs/MCP_SERVER_PLAN.md` §4).
+
+    Stored as a SHA-256 of the secret, never the secret: it is shown once, at creation.
+    SHA-256 rather than the password hasher because the secret is 256 random bits, not a
+    human choice, so there is nothing for a slow hash to protect, and it is looked up on
+    every request. Revocation is a timestamp, not a delete, so the audit log can still
+    name the token a call came from.
+    """
+
+    __tablename__ = "api_tokens"
+
+    id = Column(String, primary_key=True)
+    user_id = Column(String, ForeignKey("users.id"), nullable=False, index=True)
+    name = Column(String, nullable=False)
+    token_hash = Column(String, nullable=False, unique=True, index=True)
+    # The first characters of the secret, so an operator can tell tokens apart in a list.
+    prefix = Column(String, nullable=False)
+    scopes = Column(Text, nullable=False, default='["mcp:read"]')
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    last_used_at = Column(DateTime, nullable=True)
+    revoked_at = Column(DateTime, nullable=True)
+
+    user = relationship("User")
 
 
 class ChatSession(AppBase):

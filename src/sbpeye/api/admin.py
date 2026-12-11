@@ -894,3 +894,40 @@ def mirror_job(job_id: str, db: Session = Depends(get_db)):
 def mirror_job_attempts(job_id: str, page: int = Query(1, ge=1), per_page: int = Query(50, ge=1, le=100), db: Session = Depends(get_db)):
     _mirror_job(db, job_id)
     return mirror_reads.paginate(db.query(MirrorAttempt).filter_by(job_id=job_id).order_by(MirrorAttempt.started_at.desc(), MirrorAttempt.id), page, per_page)
+
+
+@router.get("/mcp/calls")
+def mcp_calls(
+    limit: int = Query(50, ge=1, le=500),
+    token_id: str | None = None,
+) -> dict:
+    """Recent MCP tool calls, newest first (docs/MCP_SERVER_PLAN.md §5). Reads only."""
+    from ..database import DebugSessionLocal
+    from ..models import McpToolCall
+
+    db = DebugSessionLocal()
+    try:
+        query = db.query(McpToolCall)
+        if token_id:
+            query = query.filter(McpToolCall.token_id == token_id)
+        rows = query.order_by(McpToolCall.id.desc()).limit(limit).all()
+        return {
+            "items": [
+                {
+                    "id": row.id,
+                    "token_id": row.token_id,
+                    "session_id": row.session_id,
+                    "tool": row.tool,
+                    "arguments": json.loads(row.arguments_json or "{}"),
+                    "result_chars": row.result_chars,
+                    "max_chars_used": row.max_chars_used,
+                    "truncated": bool(row.truncated),
+                    "latency_ms": row.latency_ms,
+                    "error": row.error,
+                    "created_at": row.created_at.isoformat() if row.created_at else None,
+                }
+                for row in rows
+            ]
+        }
+    finally:
+        db.close()

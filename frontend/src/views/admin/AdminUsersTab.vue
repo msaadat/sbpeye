@@ -17,6 +17,7 @@ import ToggleSwitch from 'primevue/toggleswitch'
 import { createUser, deleteUser, listUsers, type AdminUser } from '@/lib/api'
 import { useCurrentUser } from '@/lib/useCurrentUser'
 import { formatDate } from './adminFormat'
+import AdminTokensPanel from './AdminTokensPanel.vue'
 
 const toast = useToast()
 const { user: currentUser } = useCurrentUser()
@@ -183,6 +184,8 @@ onMounted(loadUsers)
         </form>
       </template>
     </Card>
+
+    <AdminTokensPanel />
   </div>
 </template>
 

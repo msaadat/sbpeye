@@ -2448,8 +2448,10 @@ laws_relationships = _laws_feature_command(
 
 from sbpeye.cli.inventory_cmd import inventory  # noqa: E402  (command registration)
 from sbpeye.cli.mirror import mirror
+from sbpeye.cli.tokens_cmd import tokens  # noqa: E402
 
 cli.add_command(inventory)
+cli.add_command(tokens)
 circulars.add_command(mirror)
 
 

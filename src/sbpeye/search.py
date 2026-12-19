@@ -4,7 +4,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime
 from functools import lru_cache
-from sqlalchemy import text
+from sqlalchemy import column, table, text
 from sqlalchemy.orm import Session, joinedload, selectinload
 
 from .models import (
@@ -1239,6 +1239,7 @@ def _result_sort_date(item) -> float:
 class SearchEngine:
     CANDIDATE_COUNT = 50           # candidates per retrieval method
     VECTOR_OVERFETCH = 5           # neighbours fetched per candidate — see _query_chunks
+    _CHROMA_IN_BATCH_SIZE = 500    # max IDs per Chroma `$in` metadata filter batch
     RRF_K = 60                     # RRF damping constant
     TITLE_MATCH_BONUS = 0.05       # per-word title overlap bonus
     DEPT_MATCH_BONUS = 0.02        # per-word department overlap bonus
@@ -1256,11 +1257,57 @@ class SearchEngine:
     # `_expand_attachment_evidence`.
     EVIDENCE_NEIGHBOURS = 1
 
-    def _fts_ranks(self, db: Session, expanded_tokens: list[str]) -> dict[str, int]:
+    @staticmethod
+    def _has_circular_filters(
+        *,
+        start_year: int | None = None,
+        end_year: int | None = None,
+        department: str | None = None,
+        tag: str | None = None,
+    ) -> bool:
+        return bool(
+            start_year
+            or end_year
+            or (department and department.strip())
+            or (tag and tag.strip())
+        )
+
+    def _eligible_circular_ids(
+        self,
+        db: Session,
+        *,
+        start_year: int | None = None,
+        end_year: int | None = None,
+        department: str | None = None,
+        tag: str | None = None,
+    ) -> set[str]:
+        """IDs of circulars matching the user-supplied scope predicates."""
+        q_obj = self._apply_circular_filters(
+            db.query(Circular.id),
+            start_year=start_year,
+            end_year=end_year,
+            department=department,
+            tag=tag,
+        )
+        return {row[0] for row in q_obj.all()}
+
+    def _fts_ranks(
+        self,
+        db: Session,
+        expanded_tokens: list[str],
+        *,
+        start_year: int | None = None,
+        end_year: int | None = None,
+        department: str | None = None,
+        tag: str | None = None,
+    ) -> dict[str, int]:
         """Rank circulars via the persistent FTS5 index for the expanded query.
 
         Returns ``{circular_id: rank}`` (rank 1 = best), the same shape the old
         in-memory BM25 arm produced, so RRF fusion downstream is unchanged.
+        When scope filters are supplied, they are joined onto `circulars` before
+        `ORDER BY` and `LIMIT` so in-scope matches are never displaced by
+        higher-scoring out-of-scope circulars.
         """
         ranks: dict[str, int] = {}
         terms = [t for t in expanded_tokens if t]
@@ -1276,15 +1323,40 @@ class SearchEngine:
         match_query = " OR ".join('"%s"' % t.replace('"', '""') for t in terms)
         order_by = _bm25_order_by("circulars_fts", FTS_WEIGHTS)
         try:
-            rows = db.execute(
-                text(
-                    "SELECT circular_id FROM circulars_fts "
-                    "WHERE circulars_fts MATCH :mq "
-                    f"ORDER BY {order_by} "
-                    "LIMIT :lim"
-                ),
-                {"mq": match_query, "lim": self.CANDIDATE_COUNT},
-            ).fetchall()
+            if self._has_circular_filters(
+                start_year=start_year,
+                end_year=end_year,
+                department=department,
+                tag=tag,
+            ):
+                fts_tbl = table("circulars_fts", column("circular_id"))
+                q_obj = (
+                    db.query(fts_tbl.c.circular_id)
+                    .join(Circular, Circular.id == fts_tbl.c.circular_id)
+                    .filter(text("circulars_fts MATCH :mq").bindparams(mq=match_query))
+                )
+                q_obj = self._apply_circular_filters(
+                    q_obj,
+                    start_year=start_year,
+                    end_year=end_year,
+                    department=department,
+                    tag=tag,
+                )
+                rows = (
+                    q_obj.order_by(text(order_by), Circular.id.asc())
+                    .limit(self.CANDIDATE_COUNT)
+                    .all()
+                )
+            else:
+                rows = db.execute(
+                    text(
+                        "SELECT circular_id FROM circulars_fts "
+                        "WHERE circulars_fts MATCH :mq "
+                        f"ORDER BY {order_by}, circular_id ASC "
+                        "LIMIT :lim"
+                    ),
+                    {"mq": match_query, "lim": self.CANDIDATE_COUNT},
+                ).fetchall()
         except Exception:
             logger.exception(
                 "FTS5 lexical search failed — falling back to vector/reference only"
@@ -1308,9 +1380,15 @@ class SearchEngine:
         from sqlalchemy import extract, or_
 
         if start_year:
-            q_obj = q_obj.filter(extract('year', Circular.date) >= start_year)
+            if 1 <= start_year <= 9998:
+                q_obj = q_obj.filter(Circular.date >= datetime(start_year, 1, 1))
+            else:
+                q_obj = q_obj.filter(extract('year', Circular.date) >= start_year)
         if end_year:
-            q_obj = q_obj.filter(extract('year', Circular.date) <= end_year)
+            if 1 <= end_year <= 9998:
+                q_obj = q_obj.filter(Circular.date < datetime(end_year + 1, 1, 1))
+            else:
+                q_obj = q_obj.filter(extract('year', Circular.date) <= end_year)
         if department and department.strip():
             dept = department.strip()
             q_obj = q_obj.filter(
@@ -1327,6 +1405,65 @@ class SearchEngine:
                 )
             )
         return q_obj
+
+    @staticmethod
+    def _slice_chroma_results(results: dict, indices: list[int]) -> dict:
+        """Rebuild a Chroma response keeping only `indices` in order."""
+        return {
+            field: [[results[field][0][i] for i in indices]]
+            for field in ("ids", "metadatas", "documents", "distances")
+            if results.get(field) and results[field]
+        }
+
+    def _query_chunks_batched(
+        self,
+        embeddings,
+        *,
+        where_base: dict | None,
+        id_field: str,
+        ids: list[str],
+        keep_chunk,
+        n_results: int,
+    ) -> dict:
+        """Query Chroma scoped to `ids` (in bounded `$in` batches) and merge by distance."""
+        if not ids:
+            return {"ids": [[]], "metadatas": [[]], "documents": [[]], "distances": [[]]}
+
+        merged: dict[str, tuple[float, int, str, dict, str]] = {}
+        order_counter = 0
+        for start in range(0, len(ids), self._CHROMA_IN_BATCH_SIZE):
+            batch = ids[start : start + self._CHROMA_IN_BATCH_SIZE]
+            id_clause = {id_field: {"$in": batch}}
+            where = {"$and": [where_base, id_clause]} if where_base else id_clause
+            res = collection.query(
+                query_embeddings=embeddings,
+                n_results=n_results,
+                where=where,
+                include=["metadatas", "documents", "distances"],
+            )
+            res_ids = res["ids"][0] if res.get("ids") and res["ids"] else []
+            res_metas = res["metadatas"][0] if res.get("metadatas") and res["metadatas"] else []
+            res_docs = res["documents"][0] if res.get("documents") and res["documents"] else []
+            res_dists = res["distances"][0] if res.get("distances") and res["distances"] else []
+            for i, chunk_id in enumerate(res_ids):
+                meta = res_metas[i] if i < len(res_metas) else {}
+                if not keep_chunk(meta or {}):
+                    continue
+                doc = res_docs[i] if i < len(res_docs) else ""
+                dist = res_dists[i] if i < len(res_dists) else None
+                sort_dist = float(dist) if dist is not None else float("inf")
+                existing = merged.get(chunk_id)
+                if existing is None or sort_dist < existing[0]:
+                    merged[chunk_id] = (sort_dist, order_counter, chunk_id, meta or {}, doc)
+                    order_counter += 1
+
+        ranked = sorted(merged.values(), key=lambda row: (row[0], row[1]))[:n_results]
+        return {
+            "ids": [[row[2] for row in ranked]],
+            "metadatas": [[row[3] for row in ranked]],
+            "documents": [[row[4] for row in ranked]],
+            "distances": [[None if row[0] == float("inf") else row[0] for row in ranked]],
+        }
 
     def _query_chunks(self, query: str, keep_chunk, where: dict) -> dict:
         """Nearest chunks matching `keep_chunk`, filtered in Python rather than by Chroma.
@@ -1400,7 +1537,7 @@ class SearchEngine:
         }
 
     def _vector_ranks(
-        self, query: str
+        self, query: str, *, eligible_ids: set[str] | None = None
     ) -> tuple[dict[str, int], dict[str, list[MatchEvidence]]]:
         """Rank circulars via Chroma. ``({circular_id: rank}, {circular_id: evidence})``.
 
@@ -1408,16 +1545,62 @@ class SearchEngine:
         themselves come back as evidence, so a result can quote the passage that
         actually matched instead of hunting for one afterwards. A vector-store
         failure degrades to an empty arm rather than taking the whole search down.
+
+        When `eligible_ids` is supplied (a filtered search), retrieval is scoped
+        to those circular IDs before the candidate cap is applied so in-scope
+        matches cannot be displaced by higher-scoring out-of-scope chunks.
         """
+        if eligible_ids is not None and not eligible_ids:
+            return {}, {}
+
         try:
             # Laws share the collection; without this filter their chunks would enter the
             # circular candidate set as ids that resolve to no circular, silently
             # displacing real hits. Every circular/attachment chunk carries doc_type.
-            results = self._query_chunks(
-                query,
-                lambda meta: meta.get("doc_type") in ("circular", "attachment"),
-                where={"doc_type": {"$in": ["circular", "attachment"]}},
-            )
+            if eligible_ids is None:
+                results = self._query_chunks(
+                    query,
+                    lambda meta: meta.get("doc_type") in ("circular", "attachment"),
+                    where={"doc_type": {"$in": ["circular", "attachment"]}},
+                )
+            else:
+                embeddings = embedding_backend.embed_queries([query])
+                keep_scoped = (
+                    lambda meta: meta.get("doc_type") in ("circular", "attachment")
+                    and meta.get("circular_id") in eligible_ids
+                )
+                if len(eligible_ids) <= self._CHROMA_IN_BATCH_SIZE:
+                    results = self._query_chunks_batched(
+                        embeddings,
+                        where_base={"doc_type": {"$in": ["circular", "attachment"]}},
+                        id_field="circular_id",
+                        ids=sorted(eligible_ids),
+                        keep_chunk=keep_scoped,
+                        n_results=self.CANDIDATE_COUNT,
+                    )
+                else:
+                    # Large scope (e.g. multi-decade year filter): try the fast
+                    # unfiltered over-fetch first and fall back to batched `$in`
+                    # queries only if the over-fetch comes up short.
+                    overfetch_n = self.CANDIDATE_COUNT * self.VECTOR_OVERFETCH
+                    raw = collection.query(
+                        query_embeddings=embeddings,
+                        n_results=overfetch_n,
+                        include=["metadatas", "documents", "distances"],
+                    )
+                    metas = raw["metadatas"][0] if raw.get("metadatas") and raw["metadatas"] else []
+                    keep = [i for i, meta in enumerate(metas) if keep_scoped(meta or {})]
+                    if len(keep) < self.CANDIDATE_COUNT and len(metas) >= overfetch_n:
+                        results = self._query_chunks_batched(
+                            embeddings,
+                            where_base={"doc_type": {"$in": ["circular", "attachment"]}},
+                            id_field="circular_id",
+                            ids=sorted(eligible_ids),
+                            keep_chunk=keep_scoped,
+                            n_results=self.CANDIDATE_COUNT,
+                        )
+                    else:
+                        results = self._slice_chroma_results(raw, keep[: self.CANDIDATE_COUNT])
         except Exception:
             logger.exception(
                 "ChromaDB vector search failed — falling back to BM25-only"
@@ -1498,8 +1681,18 @@ class SearchEngine:
                 MatchEvidence(**{**neighbour.__dict__, "is_neighbour": True})
             )
 
-    def _law_fts_ranks(self, db: Session, expanded_tokens: list[str]) -> dict[str, int]:
-        """Rank laws/regulations via the `laws_fts` index. ``{document_id: rank}``."""
+    def _law_fts_ranks(
+        self,
+        db: Session,
+        expanded_tokens: list[str],
+        *,
+        doc_type: str | None = None,
+    ) -> dict[str, int]:
+        """Rank laws/regulations via the `laws_fts` index. ``{document_id: rank}``.
+
+        Joins `reg_documents` before ordering and limiting so withdrawn documents
+        and out-of-scope `doc_type` rows never consume candidate slots.
+        """
         ranks: dict[str, int] = {}
         terms = [t for t in expanded_tokens if t]
         if not terms:
@@ -1509,15 +1702,20 @@ class SearchEngine:
         match_query = " OR ".join('"%s"' % t.replace('"', '""') for t in terms)
         order_by = _bm25_order_by("laws_fts", LAW_FTS_WEIGHTS)
         try:
-            rows = db.execute(
-                text(
-                    "SELECT document_id FROM laws_fts "
-                    "WHERE laws_fts MATCH :mq "
-                    f"ORDER BY {order_by} "
-                    "LIMIT :lim"
-                ),
-                {"mq": match_query, "lim": self.CANDIDATE_COUNT},
-            ).fetchall()
+            fts_tbl = table("laws_fts", column("document_id"))
+            q_obj = (
+                db.query(fts_tbl.c.document_id)
+                .join(RegDocument, RegDocument.id == fts_tbl.c.document_id)
+                .filter(RegDocument.delisted_at.is_(None))
+                .filter(text("laws_fts MATCH :mq").bindparams(mq=match_query))
+            )
+            if doc_type and doc_type.strip():
+                q_obj = q_obj.filter(RegDocument.doc_type == doc_type.strip())
+            rows = (
+                q_obj.order_by(text(order_by), RegDocument.id.asc())
+                .limit(self.CANDIDATE_COUNT)
+                .all()
+            )
         except Exception:
             logger.exception("laws_fts lexical search failed — vector arm only")
             return ranks
@@ -1526,35 +1724,129 @@ class SearchEngine:
             ranks[row[0]] = rank + 1
         return ranks
 
+    @staticmethod
+    def _valid_law_versions(
+        db: Session,
+        document_ids: Iterable[str] | None = None,
+        *,
+        doc_type: str | None = None,
+    ) -> dict[str, str]:
+        """Authoritative ``{document_id: current_version_id}`` from SQLite.
+
+        Only non-delisted documents (matching `doc_type`, if given) whose
+        `searchable_law_version()` is non-manifest and has non-empty text are
+        eligible to supply semantic hits or passages.
+        """
+        q_obj = (
+            db.query(RegDocument)
+            .options(selectinload(RegDocument.versions))
+            .filter(RegDocument.delisted_at.is_(None))
+        )
+        if document_ids is not None:
+            ids_list = list(document_ids)
+            if not ids_list:
+                return {}
+            q_obj = q_obj.filter(RegDocument.id.in_(ids_list))
+        if doc_type and doc_type.strip():
+            q_obj = q_obj.filter(RegDocument.doc_type == doc_type.strip())
+        valid: dict[str, str] = {}
+        for document in q_obj.all():
+            version = searchable_law_version(document)
+            if version is not None and (version.content_text or "").strip():
+                valid[document.id] = version.id
+        return valid
+
+    @staticmethod
+    def _is_valid_law_chunk(meta: dict, valid_versions: dict[str, str]) -> bool:
+        if not isinstance(meta, dict):
+            return False
+        doc_kind = meta.get("doc_type")
+        kind = meta.get("kind")
+        if (doc_kind and doc_kind != "law") or (kind and kind != "law"):
+            return False
+        doc_id = meta.get("document_id")
+        version_id = meta.get("version_id")
+        if not doc_id or not version_id:
+            return False
+        return valid_versions.get(doc_id) == version_id
+
     def _law_vector_ranks(
-        self, query: str
+        self,
+        query: str,
+        db: Session | None = None,
+        *,
+        doc_type: str | None = None,
     ) -> tuple[dict[str, int], dict[str, list[MatchEvidence]]]:
-        """Rank laws via Chroma, restricted to law chunks.
+        """Rank laws via Chroma, restricted to validated current-edition law chunks.
 
         Returns ``({document_id: rank}, {document_id: [MatchEvidence, …]})``.
 
-        Keeps the metadata pre-filter that `_vector_ranks` was able to drop, because here
-        the trade runs the other way. Laws are 8,169 of 44,395 chunks, so they are sparse
-        in any unfiltered neighbourhood and the over-fetch starves: across five law
-        queries the top 150 held as few as 4 law chunks against the 50 this arm needs.
-        Buying the margin back costs more than the filter does — measured, worst of five:
-
-            where={"kind": "law"}, n=50   20.5 ms   yields 50   (this)
-            no filter, n=150              4.6 ms    yields 4    starved
-            no filter, n=500              16.7 ms   yields 11   starved
-            no filter, n=1000             33.4 ms   yields 56   barely enough, slower
-
-        Cheaper than the circular arm's old filter (60.1 ms) because `$eq` over a small
-        subset is not the same query as `$in` over a large one. Separate collections would
-        make this 1.9 ms and delete the whole trade-off.
+        Every returned chunk is verified against SQLite's authoritative edition in
+        force before scoring, evidence caps, or snippet selection. Chunks with
+        missing/mismatched `version_id`, delisted documents, missing current text,
+        or manifest versions are rejected; if invalid hits displaced valid ones,
+        the candidate pool is refilled against the authoritative current versions.
         """
         try:
-            results = collection.query(
-                query_embeddings=embedding_backend.embed_queries([query]),
-                n_results=self.CANDIDATE_COUNT,
-                where={"kind": "law"},
-                include=["metadatas", "documents", "distances"],
-            )
+            embeddings = embedding_backend.embed_queries([query])
+            if db is None:
+                results = collection.query(
+                    query_embeddings=embeddings,
+                    n_results=self.CANDIDATE_COUNT,
+                    where={"kind": "law"},
+                    include=["metadatas", "documents", "distances"],
+                )
+            elif doc_type and doc_type.strip():
+                valid_versions = self._valid_law_versions(db, doc_type=doc_type)
+                if not valid_versions:
+                    return {}, {}
+                results = self._query_chunks_batched(
+                    embeddings,
+                    where_base={"kind": "law"},
+                    id_field="version_id",
+                    ids=sorted(valid_versions.values()),
+                    keep_chunk=lambda meta: self._is_valid_law_chunk(meta, valid_versions),
+                    n_results=self.CANDIDATE_COUNT,
+                )
+            else:
+                raw = collection.query(
+                    query_embeddings=embeddings,
+                    n_results=self.CANDIDATE_COUNT,
+                    where={"kind": "law"},
+                    include=["metadatas", "documents", "distances"],
+                )
+                metas = raw["metadatas"][0] if raw.get("metadatas") and raw["metadatas"] else []
+                doc_ids = {
+                    meta.get("document_id")
+                    for meta in metas
+                    if isinstance(meta, dict) and meta.get("document_id")
+                }
+                if not doc_ids:
+                    return {}, {}
+                valid_versions = self._valid_law_versions(db, doc_ids)
+                keep = [
+                    i
+                    for i, meta in enumerate(metas)
+                    if self._is_valid_law_chunk(meta or {}, valid_versions)
+                ]
+                if len(keep) < self.CANDIDATE_COUNT and len(metas) >= self.CANDIDATE_COUNT:
+                    # Invalid hits (orphan/superseded/delisted/manifest) filled part or all
+                    # of the initial top-N; refill directly from authoritative in-force
+                    # versions so valid documents are not displaced.
+                    all_valid = self._valid_law_versions(db)
+                    if all_valid:
+                        results = self._query_chunks_batched(
+                            embeddings,
+                            where_base={"kind": "law"},
+                            id_field="version_id",
+                            ids=sorted(all_valid.values()),
+                            keep_chunk=lambda meta: self._is_valid_law_chunk(meta, all_valid),
+                            n_results=self.CANDIDATE_COUNT,
+                        )
+                    else:
+                        return {}, {}
+                else:
+                    results = self._slice_chroma_results(raw, keep[: self.CANDIDATE_COUNT])
         except Exception:
             logger.exception("ChromaDB law vector search failed — lexical arm only")
             return {}, {}
@@ -1573,13 +1865,18 @@ class SearchEngine:
         Returns ``(scores, documents, evidence)`` — the evidence being the matched
         chunks the vector arm found, carried through for the caller to render.
         """
-        fts_ranks = self._law_fts_ranks(db, expanded_tokens)
-        vector_ranks, evidence = self._law_vector_ranks(query)
+        fts_ranks = self._law_fts_ranks(db, expanded_tokens, doc_type=doc_type)
+        vector_ranks, evidence = self._law_vector_ranks(query, db, doc_type=doc_type)
         candidate_ids = set(fts_ranks) | set(vector_ranks)
         if not candidate_ids:
             return {}, {}, {}
 
-        documents_query = db.query(RegDocument).filter(RegDocument.id.in_(candidate_ids))
+        documents_query = (
+            db.query(RegDocument)
+            .options(selectinload(RegDocument.versions))
+            .filter(RegDocument.id.in_(candidate_ids))
+            .filter(RegDocument.delisted_at.is_(None))
+        )
         if doc_type and doc_type.strip():
             documents_query = documents_query.filter(RegDocument.doc_type == doc_type.strip())
         documents = {document.id: document for document in documents_query.all()}
@@ -1613,7 +1910,7 @@ class SearchEngine:
         rank each retriever gave it, so a caller can still see where they agreed.
         """
         fts_ranks = self._law_fts_ranks(db, expanded_tokens)
-        vector_ranks, evidence = self._law_vector_ranks(query)
+        vector_ranks, evidence = self._law_vector_ranks(query, db)
         candidate_ids = set(fts_ranks) | set(vector_ranks)
         if not candidate_ids:
             return []
@@ -1621,6 +1918,7 @@ class SearchEngine:
         documents = {
             document.id: document
             for document in db.query(RegDocument)
+            .options(selectinload(RegDocument.versions))
             .filter(RegDocument.id.in_(candidate_ids))
             .filter(RegDocument.delisted_at.is_(None))
             .all()
@@ -1633,7 +1931,7 @@ class SearchEngine:
             for document_id in documents
         }
         snippet_tokens = set(query_tokens) | set(expanded_tokens)
-        ordered = sorted(scores, key=scores.__getitem__, reverse=True)[:limit]
+        ordered = sorted(scores, key=lambda did: (-scores[did], did))[:limit]
 
         results = []
         for document_id in ordered:
@@ -1741,7 +2039,7 @@ class SearchEngine:
             q_obj = q_obj.filter(RegDocument.doc_type == doc_type.strip())
         total = q_obj.count()
         documents = (
-            q_obj.order_by(RegDocument.first_seen_at.desc())
+            q_obj.order_by(RegDocument.first_seen_at.desc(), RegDocument.id.asc())
             .offset(offset)
             .limit(limit)
             .all()
@@ -1760,9 +2058,18 @@ class SearchEngine:
         instrument — an FE Manual chapter runs to tens of thousands of words — so a
         preview cut by term density across the full text is picking from an enormous
         field. The matched chunk narrows that to the passage retrieval actually scored.
+
+        Defense-in-depth: never attach passages, snippets, or page citations that cannot
+        be tied to the readable current edition in SQLite (preserving title-only discovery
+        for eligible stubs and external listings).
         """
         version = searchable_law_version(document)
-        evidence_list = evidence_by_id.get(document.id) or []
+        has_readable_text = bool(version is not None and (version.content_text or "").strip())
+        evidence_list = [
+            item
+            for item in (evidence_by_id.get(document.id) or [])
+            if has_readable_text and item.source_id and item.source_id == version.id
+        ]
         # Same rule and the same reasoning as `_circular_result`: the preview is a
         # window for a human scanning results, `passages` are whole chunks for a reader
         # that will quote them. A statute needs the second more than a circular does —
@@ -1775,6 +2082,7 @@ class SearchEngine:
                 "source_page": item.page,
                 "source_ref": item.source_ref,
                 "chunk_index": item.chunk_index,
+                "version_id": item.source_id,
             }
             for item in evidence_list
             if item.text
@@ -1795,8 +2103,10 @@ class SearchEngine:
             "result_kind": "law",
             "law": document,
             "version": version,
-            "snippet": make_preview(
-                (version.content_text if version else "") or "", snippet_tokens
+            "snippet": (
+                make_preview(version.content_text or "", snippet_tokens)
+                if has_readable_text
+                else ""
             ),
             # Nothing located a passage, so there is none to hand over whole.
             "passages": [],
@@ -1807,7 +2117,16 @@ class SearchEngine:
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _search_by_reference(query: str, db: Session, limit: int) -> list[Circular]:
+    def _search_by_reference(
+        query: str,
+        db: Session,
+        limit: int,
+        *,
+        start_year: int | None = None,
+        end_year: int | None = None,
+        department: str | None = None,
+        tag: str | None = None,
+    ) -> list[Circular]:
         """Return circulars whose reference field matches a reference pattern."""
         match = REFERENCE_PATTERN.search(query)
         if not match:
@@ -1869,7 +2188,21 @@ class SearchEngine:
                 )
             )
 
-        candidates = q_obj.order_by(Circular.date.desc()).limit(max(limit * 20, 100)).all()
+        # Apply user scope constraints before the candidate limit so out-of-scope
+        # references cannot crowd out in-scope matches.
+        q_obj = SearchEngine._apply_circular_filters(
+            q_obj,
+            start_year=start_year,
+            end_year=end_year,
+            department=department,
+            tag=tag,
+        )
+
+        candidates = (
+            q_obj.order_by(Circular.date.desc(), Circular.id.asc())
+            .limit(max(limit * 20, 100))
+            .all()
+        )
 
         def reference_matches(text: str | None) -> tuple[bool, bool]:
             """Return ``(dated, undated)`` over the occurrences in `text` that match
@@ -2027,25 +2360,52 @@ class SearchEngine:
         )
         empty = {**empty, "law_results": law_results}
 
-        ref_results = self._search_by_reference(query, db, limit)
-        fts_ranks = self._fts_ranks(db, expanded_tokens)
-        vector_ranks, vector_evidence = self._vector_ranks(query)
+        has_filters = self._has_circular_filters(
+            start_year=start_year,
+            end_year=end_year,
+            department=department,
+            tag=tag,
+        )
+        eligible_ids: set[str] | None = None
+        if has_filters:
+            eligible_ids = self._eligible_circular_ids(
+                db,
+                start_year=start_year,
+                end_year=end_year,
+                department=department,
+                tag=tag,
+            )
+            if not eligible_ids:
+                return empty
+
+        ref_results = self._search_by_reference(
+            query,
+            db,
+            limit,
+            start_year=start_year,
+            end_year=end_year,
+            department=department,
+            tag=tag,
+        )
+        fts_ranks = self._fts_ranks(
+            db,
+            expanded_tokens,
+            start_year=start_year,
+            end_year=end_year,
+            department=department,
+            tag=tag,
+        )
+        vector_ranks, vector_evidence = self._vector_ranks(
+            query, eligible_ids=eligible_ids
+        )
 
         candidate_ids = (
             set(fts_ranks) | set(vector_ranks) | {c.id for c in ref_results}
         )
+        if eligible_ids is not None:
+            candidate_ids &= eligible_ids
         if not candidate_ids:
             return empty
-
-        if start_year or end_year or department or tag:
-            filtered = self._apply_circular_filters(
-                db.query(Circular.id).filter(Circular.id.in_(candidate_ids)),
-                start_year=start_year, end_year=end_year,
-                department=department, tag=tag,
-            )
-            candidate_ids &= {row[0] for row in filtered.all()}
-            if not candidate_ids:
-                return empty
 
         id_to_circular = {
             c.id: c
@@ -2104,7 +2464,7 @@ class SearchEngine:
             """
             ordered = sorted(
                 (cid for cid in ranks if cid in id_to_circular),
-                key=ranks.__getitem__,
+                key=lambda cid: (ranks[cid], cid),
             )
             kept = []
             for circular_id in ordered[:limit]:
@@ -2195,7 +2555,12 @@ class SearchEngine:
             q_obj = db.query(Circular)
             q_obj = apply_filters(q_obj)
             total = q_obj.count()
-            circulars = q_obj.order_by(Circular.date.desc()).offset(offset).limit(limit).all()
+            circulars = (
+                q_obj.order_by(Circular.date.desc(), Circular.id.asc())
+                .offset(offset)
+                .limit(limit)
+                .all()
+            )
             return (
                 [{"result_kind": "circular", "circular": c, "snippet": ""} for c in circulars],
                 total,
@@ -2206,7 +2571,7 @@ class SearchEngine:
             scores, documents, law_evidence = self._law_scores(
                 query, db, query_tokens, expanded_tokens, doc_type
             )
-            ordered_ids = sorted(scores, key=scores.__getitem__, reverse=True)
+            ordered_ids = sorted(scores, key=lambda did: (-scores[did], did))
             total = len(ordered_ids)
             snippet_tokens = set(query_tokens) | set(expanded_tokens)
             return (
@@ -2219,28 +2584,63 @@ class SearchEngine:
                 total,
             )
 
-        # 1. Reference-pattern search (exact match)
-        ref_results = self._search_by_reference(query, db, limit * 2)
-        ref_ids: set[str] = {c.id for c in ref_results}
-
-        # 2. FTS5 lexical arm with synonym-expanded query
         expanded_tokens = expand_query_tokens(query_tokens)
-        bm25_ranks = self._fts_ranks(db, expanded_tokens)
+        has_filters = self._has_circular_filters(
+            start_year=start_year,
+            end_year=end_year,
+            department=department,
+            tag=tag,
+        )
+        eligible_ids: set[str] | None = None
+        if has_filters:
+            eligible_ids = self._eligible_circular_ids(
+                db,
+                start_year=start_year,
+                end_year=end_year,
+                department=department,
+                tag=tag,
+            )
 
-        # 3. Vector search (use original query — embeddings handle semantics)
-        vector_ranks, vector_evidence = self._vector_ranks(query)
+        if eligible_ids is not None and not eligible_ids:
+            ref_results: list[Circular] = []
+            ref_ids: set[str] = set()
+            bm25_ranks: dict[str, int] = {}
+            vector_ranks: dict[str, int] = {}
+            vector_evidence: dict[str, list[MatchEvidence]] = {}
+        else:
+            # 1. Reference-pattern search (exact match), scoped before limit
+            ref_results = self._search_by_reference(
+                query,
+                db,
+                limit * 2,
+                start_year=start_year,
+                end_year=end_year,
+                department=department,
+                tag=tag,
+            )
+            ref_ids = {c.id for c in ref_results}
+
+            # 2. FTS5 lexical arm with synonym-expanded query, scoped before limit
+            bm25_ranks = self._fts_ranks(
+                db,
+                expanded_tokens,
+                start_year=start_year,
+                end_year=end_year,
+                department=department,
+                tag=tag,
+            )
+
+            # 3. Vector search (original query — embeddings handle semantics), scoped before limit
+            vector_ranks, vector_evidence = self._vector_ranks(
+                query, eligible_ids=eligible_ids
+            )
 
         # 4. Reciprocal Rank Fusion + bonuses
         all_candidate_ids = (
             set(bm25_ranks.keys()) | set(vector_ranks.keys()) | ref_ids
         )
-
-        # Apply filters to candidates before sorting
-        if start_year or end_year or department or tag:
-            q_obj = db.query(Circular.id).filter(Circular.id.in_(all_candidate_ids))
-            q_obj = apply_filters(q_obj)
-            valid_ids = {r[0] for r in q_obj.all()}
-            all_candidate_ids &= valid_ids
+        if eligible_ids is not None:
+            all_candidate_ids &= eligible_ids
 
         # Fetch candidate circulars once — used for bonuses, sorting, and snippets.
         # (The lexical arm no longer keeps title/department/date in memory.)
@@ -2249,6 +2649,8 @@ class SearchEngine:
             .options(joinedload(Circular.attachments))
             .filter(Circular.id.in_(all_candidate_ids))
             .all()
+            if all_candidate_ids
+            else []
         )
         id_to_circular = {c.id: c for c in circulars}
 
@@ -2295,14 +2697,17 @@ class SearchEngine:
             merged += [("law", did, score) for did, score in law_scores.items()]
             if sort_by == "date":
                 merged.sort(
-                    key=lambda item: _result_sort_date(
-                        id_to_circular.get(item[1]) if item[0] == "circular"
-                        else law_documents.get(item[1])
+                    key=lambda item: (
+                        -_result_sort_date(
+                            id_to_circular.get(item[1]) if item[0] == "circular"
+                            else law_documents.get(item[1])
+                        ),
+                        item[0],
+                        item[1],
                     ),
-                    reverse=True,
                 )
             else:
-                merged.sort(key=lambda item: item[2], reverse=True)
+                merged.sort(key=lambda item: (-item[2], item[0], item[1]))
             total = len(merged)
             snippet_tokens = set(query_tokens) | set(expanded_tokens)
             ordered = []
@@ -2322,17 +2727,16 @@ class SearchEngine:
             return ordered, total
 
         if sort_by == "date":
-            # Sort valid candidates by date
+            # Sort valid candidates by date with deterministic ID tie-breaker
             sorted_circulars = sorted(
                 circulars,
-                key=lambda c: c.date.timestamp() if c.date else 0,
-                reverse=True
+                key=lambda c: (-(c.date.timestamp() if c.date else 0), c.id),
             )
             total = len(sorted_circulars)
             sorted_ids = [c.id for c in sorted_circulars[offset:offset + limit]]
         else:
             sorted_ids = sorted(
-                rrf_scores, key=rrf_scores.__getitem__, reverse=True,
+                rrf_scores, key=lambda cid: (-rrf_scores[cid], cid),
             )
             total = len(sorted_ids)
             sorted_ids = sorted_ids[offset:offset + limit]

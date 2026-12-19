@@ -581,6 +581,10 @@ class IndexedDocumentRetriever:
     def _log_label(self) -> str:
         return str(self._where())
 
+    def _keep_stored_chunk(self, meta: dict) -> bool:
+        """Whether a Chroma chunk belongs to the readable edition being queried."""
+        return True
+
     def _load_chunks(self) -> list[LawChunk]:
         """Every indexed chunk of the document, in document order.
 
@@ -607,7 +611,7 @@ class IndexedDocumentRetriever:
                 page=meta.get("page_start"),
             )
             for index, (text, meta) in enumerate(zip(documents, metadatas))
-            if text
+            if text and self._keep_stored_chunk(meta or {})
         ]
         if not chunks:
             fallback = self._fallback_document()
@@ -737,6 +741,8 @@ class IndexedDocumentRetriever:
             for rank, meta in enumerate(
                 (vector_results.get("metadatas") or [[]])[0], start=1
             ):
+                if not self._keep_stored_chunk(meta or {}):
+                    continue
                 key = int(meta.get("chunk_index", -1))
                 if key in self._by_index:
                     scores[key] = scores.get(key, 0.0) + 1.0 / (RRF_K + rank)
@@ -811,9 +817,24 @@ class ScopedLawRetriever(IndexedDocumentRetriever):
     neighbour_chunks = LAW_NEIGHBOUR_CHUNKS
 
     def __init__(self, db: Session, document: RegDocument):
+        from .search import searchable_law_version
+
         self.document = document
-        self.version = document.current_version
+        self.version = searchable_law_version(document)
         super().__init__()
+
+    def _load_chunks(self) -> list[LawChunk]:
+        if self.version is None or not (self.version.content_text or "").strip():
+            return []
+        return super()._load_chunks()
+
+    def _keep_stored_chunk(self, meta: dict) -> bool:
+        if self.version is None:
+            return False
+        chunk_version_id = meta.get("version_id")
+        if chunk_version_id and chunk_version_id != self.version.id:
+            return False
+        return True
 
     def _where(self) -> dict:
         return {"document_id": self.document.id}

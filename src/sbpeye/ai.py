@@ -2010,12 +2010,19 @@ class CorpusTools:
         the window on a document the model has not yet decided it needs.
         """
         from .chat_retrieval import passage_key  # lazy: see `_passage_ledger_key`
+        from .search import NON_TEXT_LAW_FILE_TYPES
 
         payloads: list[dict] = []
         remaining = budget
         for result in results:
             document = result["law"]
             version = result.get("version")
+            readable = bool(
+                document.delisted_at is None
+                and version is not None
+                and version.file_type not in NON_TEXT_LAW_FILE_TYPES
+                and (version.content_text or "").strip()
+            )
             # The same card as a circular's, minus what a law does not have. `source_url`
             # went for the reason `url` did: the model cites with the handle.
             payload = {
@@ -2024,15 +2031,21 @@ class CorpusTools:
                 "law_type": document.doc_type,
                 "part_label": document.part_label or None,
             }
-            if version is not None and version.content_text:
+            if readable:
                 # What is NOT in this payload, stated as a number, on the same argument
                 # `annexures` makes for a circular's attachments: a result that
                 # looks complete and is 2% of the instrument is how an Act gets answered
                 # from a snippet.
                 payload["full_text_chars"] = len(version.content_text)
-            passages = [item for item in (result.get("passages") or []) if item.get("text")]
+            passages = [
+                item
+                for item in (result.get("passages") or [])
+                if readable
+                and item.get("text")
+                and (not item.get("version_id") or item.get("version_id") == version.id)
+            ]
             held: set[str] | None = None
-            if sent_passages is not None and version is not None:
+            if sent_passages is not None and readable:
                 held = sent_passages.setdefault(document.id, set())
                 passages = [
                     item for item in passages
@@ -2063,7 +2076,7 @@ class CorpusTools:
                 )
             if kept:
                 payload["passages"] = kept
-            elif result.get("snippet"):
+            elif readable and result.get("snippet"):
                 payload["matching_passage_excerpt"] = re.sub(
                     r"</?mark>", "", result["snippet"]
                 )
@@ -2280,7 +2293,8 @@ class CorpusTools:
                     "count": len(unique) + len(law_payload),
                     "department_filter_relaxed": relaxed_department,
                 }
-                if filtered:
+                laws_excluded = bool((department and not relaxed_department) or tag or years)
+                if laws_excluded:
                     result["laws_excluded_by_filter"] = (
                         "The laws and regulations corpus was not searched: department, "
                         "tag and year filters apply to circulars only. Repeat the search "
@@ -2959,11 +2973,12 @@ class CorpusTools:
     ) -> str:
         """The law reader behind `open_document` and `get_law_details`."""
         from .chat_retrieval import ScopedLawRetriever
+        from .search import searchable_law_version
 
         # First in every payload below: it changes how everything after it must be read.
         noted = {"resolution_note": resolution_note} if resolution_note else {}
 
-        version = document.current_version
+        version = searchable_law_version(document)
         if version is None or not (version.content_text or "").strip():
             return json.dumps({
                 **noted,

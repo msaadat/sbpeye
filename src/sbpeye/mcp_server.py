@@ -231,7 +231,7 @@ def _call(ctx: Context | None, tool: str, arguments: dict, body: Callable[[Any, 
             "session_id": session_id,
             "tool": tool,
             "arguments_json": _audit_arguments(arguments),
-            "result_chars": len(json.dumps(payload, default=str)) if payload is not None else None,
+            "result_chars": len(json.dumps(payload, ensure_ascii=False, default=str)) if payload is not None else None,
             "max_chars_used": payload.get("max_chars_used") if isinstance(payload, dict) else None,
             "truncated": 1 if isinstance(payload, dict) and payload.get("truncated") else 0,
             "latency_ms": int((time.monotonic() - started) * 1000),
@@ -407,12 +407,17 @@ def query_regulatory_values(
 def get_analysis(
     document: Annotated[str, Field(description="Document id, circular reference, or law title")],
     parts: Annotated[list[str] | None, Field(default=None, description=f"Some of {list(ANALYSIS_PARTS)}; default all")] = None,
+    offset: Annotated[int, Field(default=0, ge=0, description="Starting row index for paginated checklist/entity lists")] = 0,
+    limit: Annotated[int | None, Field(default=None, ge=1, description="Max rows per checklist/entity list; omit to pack as many as fit max_chars")] = None,
     max_chars: MaxChars = None,
     ctx: Context | None = None,
 ) -> dict[str, Any]:
     return _call(
-        ctx, "get_analysis", {"document": document, "parts": parts, "max_chars": max_chars},
-        lambda db, _s: corpus_tools.get_analysis(db, document, parts, max_chars=max_chars),
+        ctx, "get_analysis",
+        {"document": document, "parts": parts, "offset": offset, "limit": limit, "max_chars": max_chars},
+        lambda db, _s: corpus_tools.get_analysis(
+            db, document, parts, offset=offset, limit=limit, max_chars=max_chars
+        ),
     )
 
 
@@ -432,12 +437,17 @@ def get_relationships(
     document: Annotated[str, Field(description="Document id, circular reference, or law title")],
     direction: Annotated[str, Field(default="both", description="'out', 'in' or 'both'")] = "both",
     types: Annotated[list[str] | None, Field(default=None, description="Only these edge/link types, e.g. ['amends','supersedes']")] = None,
+    offset: Annotated[int, Field(default=0, ge=0, description="Starting row index for paginated edge/link lists")] = 0,
+    limit: Annotated[int | None, Field(default=None, ge=1, description="Max rows per edge/link list; omit to pack as many as fit max_chars")] = None,
     max_chars: MaxChars = None,
     ctx: Context | None = None,
 ) -> dict[str, Any]:
     return _call(
-        ctx, "get_relationships", {"document": document, "direction": direction, "types": types, "max_chars": max_chars},
-        lambda db, _s: corpus_tools.get_relationships(db, document, direction, types, max_chars=max_chars),
+        ctx, "get_relationships",
+        {"document": document, "direction": direction, "types": types, "offset": offset, "limit": limit, "max_chars": max_chars},
+        lambda db, _s: corpus_tools.get_relationships(
+            db, document, direction, types, offset=offset, limit=limit, max_chars=max_chars
+        ),
     )
 
 
@@ -454,12 +464,17 @@ def get_relationships(
 )
 def get_consolidation(
     circular: Annotated[str, Field(description="Any circular in the chain: id or reference")],
+    offset: Annotated[int, Field(default=0, ge=0, description="Starting row index for paginated requirements")] = 0,
+    limit: Annotated[int | None, Field(default=None, ge=1, description="Max requirements; omit to pack as many as fit max_chars")] = None,
     max_chars: MaxChars = None,
     ctx: Context | None = None,
 ) -> dict[str, Any]:
     return _call(
-        ctx, "get_consolidation", {"circular": circular, "max_chars": max_chars},
-        lambda db, _s: corpus_tools.get_consolidation(db, circular, max_chars=max_chars),
+        ctx, "get_consolidation",
+        {"circular": circular, "offset": offset, "limit": limit, "max_chars": max_chars},
+        lambda db, _s: corpus_tools.get_consolidation(
+            db, circular, offset=offset, limit=limit, max_chars=max_chars
+        ),
     )
 
 

@@ -579,3 +579,243 @@ def test_corpus_session_needs_no_ai_provider(monkeypatch):
 
     monkeypatch.setattr(ai_module.AIClient, "__init__", lambda *a, **k: (_ for _ in ()).throw(AssertionError("AIClient built")))
     assert isinstance(CorpusSession(), ai_module.CorpusTools)
+
+
+# --------------------------------------------------------------------------- 2.3 budget guarantees
+
+
+@pytest.mark.parametrize("max_chars", [MCP_MIN_CHARS, 5_000, 20_000, MCP_MAX_CHARS])
+def test_fit_to_budget_enforces_limits_for_strings_near_min_and_unicode_escapes(max_chars):
+    # Reproduces the exact 200-char string stall from BACKEND_REVIEW.md §2.3 plus
+    # Unicode and JSON-escaped characters (\n, ", \\) that expand on serialization.
+    unicode_line = 'مالیاتی قوانین "AML/CFT"\nLine\\2 — ' + ("رولز " * 40)
+    payload = {
+        "document": {"kind": "law", "id": "law-1", "title": "AML/CFT Regulations", "status": "active"},
+        "results": [
+            {
+                "id": f"item-{i}",
+                "text": "x" * 200,
+                "escaped": unicode_line,
+                "nested": {"detail": "y" * 195, "notes": "line1\n\"quoted\"\\path " * 12},
+            }
+            for i in range(400)
+        ],
+    }
+
+    fitted = fit_to_budget(payload, max_chars)
+    encoded = json.dumps(fitted, ensure_ascii=False)
+    assert len(encoded) <= max_chars
+    assert fitted["max_chars_used"] == max_chars
+    # Document identity survives trimming.
+    assert fitted["document"]["id"] == "law-1"
+    if fitted.get("clipped"):
+        assert len(fitted["clipped"]) <= corpus_tools._MAX_CLIPPED_NOTICES + 1
+
+
+def test_fit_to_budget_falls_back_to_valid_minimal_envelope_when_no_lists_can_shrink():
+    # Deeply nested dicts with hundreds of short strings (no lists to drop).
+    payload = {
+        "document": {"kind": "circular", "id": "c-base", "reference": "BPRD Circular No. 01 of 2020", "status": "amended"},
+        "sections": {f"s{i}": {f"k{j}": "val-" + ("a" * 35) for j in range(10)} for i in range(40)},
+    }
+    fitted = fit_to_budget(payload, MCP_MIN_CHARS)
+    encoded = json.dumps(fitted, ensure_ascii=False)
+    assert len(encoded) <= MCP_MIN_CHARS
+    assert fitted["truncated"] is True
+    assert fitted["document"]["id"] == "c-base"
+    assert "truncation_reason" in fitted
+
+
+@pytest.mark.parametrize("max_chars", [MCP_MIN_CHARS, 5_000, 20_000, MCP_MAX_CHARS])
+def test_get_analysis_large_nested_checklist_fits_budget_and_paginates(mcp_env, max_chars):
+    _client, factory, _secret = mcp_env
+    db = factory()
+    try:
+        version = db.get(RegDocumentVersion, "law-1-v1")
+        large_checklist = {
+            "status": "completed",
+            "generated_at": "2026-08-14T10:00:00",
+            "coverage_gaps": [{"gap": f"gap-{i}", "detail": "g" * 200} for i in range(25)],
+            "analysis_blocks": [{"block_id": f"b-{i}", "text": "b" * 400} for i in range(60)],
+            "source_units": [{"unit_id": f"u-{i}", "text": "u" * 400} for i in range(60)],
+            "checklist_items": [
+                {
+                    "doc_label": "bco.pdf",
+                    "doc_type": "law",
+                    "ref": f"Section {i}",
+                    "page_start": i,
+                    "classification": "required",
+                    "requirement": f"Obligation {i}: Banks shall maintain records and report compliance. " + ("r" * 240),
+                    "actor": "Banks",
+                    "evidence": "Board-approved compliance report " + ("e" * 120),
+                    "source_text": f"Source excerpt for section {i}: " + ("s" * 240),
+                }
+                for i in range(1, 220)
+            ],
+        }
+        version.compliance_checklist = json.dumps(large_checklist)
+        version.checklist_generated_at = datetime(2026, 8, 14)
+        db.commit()
+
+        payload = corpus_tools.get_analysis(db, "law-1", parts=["checklist"], max_chars=max_chars)
+        encoded = json.dumps(payload, ensure_ascii=False)
+        assert len(encoded) <= max_chars
+        assert payload["max_chars_used"] == max_chars
+        assert payload["document"]["id"] == "law-1"
+        if max_chars <= 20_000:
+            assert payload["truncated"] is True
+            page_info = payload["pagination"]["checklist"]
+            assert page_info["total"] == 219
+            assert page_info["has_more"] is True
+            assert page_info["next_offset"] == page_info["returned"]
+            # Follow-up page using next_offset advances cleanly and also fits max_chars.
+            page2 = corpus_tools.get_analysis(
+                db, "law-1", parts=["checklist"], offset=page_info["next_offset"], max_chars=max_chars
+            )
+            assert len(json.dumps(page2, ensure_ascii=False)) <= max_chars
+            items1 = payload["analysis"]["checklist"]["value"]["checklist_items"]
+            items2 = page2["analysis"]["checklist"]["value"]["checklist_items"]
+            if items1 and items2:
+                assert items1[0]["ref"] != items2[0]["ref"]
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("max_chars", [MCP_MIN_CHARS, 5_000, 20_000, MCP_MAX_CHARS])
+def test_get_relationships_high_degree_law_fits_budget_and_paginates(mcp_env, max_chars):
+    _client, factory, _secret = mcp_env
+    db = factory()
+    try:
+        # Seed 160 circular links onto law-1 (mirrors the 315-link BCO case in §2.3).
+        for i in range(160):
+            cid = f"c-link-{i:03d}"
+            db.add(
+                Circular(
+                    id=cid,
+                    reference=f"BPRD Circular No. {i + 1:02d} of 2024",
+                    title=f"Regulatory directive regarding capital and governance rule {i}",
+                    department="BPRD",
+                    date=datetime(2024, 1, 1),
+                    url=f"https://www.sbp.org.pk/bprd/2024/C{i}.htm",
+                    content_text="Directive body.",
+                    status="active",
+                )
+            )
+            db.add(
+                RegDocumentLink(
+                    circular_id=cid,
+                    document_id="law-1",
+                    link_type="references",
+                    detected_via="url_scan",
+                    confidence=0.95,
+                )
+            )
+        db.commit()
+
+        payload = corpus_tools.get_relationships(db, "law-1", max_chars=max_chars)
+        encoded = json.dumps(payload, ensure_ascii=False)
+        assert len(encoded) <= max_chars
+        assert payload["max_chars_used"] == max_chars
+        assert payload["document"]["id"] == "law-1"
+        if max_chars <= 20_000:
+            assert payload["truncated"] is True
+            page_info = payload["pagination"]["circulars"]
+            assert page_info["total"] == 161  # 1 seeded + 160 added
+            assert page_info["has_more"] is True
+            page2 = corpus_tools.get_relationships(
+                db, "law-1", offset=page_info["next_offset"], max_chars=max_chars
+            )
+            assert len(json.dumps(page2, ensure_ascii=False)) <= max_chars
+            if payload["circulars"] and page2["circulars"]:
+                assert payload["circulars"][0]["document"]["id"] != page2["circulars"][0]["document"]["id"]
+    finally:
+        db.close()
+
+
+def test_truncated_read_does_not_suppress_unsent_text_on_followup(mcp_env):
+    """Staged ledger commit: clipping `c-base` at 2,000 chars must NOT mark it sent."""
+    _client, factory, _secret = mcp_env
+    db = factory()
+    try:
+        session = CorpusSession()
+
+        # Call 1: tight budget clips the letter — Paragraph 150 never reaches the caller.
+        clipped = session.run_tool("open_document", {"document": "c-base"}, db, max_chars=MCP_MIN_CHARS)
+        assert len(json.dumps(clipped, ensure_ascii=False)) <= MCP_MIN_CHARS
+        assert clipped["truncated"] is True
+        assert "Paragraph 150" not in json.dumps(clipped)
+
+        # Call 2 (same session, larger budget): must NOT say "already provided"!
+        full = session.run_tool("open_document", {"document": "c-base"}, db, max_chars=60_000)
+        assert "Paragraph 150" in json.dumps(full)
+        assert not full.get("truncated")
+
+        # Call 3 (same session, after Call 2 succeeded unclipped): NOW ledger suppresses it.
+        repeat = session.run_tool("open_document", {"document": "c-base"}, db, max_chars=60_000)
+        assert "Paragraph 150" not in json.dumps(repeat)
+        assert "already provided" in json.dumps(repeat).lower()
+    finally:
+        db.close()
+
+
+def test_truncated_law_read_commits_only_surviving_unclipped_passages(mcp_env, monkeypatch):
+    """If `fit_to_budget` drops passages 2..4, only surviving unclipped passages enter the ledger."""
+    _client, factory, _secret = mcp_env
+    db = factory()
+    try:
+        chunks = {
+            i: f"{i}. Section {i}. Provision about capital adequacy threshold {i}. " + ("detail " * 90)
+            for i in range(1, 6)
+        }
+
+        class _ChunkStore:
+            def get(self, where=None, include=None):
+                return {
+                    "documents": list(chunks.values()),
+                    "metadatas": [
+                        {"chunk_index": i, "document_id": "law-1", "version_id": "law-1-v1", "page_start": i}
+                        for i in chunks
+                    ],
+                }
+
+            def query(self, **kwargs):
+                return {
+                    "metadatas": [[
+                        {"chunk_index": i, "document_id": "law-1", "version_id": "law-1-v1"}
+                        for i in chunks
+                    ]]
+                }
+
+        monkeypatch.setattr(retrieval_module, "collection", _ChunkStore())
+        session = CorpusSession()
+
+        # Call 1 at 2,000 chars: cannot fit all 5 ~700-char passages, so later ones are dropped/clipped.
+        first = session.run_tool(
+            "open_document", {"document": "law-1", "query": "capital adequacy", "limit": 5},
+            db, max_chars=MCP_MIN_CHARS,
+        )
+        assert len(json.dumps(first, ensure_ascii=False)) <= MCP_MIN_CHARS
+        assert first["truncated"] is True
+        unclipped_first = {
+            p["chunk_index"]
+            for p in first.get("passages") or []
+            if isinstance(p, dict)
+            and isinstance(p.get("passage"), str)
+            and not p["passage"].endswith(corpus_tools._CLIP_MARK)
+        }
+        # Only unclipped surviving chunks were committed to the session ledger.
+        committed_keys = session._sent_passages.get("law-1", set())
+        assert len(committed_keys) == len(unclipped_first)
+        for idx in unclipped_first:
+            assert f"law-1-v1__chunk_{idx}" in committed_keys
+
+        # Call 2 at 20,000 chars: receives every chunk that did NOT survive Call 1 unclipped!
+        second = session.run_tool(
+            "open_document", {"document": "law-1", "query": "capital adequacy", "limit": 5},
+            db, max_chars=20_000,
+        )
+        returned_second = {p["chunk_index"] for p in second.get("passages") or []}
+        assert (unclipped_first | returned_second) == {1, 2, 3, 4, 5}
+        assert not (unclipped_first & returned_second)
+    finally:
+        db.close()

@@ -98,7 +98,9 @@ class StubCollection:
             "distances": [[0.1 * rank for rank in range(len(ordered))]],
             "metadatas": [[
                 {"chunk_index": index, "ref": ref, "page_start": page,
-                 "doc_type": "law", "document_id": self.document_id}
+                 "doc_type": "law", "kind": "law",
+                 "document_id": self.document_id,
+                 "version_id": f"{self.document_id}-v1"}
                 for index, _, ref, page in ordered
             ]],
         }

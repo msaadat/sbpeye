@@ -451,6 +451,19 @@ def index_overview(db: Session = Depends(get_db)) -> dict:
         .all()
     ]
 
+    expected_chunks = (
+        db.query(func.coalesce(func.sum(SemanticIndexSource.expected_chunks), 0)).scalar()
+        or 0
+    )
+    indexed_chunks = (
+        db.query(func.coalesce(func.sum(SemanticIndexSource.indexed_chunks), 0)).scalar()
+        or 0
+    )
+    stale_sources = by_status.get("stale", 0)
+    orphan_chunks = (
+        max(0, chunk_total - indexed_chunks) if chunk_total is not None else None
+    )
+
     return {
         "generated_at": datetime.utcnow().isoformat(),
         "embedding": embedding,
@@ -462,15 +475,10 @@ def index_overview(db: Session = Depends(get_db)) -> dict:
                 .group_by(SemanticIndexSource.source_kind)
                 .all()
             ),
-            "expected_chunks": db.query(
-                func.coalesce(func.sum(SemanticIndexSource.expected_chunks), 0)
-            ).scalar()
-            or 0,
-            "indexed_chunks": db.query(
-                func.coalesce(func.sum(SemanticIndexSource.indexed_chunks), 0)
-            ).scalar()
-            or 0,
-            "searchable": by_status.get("indexed", 0) + by_status.get("stale", 0),
+            "expected_chunks": expected_chunks,
+            "indexed_chunks": indexed_chunks,
+            "searchable": by_status.get("indexed", 0) + stale_sources,
+            "stale_sources": stale_sources,
             "last_indexed_at": _iso(
                 db.query(func.max(SemanticIndexSource.indexed_at)).scalar()
             ),
@@ -501,6 +509,8 @@ def index_overview(db: Session = Depends(get_db)) -> dict:
             "chunker_matches": (
                 recorded_chunkers == [CHUNKER_VERSION] if recorded_chunkers else None
             ),
+            "stale_sources": stale_sources,
+            "orphan_chunks": orphan_chunks,
         },
     }
 

@@ -280,6 +280,7 @@ async function loadCircular(force = false) {
   const controller = new AbortController()
   loadController = controller
   const epoch = ++loadEpoch
+  const targetId = props.id
 
   stopPolling()
   activeJob.value = null
@@ -290,37 +291,43 @@ async function loadCircular(force = false) {
   errorMessage.value = ''
   sourceError.value = ''
 
-  // Two independent reads of the same circular. Awaiting the detail first meant the
-  // source request did not leave the browser until the detail response came back, so
-  // the pane cost two round trips where it needs one.
-  const [detail, sourceContent] = await Promise.allSettled([
-    getCircularDetail(props.id, { signal: controller.signal, force }),
-    getCircularSource(props.id, { signal: controller.signal, force }),
-  ])
-  if (epoch !== loadEpoch || controller.signal.aborted) return
+  // Fire both reads in parallel, but resolve them independently: `/detail` finishes in
+  // ~2 ms and carries the header, metadata, summary, relationships, values, and
+  // attachments, so the user sees the circular immediately while `/source` streams into
+  // the document frame on its own schedule.
+  const detailPromise = getCircularDetail(targetId, { signal: controller.signal, force })
+    .then((detail) => {
+      if (epoch !== loadEpoch || controller.signal.aborted) return
+      circular.value = detail
+      loading.value = false
+    })
+    .catch((reason) => {
+      if (epoch !== loadEpoch || controller.signal.aborted) return
+      circular.value = null
+      source.value = null
+      errorMessage.value = reason instanceof Error
+        ? reason.message
+        : 'Unable to load circular detail.'
+      loading.value = false
+    })
 
-  loading.value = false
-  sourceLoading.value = false
+  const sourcePromise = getCircularSource(targetId, { signal: controller.signal, force })
+    .then((sourceContent) => {
+      if (epoch !== loadEpoch || controller.signal.aborted) return
+      source.value = sourceContent
+      sourceError.value = sourceContent.error || ''
+      sourceLoading.value = false
+    })
+    .catch((reason) => {
+      if (epoch !== loadEpoch || controller.signal.aborted) return
+      source.value = null
+      sourceError.value = reason instanceof Error
+        ? reason.message
+        : 'Unable to load circular source.'
+      sourceLoading.value = false
+    })
 
-  if (detail.status === 'rejected') {
-    circular.value = null
-    source.value = null
-    errorMessage.value = detail.reason instanceof Error
-      ? detail.reason.message
-      : 'Unable to load circular detail.'
-    return
-  }
-  circular.value = detail.value
-
-  if (sourceContent.status === 'rejected') {
-    source.value = null
-    sourceError.value = sourceContent.reason instanceof Error
-      ? sourceContent.reason.message
-      : 'Unable to load circular source.'
-    return
-  }
-  source.value = sourceContent.value
-  if (source.value.error) sourceError.value = source.value.error
+  await Promise.all([detailPromise, sourcePromise])
 }
 
 async function refreshFromSbp() {
@@ -557,7 +564,11 @@ watch(() => props.id, () => void loadCircular())
 
       <div class="detail-body" :data-tab="detailTab" :style="{ '--detail-rail-width': `${detailRail.size.value}px` }">
         <div class="detail-main">
-          <section v-if="sourceLoading || sourceError || (source?.type === 'html' && source.content) || isPdf" class="detail-section source-section">
+          <section
+            v-if="sourceLoading || sourceError || (source?.type === 'html' && source.content) || isPdf"
+            class="detail-section source-section"
+            :class="{ 'is-loading': sourceLoading && Boolean(source) }"
+          >
             <Message v-if="sourceError" severity="warn" :closable="false">{{ sourceError }}</Message>
             <div v-if="sourceLoading && !source" class="preview-loading compact-loading"><ProgressSpinner /><span>Loading source</span></div>
             <div v-else-if="source?.type === 'html' && source.content" class="source-frame">

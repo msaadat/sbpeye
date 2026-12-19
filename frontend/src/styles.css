@@ -2922,6 +2922,7 @@ body.sbp-pane-resizing iframe {
 }
 
 .detail-pane-layout.is-loading,
+.source-section.is-loading,
 .laws-reader.is-loading {
   opacity: 0.55;
   transition: opacity 0.14s ease;

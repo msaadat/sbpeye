@@ -4,7 +4,7 @@ from urllib.parse import unquote, urldefrag, urlencode, urlparse
 
 from bs4 import BeautifulSoup, NavigableString
 from sqlalchemy import extract, func, or_
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, load_only
 
 from .models import Attachment, Circular
 from .circular_identity import (
@@ -46,11 +46,25 @@ def _resolve_circular_reference_from_parts(
 ) -> Circular | None:
     # The DB may store "BC & CPD" where the normalized prefix is "BC&CPD"; let the
     # SQL prefilter match either spacing — the exact parts comparison below keeps precision.
+    # Only hydrate identity/display columns so we don't pull content_text and checklist
+    # blobs for dozens of candidate circulars on every inline reference.
     prefix_pattern = parts["prefix"].replace("&", "%&%")
-    query = db.query(Circular).filter(
-        or_(
-            Circular.reference.ilike(f"{prefix_pattern}%Circular%"),
-            Circular.title.ilike(f"{prefix_pattern}%Circular%"),
+    query = (
+        db.query(Circular)
+        .options(
+            load_only(
+                Circular.id,
+                Circular.reference,
+                Circular.title,
+                Circular.date,
+                Circular.url,
+            )
+        )
+        .filter(
+            or_(
+                Circular.reference.ilike(f"{prefix_pattern}%Circular%"),
+                Circular.title.ilike(f"{prefix_pattern}%Circular%"),
+            )
         )
     )
     if parts["year"]:
@@ -265,14 +279,14 @@ def rewrite_document_links(html: str, circular: Circular, db: Session) -> str:
         except ValueError:
             continue
         known = db.query(Circular.id).filter(func.lower(Circular.url) == url.lower()).first()
-        attachment = _find_attachment_id(url, circular, db)
         if known:
             target, kind = f"/circulars/{known[0]}", "circular"
-        elif attachment:
+        else:
+            attachment = _find_attachment_id(url, circular, db)
+            if not attachment:
+                continue
             target = f"/documents/open?{urlencode({'id': attachment})}"
             kind = Path(urlparse(url).path).suffix.lstrip(".").upper() or "document"
-        else:
-            continue
         anchor["href"] = target
         anchor["class"] = list(dict.fromkeys([*(anchor.get("class") or []), "document-pill"]))
         anchor["data-document-link"] = "true"

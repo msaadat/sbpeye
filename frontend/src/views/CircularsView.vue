@@ -506,6 +506,9 @@ function toggleSelectionMode() {
 }
 
 function openCircular(id: string) {
+  // Kick off detail + source fetches immediately so they overlap with the first-click
+  // async chunk download of CircularDetailPane.
+  prefetchCircular(id)
   void router.push({ path: `/circulars/${id}`, query: routeQuery() })
   void saveActiveWorkspaceState({ last_circular_id: id })
 }

@@ -16,7 +16,10 @@ from sqlalchemy import func, extract, and_, or_, text
 from typing import Any
 from urllib.parse import quote, urljoin, urlparse, urlencode
 from pathlib import Path
+from collections import OrderedDict
 from contextlib import asynccontextmanager
+import hashlib
+import time
 import requests
 from bs4 import BeautifulSoup
 import re as _re
@@ -1672,6 +1675,61 @@ def open_circular_by_url(
     return _circular_summary(circular)
 
 
+_SOURCE_CACHE_LOCK = threading.Lock()
+_CLEANED_HTML_CACHE: OrderedDict[tuple[str, str], str] = OrderedDict()
+_SOURCE_HTML_CACHE: OrderedDict[tuple[str, str], tuple[float, str]] = OrderedDict()
+_SOURCE_CACHE_MAX = 512
+_SOURCE_CACHE_TTL_SECONDS = 300.0
+
+
+def _invalidate_circular_source_cache(circular_id: str | None = None) -> None:
+    with _SOURCE_CACHE_LOCK:
+        if circular_id is None:
+            _SOURCE_HTML_CACHE.clear()
+            return
+        for key in [k for k in _SOURCE_HTML_CACHE if k[0] == circular_id]:
+            _SOURCE_HTML_CACHE.pop(key, None)
+
+
+def _get_cleaned_sbp_html(raw_html: bytes, base_url: str) -> tuple[str, str]:
+    digest = hashlib.blake2b(raw_html, digest_size=16).hexdigest()
+    key = (base_url, digest)
+    with _SOURCE_CACHE_LOCK:
+        cached = _CLEANED_HTML_CACHE.get(key)
+        if cached is not None:
+            _CLEANED_HTML_CACHE.move_to_end(key)
+            return digest, cached
+    cleaned = clean_sbp_html(raw_html, base_url=base_url)
+    with _SOURCE_CACHE_LOCK:
+        _CLEANED_HTML_CACHE[key] = cleaned
+        _CLEANED_HTML_CACHE.move_to_end(key)
+        while len(_CLEANED_HTML_CACHE) > _SOURCE_CACHE_MAX:
+            _CLEANED_HTML_CACHE.popitem(last=False)
+    return digest, cleaned
+
+
+def _get_rewritten_source_html(circular: Circular, raw_html: bytes, db: Session) -> str:
+    digest = hashlib.blake2b(raw_html, digest_size=16).hexdigest()
+    key = (circular.id, digest)
+    now = time.monotonic()
+    with _SOURCE_CACHE_LOCK:
+        hit = _SOURCE_HTML_CACHE.get(key)
+        if hit is not None:
+            expires_at, html = hit
+            if now < expires_at:
+                _SOURCE_HTML_CACHE.move_to_end(key)
+                return html
+            _SOURCE_HTML_CACHE.pop(key, None)
+    _, cleaned = _get_cleaned_sbp_html(raw_html, circular.url)
+    rewritten = _rewrite_document_links(cleaned, circular, db)
+    with _SOURCE_CACHE_LOCK:
+        _SOURCE_HTML_CACHE[key] = (now + _SOURCE_CACHE_TTL_SECONDS, rewritten)
+        _SOURCE_HTML_CACHE.move_to_end(key)
+        while len(_SOURCE_HTML_CACHE) > _SOURCE_CACHE_MAX:
+            _SOURCE_HTML_CACHE.popitem(last=False)
+    return rewritten
+
+
 @app.post("/api/circulars/{circular_id}/refresh", dependencies=[Depends(require_admin)])
 def refresh_circular(
     circular_id: str,
@@ -1697,6 +1755,7 @@ def refresh_circular(
             circular.compliance_checklist = None
             circular.checklist_generated_at = None
         db.commit()
+        _invalidate_circular_source_cache(circular.id)
     except Exception as exc:
         db.rollback()
         return JSONResponse(
@@ -1729,13 +1788,15 @@ def get_circular_source(circular_id: str, db: Session = Depends(get_db)):
 
     try:
         raw_html = fetch_page_cached(c.url)
-        return {
-            "type": "html",
-            "url": c.url,
-            "content": _rewrite_document_links(
-                clean_sbp_html(raw_html, base_url=c.url), c, db
-            ),
-        }
+        content = _get_rewritten_source_html(c, raw_html, db)
+        return JSONResponse(
+            {
+                "type": "html",
+                "url": c.url,
+                "content": content,
+            },
+            headers={"Cache-Control": "private, max-age=300"},
+        )
     except Exception as e:
         return JSONResponse({"error": str(e), "type": "html", "url": c.url, "content": ""}, status_code=502)
 

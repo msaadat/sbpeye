@@ -58,22 +58,50 @@ def fetch_page(url: str) -> BeautifulSoup:
     return BeautifulSoup(resp.content, "html.parser")
 
 
+_CACHE_CHALLENGE_MARKERS = (
+    b"just a moment",
+    b"access denied",
+    b"attention required",
+    b"verify you are human",
+    b"cf-challenge-running",
+    b"challenge-form",
+)
+
+
+def _looks_like_valid_cached_page(content: bytes) -> bool:
+    """Fast O(1) sanity check for an already-validated disk cache file.
+
+    `fetch_page_cached` runs full `_valid_circular_html` validation before atomically
+    writing new HTML to disk, so re-parsing an 85 KB page twice with BeautifulSoup on
+    every read only wastes CPU and triggers GC pauses. Any file carrying a challenge
+    marker still falls back to full validation.
+    """
+    if not content:
+        return False
+    if content.startswith(b"%PDF"):
+        return True
+    head = content[:16384].lower()
+    if any(marker in head for marker in _CACHE_CHALLENGE_MARKERS):
+        return _valid_circular_html(content)
+    return bool(content.strip())
+
+
 def fetch_page_cached(url: str, force: bool = False) -> bytes:
-    """Return circular HTML from its deterministic disk cache or the network."""
+    """Return circular HTML (or PDF) from its deterministic disk cache or the network."""
     HTML_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     circular_id = str(uuid.uuid5(uuid.NAMESPACE_URL, url))
     cache_file = HTML_CACHE_DIR / f"{circular_id}.html"
 
     if cache_file.exists() and not force:
         cached = cache_file.read_bytes()
-        if _valid_circular_html(cached):
+        if _looks_like_valid_cached_page(cached):
             return cached
 
     response = _get_sbp(url, headers=HEADERS, timeout=50)
     try:
         response.raise_for_status()
         content = response.content
-        if not _valid_circular_html(content):
+        if not content.startswith(b"%PDF") and not _valid_circular_html(content):
             raise EmptyCircularContent(f"Empty or invalid circular HTML from {url}")
         temp_file = cache_file.with_suffix(".html.part")
         temp_file.write_bytes(content)

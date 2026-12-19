@@ -8,6 +8,7 @@
  */
 import { computed } from 'vue'
 import type { CircularEntity } from '@/lib/api'
+import { formatDate } from '@/lib/formatDate'
 
 const props = defineProps<{ entities: CircularEntity[] }>()
 
@@ -50,13 +51,6 @@ const groups = computed(() => {
     items: byType.get(type) as CircularEntity[],
   }))
 })
-
-function formatDate(value?: string | null): string {
-  if (!value) return ''
-  return new Intl.DateTimeFormat(undefined, {
-    year: 'numeric', month: 'short', day: '2-digit',
-  }).format(new Date(value))
-}
 
 function formatValue(entity: CircularEntity): string {
   if (entity.value_text) {

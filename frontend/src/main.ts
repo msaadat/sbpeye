@@ -1,5 +1,4 @@
 import { createApp } from 'vue'
-import { createPinia } from 'pinia'
 import PrimeVue from 'primevue/config'
 import ConfirmationService from 'primevue/confirmationservice'
 import ToastService from 'primevue/toastservice'
@@ -22,7 +21,6 @@ import '@fontsource-variable/source-serif-4/opsz.css'
 import '@fontsource-variable/source-serif-4/opsz-italic.css'
 import './styles.css'
 import './premium.css'
-import './views/admin/adminTab.css'
 
 /*
  * PrimeVue emits its design tokens into a `:root, :host` block that it injects
@@ -199,7 +197,6 @@ const SBPEyePreset = definePreset(Aura, {
 
 const app = createApp(App)
 
-app.use(createPinia())
 app.use(router)
 app.use(ToastService)
 app.use(ConfirmationService)

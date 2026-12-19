@@ -19,6 +19,7 @@ import { useRoute } from 'vue-router'
 import Message from 'primevue/message'
 
 import { useCurrentUser } from '@/lib/useCurrentUser'
+import './admin/adminTab.css'
 
 interface AdminLink {
   label: string

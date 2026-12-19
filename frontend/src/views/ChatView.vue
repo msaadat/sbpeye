@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { displayTitle } from '@/lib/displayTitle'
-import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { formatDate, formatTime } from '@/lib/formatDate'
+import { computed, defineAsyncComponent, nextTick, onActivated, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useConfirm } from 'primevue/useconfirm'
 import { useToast } from 'primevue/usetoast'
@@ -38,6 +39,8 @@ const PdfPreviewDialog = defineAsyncComponent(() => import('@/components/PdfPrev
 
 interface LocalMessage extends ChatMessage {
   pending?: boolean
+  /** Stable DOM key across stream-end reconciliation so finished bubbles never remount or re-animate. */
+  renderKey?: string
 }
 
 interface TurnStep {
@@ -95,6 +98,8 @@ const elapsedSeconds = ref(0)
 let elapsedTimer: number | undefined
 
 let searchTimer: number | undefined
+let contextSearchController: AbortController | null = null
+let sessionLoadEpoch = 0
 let streamController: AbortController | null = null
 // A fast model emits tokens faster than the screen refreshes. Appending each one
 // straight into `messages` meant a render — and a markdown parse per bubble, and a
@@ -135,18 +140,6 @@ const elapsedLabel = computed(() => {
 })
 const lastUserMessage = computed(() => [...messages.value].reverse().find((message) => message.role === 'user') || null)
 
-function formatDate(value?: string | null): string {
-  if (!value) {
-    return ''
-  }
-
-  return new Intl.DateTimeFormat(undefined, {
-    month: 'short',
-    day: '2-digit',
-    year: 'numeric',
-  }).format(new Date(value))
-}
-
 function sessionTimestamp(session: ChatSession): Date {
   return new Date(session.updated_at || session.created_at || Date.now())
 }
@@ -157,7 +150,7 @@ function sessionDate(session: ChatSession): string {
   const startOfToday = new Date()
   startOfToday.setHours(0, 0, 0, 0)
   if (stamp >= startOfToday) {
-    return new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' }).format(stamp)
+    return formatTime(stamp)
   }
   return formatDate(session.updated_at || session.created_at)
 }
@@ -382,7 +375,7 @@ const markdownCache = new Map<string, string>()
 const citationVersion = ref(0)
 let cachedCitationVersion = 0
 
-function renderMarkdown(content: string): string {
+function renderMarkdown(content: string, cacheable = true): string {
   // Keyed on the content string itself rather than on a version-prefixed copy of it:
   // that template allocated, and so re-hashed, the message's entire text on every
   // lookup — several hundred KB per frame across a long thread, for a cache whose job
@@ -393,9 +386,14 @@ function renderMarkdown(content: string): string {
     cachedCitationVersion = citationVersion.value
     markdownCache.clear()
   }
-  const cached = markdownCache.get(content)
-  if (cached !== undefined) {
-    return cached
+  if (cacheable) {
+    const cached = markdownCache.get(content)
+    if (cached !== undefined) {
+      // Refresh LRU recency so active thread messages are never evicted.
+      markdownCache.delete(content)
+      markdownCache.set(content, cached)
+      return cached
+    }
   }
 
   const withCitations = normalizeCitationTokens(content)
@@ -422,10 +420,13 @@ function renderMarkdown(content: string): string {
   replaceBareCircularIds(template.content)
 
   const html = template.innerHTML
-  if (markdownCache.size > 400) {
-    markdownCache.clear()
+  if (cacheable) {
+    if (markdownCache.size >= 400) {
+      const oldest = markdownCache.keys().next().value
+      if (oldest !== undefined) markdownCache.delete(oldest)
+    }
+    markdownCache.set(content, html)
   }
-  markdownCache.set(content, html)
   return html
 }
 
@@ -498,20 +499,23 @@ function updatePinnedState() {
   pinnedToBottom.value = el.scrollHeight - el.scrollTop - el.clientHeight < 96
 }
 
-async function scrollToBottom(force = false) {
+async function scrollToBottom(force = false, smooth = false) {
   if (!force && !pinnedToBottom.value) {
     return
   }
   await nextTick()
   await new Promise<void>((resolve) => {
-    window.requestAnimationFrame(() => {
-      window.requestAnimationFrame(() => resolve())
-    })
+    window.requestAnimationFrame(() => resolve())
   })
   if (messagesEl.value) {
     // With no messages this pane holds the empty state, which reads from the top:
     // pinned to the bottom on a phone, its heading scrolled out of view.
-    messagesEl.value.scrollTop = messages.value.length ? messagesEl.value.scrollHeight : 0
+    const top = messages.value.length ? messagesEl.value.scrollHeight : 0
+    if (smooth) {
+      messagesEl.value.scrollTo({ top, behavior: 'smooth' })
+    } else {
+      messagesEl.value.scrollTop = top
+    }
     pinnedToBottom.value = true
   }
 }
@@ -581,27 +585,53 @@ async function loadSessions() {
 // a turn, while `sending` is still true. Guarding it left every freshly generated
 // message stuck on its client-side id with `pending` never cleared, which is why
 // finished answers read "Sending" and had no regenerate/delete actions.
-async function loadSession(sessionId: string) {
-  sessionLoading.value = true
+async function loadSession(sessionId: string, options: { silent?: boolean } = {}) {
+  const epoch = ++sessionLoadEpoch
+  const silent = Boolean(options.silent)
+  if (!silent) {
+    sessionLoading.value = true
+  }
   errorMessage.value = ''
   let loaded = false
 
   try {
     const data = await getChatSession(sessionId)
+    if (epoch !== sessionLoadEpoch) return
     currentSessionId.value = data.id
-    messages.value = data.messages
+    if (silent && messages.value.length) {
+      // Preserve existing DOM keys so reconciliation patches the finished bubble in place
+      // instead of unmounting the thread and replaying the entry animation on every row.
+      const previous = messages.value
+      messages.value = data.messages.map((message, index) => {
+        const prior = previous[index]
+        const renderKey = prior && prior.role === message.role
+          ? (prior.renderKey || prior.id)
+          : message.id
+        return { ...message, renderKey }
+      })
+    } else {
+      messages.value = data.messages
+    }
     selectedCirculars.value = data.circulars || []
     clearContextSearch()
     renamingSessionId.value = null
+    preloadCircularCitations()
     loaded = true
   } catch (error) {
+    if (epoch !== sessionLoadEpoch) return
     errorMessage.value = error instanceof Error ? error.message : 'Unable to load chat session.'
   } finally {
-    sessionLoading.value = false
+    if (!silent && epoch === sessionLoadEpoch) {
+      sessionLoading.value = false
+    }
   }
 
   if (loaded) {
-    await scrollToBottom(true)
+    if (silent) {
+      keepPinnedToBottom()
+    } else {
+      await scrollToBottom(true)
+    }
   }
 }
 
@@ -810,26 +840,35 @@ async function deleteMessage(message: LocalMessage) {
 }
 
 async function searchCirculars() {
+  contextSearchController?.abort()
   if (activeSessionIsWorkspace.value) {
     searchResults.value = []
+    searchLoading.value = false
     return
   }
 
   const query = contextQuery.value.trim()
   if (query.length < 2) {
     searchResults.value = []
+    searchLoading.value = false
     return
   }
 
+  const controller = new AbortController()
+  contextSearchController = controller
   searchLoading.value = true
 
   try {
-    const response = await getCircularSearch({ q: query, page: 1, per_page: 8 })
+    const response = await getCircularSearch({ q: query, page: 1, per_page: 8 }, controller.signal)
+    if (controller !== contextSearchController) return
     searchResults.value = response.items
   } catch {
+    if (controller !== contextSearchController) return
     searchResults.value = []
   } finally {
-    searchLoading.value = false
+    if (controller === contextSearchController) {
+      searchLoading.value = false
+    }
   }
 }
 
@@ -843,25 +882,22 @@ async function loadCircularContextFromQuery() {
   const ids = value
     .split(',')
     .map((item) => item.trim())
-    .filter(Boolean)
+    .filter((id) => id && !isSelected(id))
 
-  for (const id of ids) {
-    if (isSelected(id)) {
-      continue
-    }
-
-    try {
-      const circular = await getCircularDetail(id)
-      addContext(circular)
-    } catch (error) {
+  const settled = await Promise.allSettled(ids.map((id) => getCircularDetail(id)))
+  settled.forEach((result, index) => {
+    if (result.status === 'fulfilled') {
+      addContext(result.value)
+    } else {
+      const error = result.reason
       toast.add({
         severity: 'warn',
         summary: 'Context skipped',
-        detail: error instanceof Error ? error.message : `Unable to load circular ${id}.`,
+        detail: error instanceof Error ? error.message : `Unable to load circular ${ids[index]}.`,
         life: 5000,
       })
     }
-  }
+  })
 
   await router.replace({ path: '/chat' })
 }
@@ -1009,7 +1045,7 @@ async function generateMessage(
           } else if (status.phase === 'thinking') {
             activityLabel.value = turnSteps.value.length ? 'Reading results' : 'Thinking'
           }
-          void scrollToBottom()
+          keepPinnedToBottom()
         },
         onToken: (content) => {
           activityLabel.value = 'Writing answer'
@@ -1052,7 +1088,7 @@ async function generateMessage(
           messages.value.filter((message) => message.role === 'assistant').length,
         )
       }
-      await loadSession(currentSessionId.value)
+      await loadSession(currentSessionId.value, { silent: true })
     } else {
       messages.value = messages.value.filter((message) => message.id !== assistantId)
     }
@@ -1064,11 +1100,13 @@ async function generateMessage(
       .filter((message) => !(message.pending && message.role === 'assistant' && !message.content.trim()))
       .map((message) => (message.pending ? { ...message, pending: false } : message))
 
+    preloadCircularCitations()
+
     if (turnError) {
       errorMessage.value = turnError
     }
-    await loadSessions()
-    await scrollToBottom(true)
+    void loadSessions()
+    keepPinnedToBottom()
   }
 }
 
@@ -1224,17 +1262,16 @@ watch(contextQuery, () => {
 
 watch(selectedCirculars, (circulars) => {
   circulars.forEach(cacheCircularCitation)
-}, { immediate: true, deep: true })
-
-watch(messages, preloadCircularCitations, { deep: true })
+}, { immediate: true })
 
 // A resolved label changes what a citation pill should say, so memoised renders
 // have to be invalidated when the cache grows.
 watch(circularCitationCache, () => {
   citationVersion.value += 1
-}, { deep: true })
+})
 
 watch(() => route.params.sessionId, (raw) => {
+  if (!route.path.startsWith('/chat')) return
   const sessionId = Array.isArray(raw) ? raw[0] : raw
   if (!sessionId) return
   const decoded = decodeURIComponent(sessionId)
@@ -1242,11 +1279,14 @@ watch(() => route.params.sessionId, (raw) => {
   void loadSession(decoded)
 })
 
+let initialMountDone = false
+
 onMounted(async () => {
   // Not awaited: it probes the provider over the network, and nothing on this page has
   // to wait for the answer.
   void loadLlmStatus()
   await loadSessions()
+  initialMountDone = true
   const raw = route.params.sessionId
   const sessionId = Array.isArray(raw) ? raw[0] : raw
   if (sessionId) {
@@ -1260,9 +1300,22 @@ onMounted(async () => {
   focusComposer()
 })
 
+onActivated(async () => {
+  if (!initialMountDone) return
+  if (route.query.workspace) {
+    await loadSessions()
+    if (await loadWorkspaceSessionFromQuery()) return
+  }
+  if (route.query.circular_ids) {
+    await loadCircularContextFromQuery()
+  }
+  focusComposer()
+})
+
 onBeforeUnmount(() => {
   stopElapsedTimer()
   window.clearTimeout(searchTimer)
+  contextSearchController?.abort()
   if (streamFrame) window.cancelAnimationFrame(streamFrame)
   streamController?.abort()
 })
@@ -1518,7 +1571,7 @@ onBeforeUnmount(() => {
         <template v-else>
           <article
             v-for="(message, index) in messages"
-            :key="message.id"
+            :key="message.renderKey || message.id"
             :class="messageClass(message.role)"
           >
             <div class="chat-message-meta">
@@ -1690,7 +1743,7 @@ onBeforeUnmount(() => {
             <div
               v-else-if="message.role === 'assistant'"
               class="markdown-body"
-              v-html="renderMarkdown(message.content)"
+              v-html="renderMarkdown(message.content, !message.pending)"
               @click="handleCitationClick"
             />
             <p v-else>{{ message.content }}</p>
@@ -1778,7 +1831,7 @@ onBeforeUnmount(() => {
           v-if="!pinnedToBottom && messages.length"
           type="button"
           class="jump-latest"
-          @click="scrollToBottom(true)"
+          @click="scrollToBottom(true, true)"
         >
           <i class="pi pi-arrow-down" />
           <span>Jump to latest</span>

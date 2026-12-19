@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { displayTitle } from '@/lib/displayTitle'
-import { computed, defineAsyncComponent, nextTick, onMounted, ref, watch } from 'vue'
+import { formatDate as formatCalendarDate, formatMonth } from '@/lib/formatDate'
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useToast } from 'primevue/usetoast'
 import Button from 'primevue/button'
@@ -22,6 +23,7 @@ import {
   getLaws,
   getLawTypes,
   getMostCitedLaws,
+  prefetchLaw,
   startLawGeneration,
   type LawDetail,
   type LawGenerationAction,
@@ -77,8 +79,11 @@ const MATCH_PREVIEW = 4
 
 let searchTimer: ReturnType<typeof setTimeout> | null = null
 let searchController: AbortController | null = null
+let detailController: AbortController | null = null
+let detailEpoch = 0
+let prefetchTimer: ReturnType<typeof setTimeout> | null = null
 
-const selectedId = computed(() => (route.params.id as string) || '')
+const selectedId = computed(() => (route.path.startsWith('/laws') ? ((route.params.id as string) || '') : ''))
 
 const childrenByParent = computed(() => {
   const map = new Map<string, LawSummary[]>()
@@ -518,11 +523,6 @@ const editionLines = computed(() => {
     })
 })
 
-/** "Jun 2026": a card says how recently a document was cited, not on which day. */
-function formatMonth(value: string): string {
-  return new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'short' }).format(new Date(value))
-}
-
 /**
  * The muted line on a landing card: the edition, how much of it there is, and when a
  * circular last cited it. Said in the rail's own terms (`subLine`), minus the type —
@@ -554,9 +554,7 @@ function loadMostCited() {
 }
 
 function formatDate(value?: string | null): string {
-  if (!value) return 'an unknown date'
-  return new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'short', day: '2-digit' })
-    .format(new Date(value))
+  return formatCalendarDate(value, 'an unknown date')
 }
 
 /* ---- AI analysis rail ------------------------------------------------------------ */
@@ -571,7 +569,7 @@ const { isAdmin, load: loadCurrentUser } = useCurrentUser()
 const { activeJob, generate: startGeneration, stop: stopGeneration } = useAiGeneration({
   start: (feature) => startLawGeneration(selectedId.value, feature as LawGenerationAction),
   refresh: async () => {
-    detail.value = await getLawDetail(selectedId.value)
+    detail.value = await getLawDetail(selectedId.value, { force: true })
   },
   subject: 'document',
 })
@@ -993,11 +991,30 @@ async function loadCorpus() {
   }
 }
 
+function scheduleLawPrefetch(id: string) {
+  if (prefetchTimer) clearTimeout(prefetchTimer)
+  prefetchTimer = setTimeout(() => {
+    prefetchLaw(id)
+  }, 80)
+}
+
+function cancelLawPrefetch() {
+  if (prefetchTimer) clearTimeout(prefetchTimer)
+}
+
 async function loadDetail(id: string) {
+  detailController?.abort()
   if (!id) {
+    detailEpoch += 1
     detail.value = null
+    detailLoading.value = false
+    detailError.value = ''
     return
   }
+  const controller = new AbortController()
+  detailController = controller
+  const epoch = ++detailEpoch
+
   detailLoading.value = true
   detailError.value = ''
   provenanceOpen.value = false
@@ -1005,7 +1022,9 @@ async function loadDetail(id: string) {
   // onto the one we just opened.
   stopGeneration()
   try {
-    detail.value = await getLawDetail(id)
+    const loaded = await getLawDetail(id, controller.signal)
+    if (epoch !== detailEpoch || controller.signal.aborted) return
+    detail.value = loaded
     // Keep a part's container open so the reader is never shown without its context,
     // and open a container reached by deep link so its parts are there to pick from.
     const next = new Set(expanded.value)
@@ -1018,10 +1037,13 @@ async function loadDetail(id: string) {
     expanded.value = next
     void revealSelected()
   } catch (error) {
+    if (epoch !== detailEpoch || (error instanceof DOMException && error.name === 'AbortError')) return
     detail.value = null
     detailError.value = (error as Error).message || 'Could not load this document'
   } finally {
-    detailLoading.value = false
+    if (epoch === detailEpoch) {
+      detailLoading.value = false
+    }
   }
 }
 
@@ -1030,6 +1052,7 @@ function runSearch() {
   searchController?.abort()
 
   if (!value) {
+    searchController = null
     matches.value = null
     matchTotal.value = 0
     searching.value = false
@@ -1038,22 +1061,27 @@ function runSearch() {
 
   searching.value = true
   expandedMatches.value = new Set()
-  searchController = new AbortController()
+  const controller = new AbortController()
+  searchController = controller
   // 100 is the API's ceiling. Worth asking for now that hits fold into their container —
   // "bank" matches all 133 documents, and 50 flat rows was a silent truncation.
-  getLaws({ q: value, doc_type: typeFilter.value || undefined, per_page: 100 }, searchController.signal)
+  getLaws({ q: value, doc_type: typeFilter.value || undefined, per_page: 100 }, controller.signal)
     .then((response) => {
+      if (controller !== searchController) return
       matches.value = response.items
       matchTotal.value = response.total
     })
     .catch((error) => {
+      if (controller !== searchController) return
       if ((error as Error).name !== 'AbortError') {
         matches.value = []
         matchTotal.value = 0
       }
     })
     .finally(() => {
-      searching.value = false
+      if (controller === searchController) {
+        searching.value = false
+      }
     })
 }
 
@@ -1087,6 +1115,13 @@ onMounted(() => {
     .catch(() => {
       corpusTypes.value = []
     })
+})
+
+onBeforeUnmount(() => {
+  if (searchTimer) clearTimeout(searchTimer)
+  if (prefetchTimer) clearTimeout(prefetchTimer)
+  searchController?.abort()
+  detailController?.abort()
 })
 </script>
 
@@ -1236,6 +1271,9 @@ onMounted(() => {
                   class="sbp-row node"
                   :class="{ 'is-selected': doc.id === selectedId }"
                   :aria-expanded="isContainer(doc) ? expanded.has(doc.id) : undefined"
+                  @pointerenter="scheduleLawPrefetch(doc.id)"
+                  @pointerleave="cancelLawPrefetch"
+                  @focus="scheduleLawPrefetch(doc.id)"
                   @click="select(doc)"
                 >
                   <span class="node-caret">
@@ -1268,6 +1306,9 @@ onMounted(() => {
                     type="button"
                     class="sbp-row node is-child"
                     :class="{ 'is-selected': child.id === selectedId }"
+                    @pointerenter="scheduleLawPrefetch(child.id)"
+                    @pointerleave="cancelLawPrefetch"
+                    @focus="scheduleLawPrefetch(child.id)"
                     @click="select(child)"
                   >
                     <span class="node-body">
@@ -1289,6 +1330,9 @@ onMounted(() => {
               class="sbp-row node"
               :class="{ 'is-selected': entry.doc.id === selectedId }"
               :aria-expanded="isContainer(entry.doc) ? expanded.has(entry.doc.id) : undefined"
+              @pointerenter="scheduleLawPrefetch(entry.doc.id)"
+              @pointerleave="cancelLawPrefetch"
+              @focus="scheduleLawPrefetch(entry.doc.id)"
               @click="select(entry.doc)"
             >
               <span class="node-caret">
@@ -1322,6 +1366,9 @@ onMounted(() => {
                 type="button"
                 class="sbp-row node is-child"
                 :class="{ 'is-selected': child.id === selectedId }"
+                @pointerenter="scheduleLawPrefetch(child.id)"
+                @pointerleave="cancelLawPrefetch"
+                @focus="scheduleLawPrefetch(child.id)"
                 @click="select(child)"
               >
                 <span class="node-body">
@@ -1349,7 +1396,7 @@ onMounted(() => {
       @dblclick="libraryPane.resetToDefault"
     />
 
-    <section class="laws-reader">
+    <section class="laws-reader" :class="{ 'is-loading': detailLoading && Boolean(detail) }">
       <!-- Phone only: the reader replaces the tree on that tier rather than sitting
            beside it, so it needs its own way back. -->
       <button type="button" class="detail-back reader-back" aria-label="Back to the library" @click="router.push('/laws')">
@@ -1358,12 +1405,12 @@ onMounted(() => {
       </button>
 
       <StateBlock
-        v-if="detailLoading"
+        v-if="detailLoading && !detail"
         state="loading"
         title="Opening the document"
       />
       <StateBlock
-        v-else-if="detailError"
+        v-else-if="detailError && !detail"
         state="error"
         title="Could not open this document"
         :message="detailError"
@@ -1675,7 +1722,14 @@ onMounted(() => {
           </header>
           <ol class="cited-grid">
             <li v-for="item in mostCited" :key="item.document.id">
-              <button type="button" class="cited-card" @click="select(item.document)">
+              <button
+                type="button"
+                class="cited-card"
+                @pointerenter="scheduleLawPrefetch(item.document.id)"
+                @pointerleave="cancelLawPrefetch"
+                @focus="scheduleLawPrefetch(item.document.id)"
+                @click="select(item.document)"
+              >
                 <span class="cited-card-top">
                   <span class="sbp-badge">{{ typeLabel(item.document.doc_type) }}</span>
                   <span class="cited-count">

@@ -1,42 +1,35 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, onMounted, ref, watch } from 'vue'
-import { marked } from 'marked'
-import DOMPurify from 'dompurify'
+import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import Accordion from 'primevue/accordion'
 import AccordionPanel from 'primevue/accordionpanel'
 import AccordionHeader from 'primevue/accordionheader'
 import AccordionContent from 'primevue/accordioncontent'
 import Button from 'primevue/button'
-import Column from 'primevue/column'
-import DataTable from 'primevue/datatable'
 import Dialog from 'primevue/dialog'
 import InputText from 'primevue/inputtext'
 import Message from 'primevue/message'
 import ProgressSpinner from 'primevue/progressspinner'
 import Tag from 'primevue/tag'
+import EcoDataTable from '@/components/EcoDataTable.vue'
 import StateBlock from '@/components/StateBlock.vue'
 import {
   getEcoDataEntries,
   getEcoDataPdfSummary,
-  type EcoDataEntry
+  type EcoDataEntry,
 } from '@/lib/api'
 
 // Asynchronous component for PDF preview dialog
 const PdfPreviewDialog = defineAsyncComponent(() => import('@/components/PdfPreviewDialog.vue'))
 
-// Configure marked options
-marked.use({
-  breaks: true,
-  gfm: true,
-})
-
 const allEntries = ref<EcoDataEntry[]>([])
 const loading = ref(false)
 const error = ref('')
 const searchQuery = ref('')
+const debouncedQuery = ref('')
+let filterTimer: ReturnType<typeof setTimeout> | null = null
 
-// Active accordion section indexes
-const activeSectionIndexes = ref<string[]>([])
+// Active accordion section keys (keyed by section name so toggling stays stable across filters)
+const activeSections = ref<string[]>([])
 const activeSubsectionIndexes = ref<Record<string, string[]>>({})
 
 // Dialog visibility states
@@ -47,15 +40,29 @@ const pdfUrl = ref('')
 const summaryDialogVisible = ref(false)
 const summaryTitle = ref('')
 const summaryUrl = ref('')
-const summaryText = ref('')
+const renderedSummary = ref('')
 const summaryLoading = ref(false)
 const summaryError = ref('')
 
-async function fetchEntries() {
+let markdownConfigured = false
+
+async function renderSummaryMarkdown(markdown: string): Promise<string> {
+  const [{ marked }, { default: DOMPurify }] = await Promise.all([
+    import('marked'),
+    import('dompurify'),
+  ])
+  if (!markdownConfigured) {
+    marked.use({ breaks: true, gfm: true })
+    markdownConfigured = true
+  }
+  return DOMPurify.sanitize(marked.parse(markdown) as string, { USE_PROFILES: { html: true } })
+}
+
+async function fetchEntries(force = false) {
   loading.value = true
   error.value = ''
   try {
-    allEntries.value = await getEcoDataEntries()
+    allEntries.value = await getEcoDataEntries(force)
   } catch (err) {
     error.value = err instanceof Error ? err.message : 'Failed to load EcoData entries'
   } finally {
@@ -63,119 +70,163 @@ async function fetchEntries() {
   }
 }
 
+watch(searchQuery, (next) => {
+  if (filterTimer) clearTimeout(filterTimer)
+  if (!next.trim()) {
+    debouncedQuery.value = ''
+    return
+  }
+  filterTimer = setTimeout(() => {
+    debouncedQuery.value = next
+  }, 180)
+})
+
 const filteredEntries = computed(() => {
-  const query = searchQuery.value.trim().toLowerCase()
+  const query = debouncedQuery.value.trim().toLowerCase()
   if (!query) {
     return allEntries.value
   }
-  return allEntries.value.filter((e) => {
-    return (
-      e.description?.toLowerCase().includes(query) ||
-      e.section?.toLowerCase().includes(query) ||
-      e.subsection?.toLowerCase().includes(query) ||
-      e.frequency?.toLowerCase().includes(query)
-    )
-  })
+  return allEntries.value.filter((e) =>
+    e.description?.toLowerCase().includes(query) ||
+    e.section?.toLowerCase().includes(query) ||
+    e.subsection?.toLowerCase().includes(query) ||
+    e.frequency?.toLowerCase().includes(query),
+  )
 })
 
-const quickLinks = computed(() => {
-  return filteredEntries.value.filter((e) => e.is_quick_link)
+const quickLinks = computed(() => filteredEntries.value.filter((e) => e.is_quick_link))
+
+/** Precompute DB order of sections and subsections once per load in O(N) instead of O(S * N). */
+const sectionOrdering = computed(() => {
+  const sections: string[] = []
+  const seenSections = new Set<string>()
+  const subsectionsBySection = new Map<string, string[]>()
+  const seenSubsections = new Map<string, Set<string>>()
+
+  for (const entry of allEntries.value) {
+    if (entry.is_quick_link) continue
+    if (!seenSections.has(entry.section)) {
+      seenSections.add(entry.section)
+      sections.push(entry.section)
+    }
+    if (entry.subsection) {
+      let seen = seenSubsections.get(entry.section)
+      if (!seen) {
+        seen = new Set()
+        seenSubsections.set(entry.section, seen)
+        subsectionsBySection.set(entry.section, [])
+      }
+      if (!seen.has(entry.subsection)) {
+        seen.add(entry.subsection)
+        subsectionsBySection.get(entry.section)!.push(entry.subsection)
+      }
+    }
+  }
+
+  return { sections, subsectionsBySection }
 })
 
 interface GroupedSection {
   name: string
   entries: EcoDataEntry[]
-  subsections: Record<string, EcoDataEntry[]>
+  subsections: Array<{ name: string; entries: EcoDataEntry[] }>
   totalCount: number
 }
 
-const groupedSections = computed(() => {
-  const sectionsMap: Record<string, GroupedSection> = {}
+const groupedSections = computed<GroupedSection[]>(() => {
+  const sectionsMap = new Map<string, {
+    entries: EcoDataEntry[]
+    subsections: Map<string, EcoDataEntry[]>
+    totalCount: number
+  }>()
 
   for (const entry of filteredEntries.value) {
     if (entry.is_quick_link) continue
-
-    const sec = entry.section
-    const subsec = entry.subsection || ''
-
-    if (!sectionsMap[sec]) {
-      sectionsMap[sec] = {
-        name: sec,
-        entries: [],
-        subsections: {},
-        totalCount: 0,
-      }
+    let bucket = sectionsMap.get(entry.section)
+    if (!bucket) {
+      bucket = { entries: [], subsections: new Map(), totalCount: 0 }
+      sectionsMap.set(entry.section, bucket)
     }
-
-    if (subsec) {
-      if (!sectionsMap[sec].subsections[subsec]) {
-        sectionsMap[sec].subsections[subsec] = []
+    if (entry.subsection) {
+      let sub = bucket.subsections.get(entry.subsection)
+      if (!sub) {
+        sub = []
+        bucket.subsections.set(entry.subsection, sub)
       }
-      sectionsMap[sec].subsections[subsec].push(entry)
+      sub.push(entry)
     } else {
-      sectionsMap[sec].entries.push(entry)
+      bucket.entries.push(entry)
     }
-    sectionsMap[sec].totalCount++
-  }
-
-  // Preserve the database sort order of sections
-  const orderOfSections: string[] = []
-  for (const entry of allEntries.value) {
-    if (entry.is_quick_link) continue
-    if (!orderOfSections.includes(entry.section)) {
-      orderOfSections.push(entry.section)
-    }
+    bucket.totalCount++
   }
 
   const result: GroupedSection[] = []
-  for (const secName of orderOfSections) {
-    if (sectionsMap[secName]) {
-      // Order the subsections inside each section based on their first appearance in database order
-      const orderOfSubsections: string[] = []
-      for (const entry of allEntries.value) {
-        if (entry.is_quick_link) continue
-        if (entry.section === secName && entry.subsection) {
-          if (!orderOfSubsections.includes(entry.subsection)) {
-            orderOfSubsections.push(entry.subsection)
-          }
-        }
-      }
-
-      const orderedSubsections: Record<string, EcoDataEntry[]> = {}
-      for (const subName of orderOfSubsections) {
-        if (sectionsMap[secName].subsections[subName]) {
-          orderedSubsections[subName] = sectionsMap[secName].subsections[subName]
-        }
-      }
-      sectionsMap[secName].subsections = orderedSubsections
-
-      result.push(sectionsMap[secName])
+  for (const secName of sectionOrdering.value.sections) {
+    const bucket = sectionsMap.get(secName)
+    if (!bucket) continue
+    const subOrder = sectionOrdering.value.subsectionsBySection.get(secName) ?? []
+    const orderedSubsections: Array<{ name: string; entries: EcoDataEntry[] }> = []
+    for (const subName of subOrder) {
+      const items = bucket.subsections.get(subName)
+      if (items?.length) orderedSubsections.push({ name: subName, entries: items })
     }
+    result.push({
+      name: secName,
+      entries: bucket.entries,
+      subsections: orderedSubsections,
+      totalCount: bucket.totalCount,
+    })
   }
   return result
 })
 
-watch(groupedSections, (newVal) => {
-  if (activeSectionIndexes.value.length === 0 && newVal.length > 0) {
-    activeSectionIndexes.value = newVal.map((_, i) => String(i))
-  }
+const allExpanded = computed(() =>
+  groupedSections.value.length > 0 && activeSections.value.length >= groupedSections.value.length,
+)
 
-  for (const section of newVal) {
-    if (!(section.name in activeSubsectionIndexes.value)) {
-      activeSubsectionIndexes.value[section.name] = Object.keys(section.subsections)
-    }
+function toggleExpandAll() {
+  if (allExpanded.value) {
+    activeSections.value = []
+    activeSubsectionIndexes.value = {}
+    return
   }
-}, { immediate: true })
-
-function frequencySeverity(freq: string): 'success' | 'info' | 'warn' | 'danger' | 'secondary' {
-  const f = freq.toLowerCase()
-  if (f === 'daily') return 'success'
-  if (f === 'weekly') return 'info'
-  if (f === 'monthly') return 'secondary'
-  if (f === 'quarterly' || f === 'half yearly') return 'warn'
-  if (f === 'annual') return 'danger'
-  return 'secondary'
+  activeSections.value = groupedSections.value.map((section) => section.name)
+  const nextSub: Record<string, string[]> = {}
+  for (const section of groupedSections.value) {
+    nextSub[section.name] = section.subsections.map((sub) => sub.name)
+  }
+  activeSubsectionIndexes.value = nextSub
 }
+
+watch(
+  [groupedSections, debouncedQuery],
+  ([sections, activeQuery]) => {
+    if (!sections.length) return
+    if (activeQuery.trim()) {
+      // Auto-expand matching sections and subsections while actively filtering.
+      activeSections.value = sections.map((section) => section.name)
+      const nextSub: Record<string, string[]> = {}
+      for (const section of sections) {
+        nextSub[section.name] = section.subsections.map((sub) => sub.name)
+      }
+      activeSubsectionIndexes.value = nextSub
+      return
+    }
+    // On initial browse, open only the first section (and its first subsection) so we
+    // don't mount every statistical table in the corpus at once.
+    if (!activeSections.value.length) {
+      const first = sections[0]
+      activeSections.value = [first.name]
+      if (first.subsections.length && !activeSubsectionIndexes.value[first.name]?.length) {
+        activeSubsectionIndexes.value = {
+          ...activeSubsectionIndexes.value,
+          [first.name]: [first.subsections[0].name],
+        }
+      }
+    }
+  },
+  { immediate: true },
+)
 
 function openPdfPreview(entry: EcoDataEntry) {
   if (!entry.url) return
@@ -189,7 +240,7 @@ async function openSummary(entry: EcoDataEntry) {
 
   summaryTitle.value = entry.description
   summaryUrl.value = entry.url
-  summaryText.value = ''
+  renderedSummary.value = ''
   summaryError.value = ''
   summaryDialogVisible.value = true
   summaryLoading.value = true
@@ -199,7 +250,7 @@ async function openSummary(entry: EcoDataEntry) {
     if (res.error) {
       summaryError.value = res.error
     } else if (res.summary) {
-      summaryText.value = res.summary
+      renderedSummary.value = await renderSummaryMarkdown(res.summary)
     } else {
       summaryError.value = 'No summary content returned from server.'
     }
@@ -210,14 +261,12 @@ async function openSummary(entry: EcoDataEntry) {
   }
 }
 
-// Called from the template this re-parsed the whole summary on every re-render of the
-// view — typing in the search box was enough — rather than when the summary changed.
-const renderedSummary = computed(() => (summaryText.value
-  ? DOMPurify.sanitize(marked.parse(summaryText.value) as string, { USE_PROFILES: { html: true } })
-  : ''))
-
 onMounted(() => {
   void fetchEntries()
+})
+
+onBeforeUnmount(() => {
+  if (filterTimer) clearTimeout(filterTimer)
 })
 </script>
 
@@ -257,7 +306,17 @@ onMounted(() => {
         </a>
       </div>
 
-      <Button class="refresh-button" label="Refresh" icon="pi pi-refresh" :loading="loading" @click="fetchEntries" />
+      <div class="toolbar-actions">
+        <Button
+          v-if="groupedSections.length > 1"
+          :label="allExpanded ? 'Collapse all' : 'Expand all'"
+          :icon="allExpanded ? 'pi pi-angle-double-up' : 'pi pi-angle-double-down'"
+          size="small"
+          text
+          @click="toggleExpandAll"
+        />
+        <Button class="refresh-button" label="Refresh" icon="pi pi-refresh" :loading="loading" @click="fetchEntries(true)" />
+      </div>
     </div>
 
     <!-- Loading State -->
@@ -276,7 +335,7 @@ onMounted(() => {
         title="Connection Error"
         :message="error"
         action-label="Retry"
-        @action="fetchEntries"
+        @action="fetchEntries(true)"
       />
     </div>
 
@@ -287,7 +346,7 @@ onMounted(() => {
         title="No Economic Data Available"
         message="The statistical index cache is empty."
         action-label="Reload"
-        @action="fetchEntries"
+        @action="fetchEntries(true)"
       />
     </div>
 
@@ -304,13 +363,12 @@ onMounted(() => {
 
     <!-- Main Content -->
     <div v-else class="eco-data-content">
-      <!-- Sections Accordion -->
       <div class="accordion-container">
-        <Accordion v-model:value="activeSectionIndexes" multiple class="section-accordion">
+        <Accordion v-model:value="activeSections" multiple class="section-accordion">
           <AccordionPanel
-            v-for="(section, secIndex) in groupedSections"
+            v-for="section in groupedSections"
             :key="section.name"
-            :value="String(secIndex)"
+            :value="section.name"
           >
             <AccordionHeader>
               <div class="flex items-center justify-between w-full pr-4">
@@ -319,258 +377,38 @@ onMounted(() => {
               </div>
             </AccordionHeader>
             <AccordionContent>
-              <!-- Direct Entries Table -->
               <div v-if="section.entries.length" class="table-shell mb-4">
-                <DataTable :value="section.entries" striped-rows table-style="min-width: 50rem">
-                  <Column field="description" header="Description" class="eco-col eco-col-description">
-                    <template #body="{ data }">
-                      <a
-                        v-if="data.url"
-                        :href="data.url"
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        class="record-title"
-                      >
-                        {{ data.description }}
-                      </a>
-                      <span v-else>{{ data.description }}</span>
-                    </template>
-                  </Column>
-
-                  <Column field="frequency" header="Frequency" style="width: 10rem" class="text-center eco-col eco-col-frequency">
-                    <template #body="{ data }">
-                      <Tag
-                        v-if="data.frequency"
-                        :value="data.frequency"
-                        :severity="frequencySeverity(data.frequency)"
-                      />
-                      <span v-else class="muted-text">-</span>
-                    </template>
-                  </Column>
-
-                  <Column field="format_type" header="Format" style="width: 6rem" class="text-center eco-col eco-col-format">
-                    <template #body="{ data }">
-                      <Button
-                        v-if="data.format_type === 'xlsx' || data.format_type === 'xls'"
-                        as="a"
-                        :href="data.format_url"
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        icon="pi pi-file-excel"
-                        text
-                        rounded
-                        severity="success"
-                        title="Download Excel"
-                      />
-                      <Button
-                        v-else-if="data.format_type === 'pdf'"
-                        as="a"
-                        :href="data.format_url"
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        icon="pi pi-file-pdf"
-                        text
-                        rounded
-                        severity="danger"
-                        title="Download PDF"
-                      />
-                      <span v-else class="muted-text">-</span>
-                    </template>
-                  </Column>
-
-                  <Column field="last_update" header="Last Update" style="width: 10rem" class="text-center eco-col eco-col-update">
-                    <template #body="{ data }">
-                      <a
-                        v-if="data.last_update?.toLowerCase().includes('easydata')"
-                        href="https://easydata.sbp.org.pk"
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        class="easydata-link"
-                      >
-                        <i class="pi pi-database" /> EasyData
-                      </a>
-                      <span v-else-if="data.last_update">{{ data.last_update }}</span>
-                      <span v-else class="muted-text">-</span>
-                    </template>
-                  </Column>
-
-                  <Column field="archive_url" header="Archive" style="width: 8rem" class="text-center eco-col eco-col-archive">
-                    <template #body="{ data }">
-                      <a
-                        v-if="data.archive_url"
-                        :href="data.archive_url"
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        class="archive-link"
-                      >
-                        <i class="pi pi-box" /> Archive
-                      </a>
-                      <span v-else class="muted-text">-</span>
-                    </template>
-                  </Column>
-
-                  <Column header="Actions" style="width: 10rem" class="text-center eco-col eco-col-actions">
-                    <template #body="{ data }">
-                      <div class="row-actions justify-center">
-                        <Button
-                          v-if="data.can_summarize"
-                          icon="pi pi-sparkles"
-                          label="Summary"
-                          size="small"
-                          outlined
-                          severity="primary"
-                          @click="openSummary(data)"
-                        />
-                        <Button
-                          v-else-if="data.url?.toLowerCase().split('?', 1)[0].endsWith('.pdf')"
-                          icon="pi pi-eye"
-                          label="Preview"
-                          size="small"
-                          outlined
-                          severity="secondary"
-                          @click="openPdfPreview(data)"
-                        />
-                        <span v-else class="muted-text">-</span>
-                      </div>
-                    </template>
-                  </Column>
-                </DataTable>
+                <EcoDataTable
+                  :entries="section.entries"
+                  @preview="openPdfPreview"
+                  @summary="openSummary"
+                />
               </div>
 
-              <!-- Subsections Accordions -->
-              <div v-if="Object.keys(section.subsections).length" class="subsection-container space-y-4">
+              <div v-if="section.subsections.length" class="subsection-container space-y-4">
                 <Accordion
                   v-model:value="activeSubsectionIndexes[section.name]"
                   multiple
                   class="subsection-accordion"
                 >
                   <AccordionPanel
-                    v-for="(subEntries, subName) in section.subsections"
-                    :key="subName"
-                    :value="subName"
+                    v-for="sub in section.subsections"
+                    :key="sub.name"
+                    :value="sub.name"
                   >
                     <AccordionHeader>
                       <div class="flex items-center justify-between w-full pr-4">
-                        <span class="font-semibold text-sm md:text-base text-color">{{ subName }}</span>
-                        <Tag :value="`${subEntries.length} items`" severity="secondary" class="ml-auto text-xs" />
+                        <span class="font-semibold text-sm md:text-base text-color">{{ sub.name }}</span>
+                        <Tag :value="`${sub.entries.length} items`" severity="secondary" class="ml-auto text-xs" />
                       </div>
                     </AccordionHeader>
                     <AccordionContent>
                       <div class="table-shell">
-                        <DataTable :value="subEntries" striped-rows table-style="min-width: 50rem">
-                          <Column field="description" header="Description" class="eco-col eco-col-description">
-                            <template #body="{ data }">
-                              <a
-                                v-if="data.url"
-                                :href="data.url"
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                class="record-title"
-                              >
-                                {{ data.description }}
-                              </a>
-                              <span v-else>{{ data.description }}</span>
-                            </template>
-                          </Column>
-
-                          <Column field="frequency" header="Frequency" style="width: 10rem" class="text-center eco-col eco-col-frequency">
-                            <template #body="{ data }">
-                              <Tag
-                                v-if="data.frequency"
-                                :value="data.frequency"
-                                :severity="frequencySeverity(data.frequency)"
-                              />
-                              <span v-else class="muted-text">-</span>
-                            </template>
-                          </Column>
-
-                          <Column field="format_type" header="Format" style="width: 6rem" class="text-center eco-col eco-col-format">
-                            <template #body="{ data }">
-                              <Button
-                                v-if="data.format_type === 'xlsx' || data.format_type === 'xls'"
-                                as="a"
-                                :href="data.format_url"
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                icon="pi pi-file-excel"
-                                text
-                                rounded
-                                severity="success"
-                                title="Download Excel"
-                              />
-                              <Button
-                                v-else-if="data.format_type === 'pdf'"
-                                as="a"
-                                :href="data.format_url"
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                icon="pi pi-file-pdf"
-                                text
-                                rounded
-                                severity="danger"
-                                title="Download PDF"
-                              />
-                              <span v-else class="muted-text">-</span>
-                            </template>
-                          </Column>
-
-                          <Column field="last_update" header="Last Update" style="width: 10rem" class="text-center eco-col eco-col-update">
-                            <template #body="{ data }">
-                              <a
-                                v-if="data.last_update?.toLowerCase().includes('easydata')"
-                                href="https://easydata.sbp.org.pk"
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                class="easydata-link"
-                              >
-                                <i class="pi pi-database" /> EasyData
-                              </a>
-                              <span v-else-if="data.last_update">{{ data.last_update }}</span>
-                              <span v-else class="muted-text">-</span>
-                            </template>
-                          </Column>
-
-                          <Column field="archive_url" header="Archive" style="width: 8rem" class="text-center eco-col eco-col-archive">
-                            <template #body="{ data }">
-                              <a
-                                v-if="data.archive_url"
-                                :href="data.archive_url"
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                class="archive-link"
-                              >
-                                <i class="pi pi-box" /> Archive
-                              </a>
-                              <span v-else class="muted-text">-</span>
-                            </template>
-                          </Column>
-
-                          <Column header="Actions" style="width: 10rem" class="text-center eco-col eco-col-actions">
-                            <template #body="{ data }">
-                              <div class="row-actions justify-center">
-                                <Button
-                                  v-if="data.can_summarize"
-                                  icon="pi pi-sparkles"
-                                  label="Summary"
-                                  size="small"
-                                  outlined
-                                  severity="primary"
-                                  @click="openSummary(data)"
-                                />
-                                <Button
-                                  v-else-if="data.url?.toLowerCase().split('?', 1)[0].endsWith('.pdf')"
-                                  icon="pi pi-eye"
-                                  label="Preview"
-                                  size="small"
-                                  outlined
-                                  severity="secondary"
-                                  @click="openPdfPreview(data)"
-                                />
-                                <span v-else class="muted-text">-</span>
-                              </div>
-                            </template>
-                          </Column>
-                        </DataTable>
+                        <EcoDataTable
+                          :entries="sub.entries"
+                          @preview="openPdfPreview"
+                          @summary="openSummary"
+                        />
                       </div>
                     </AccordionContent>
                   </AccordionPanel>
@@ -584,6 +422,7 @@ onMounted(() => {
 
     <!-- PDF Preview Dialog -->
     <PdfPreviewDialog
+      v-if="pdfDialogVisible"
       v-model:visible="pdfDialogVisible"
       :title="pdfTitle"
       :url="pdfUrl"
@@ -623,7 +462,7 @@ onMounted(() => {
         </Message>
 
         <div
-          v-else-if="summaryText"
+          v-else-if="renderedSummary"
           class="markdown-body summary-body mt-2 border border-surface rounded p-4 bg-surface-card"
           v-html="renderedSummary"
         />
@@ -648,8 +487,11 @@ onMounted(() => {
 
 /* Pinned to the last track. Auto-placed, it slid into the 3fr quick-links track
    whenever there were no quick links and stretched ~900px wide. */
-.refresh-button {
+.toolbar-actions {
   grid-column: -2 / -1;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
 }
 
 .eco-data-search {
@@ -752,13 +594,6 @@ onMounted(() => {
   background: color-mix(in srgb, var(--sbp-green) 5%, var(--sbp-surface));
 }
 
-.eco-data-view :deep(.p-datatable-header-cell),
-.eco-data-view :deep(.p-datatable-tbody > tr > td) {
-  padding: 0.32rem 0.5rem;
-  font-size: var(--sbp-fs-sm);
-  line-height: 1.25;
-}
-
 .eco-data-view :deep(.p-tag) {
   padding: 0.15rem 0.38rem;
   font-size: var(--sbp-fs-meta);
@@ -777,30 +612,6 @@ onMounted(() => {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: 0.35rem;
-}
-
-.easydata-link {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.25rem;
-  color: var(--sbp-green-text);
-  font-weight: 600;
-}
-
-.easydata-link:hover {
-  text-decoration: underline;
-}
-
-.archive-link {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.25rem;
-  color: var(--sbp-green-text);
-  font-size: var(--sbp-fs-body);
-}
-
-.archive-link:hover {
-  text-decoration: underline;
 }
 
 .summary-body {

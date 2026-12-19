@@ -14,6 +14,7 @@ import {
   type EntityQueryParams,
   type EntityType,
 } from '@/lib/api'
+import { formatDate } from '@/lib/formatDate'
 
 const router = useRouter()
 
@@ -70,11 +71,6 @@ const total = ref(0)
 const loading = ref(false)
 const errorMessage = ref('')
 const hasSearched = ref(false)
-
-function formatDate(value?: string | null): string {
-  if (!value) return ''
-  return new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'short', day: '2-digit' }).format(new Date(value))
-}
 
 function displayValue(entity: CircularEntity): string {
   const prefix = entity.comparator === 'min' ? '≥ ' : entity.comparator === 'max' ? '≤ ' : ''
@@ -352,6 +348,11 @@ function sourceFlag(entity: CircularEntity): string {
   width: 100%;
   border-collapse: collapse;
   font-size: var(--sbp-fs-body);
+}
+
+.values-table tbody tr {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 42px;
 }
 
 .values-table th,

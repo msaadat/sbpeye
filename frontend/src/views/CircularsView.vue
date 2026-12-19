@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { displayTitle } from '@/lib/displayTitle'
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onActivated, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useConfirm } from 'primevue/useconfirm'
 import { useToast } from 'primevue/usetoast'
@@ -10,7 +10,6 @@ import InputNumber from 'primevue/inputnumber'
 import InputText from 'primevue/inputtext'
 import Message from 'primevue/message'
 import Select from 'primevue/select'
-import CircularDetailPane from '@/components/CircularDetailPane.vue'
 import CircularResultContent from '@/components/CircularResultContent.vue'
 import { useResizablePane } from '@/lib/useResizablePane'
 import {
@@ -24,6 +23,7 @@ import {
   getResearchWorkspace,
   getResearchWorkspaces,
   pinWorkspaceCircular,
+  prefetchCircular,
   updateResearchWorkspace,
   unpinWorkspaceCircular,
   type CircularSummary,
@@ -32,6 +32,10 @@ import {
   type SearchFilters,
   type TagCount,
 } from '@/lib/api'
+
+// Keep Dialog, Popover, ProgressSpinner, and detail components off the initial /circulars
+// critical path until a circular is actually opened.
+const CircularDetailPane = defineAsyncComponent(() => import('@/components/CircularDetailPane.vue'))
 
 interface SelectOption<T = string> { label: string; value: T }
 
@@ -71,8 +75,11 @@ const startYear = ref<number | null>(null)
 const endYear = ref<number | null>(null)
 const sortBy = ref('relevance')
 let searchController: AbortController | undefined
+let prefetchTimer: number | undefined
 
-const selectedCircularId = computed(() => typeof route.params.id === 'string' ? route.params.id : '')
+const selectedCircularId = computed(() =>
+  route.path.startsWith('/circulars') && typeof route.params.id === 'string' ? route.params.id : '',
+)
 const resultsPane = useResizablePane('sbp:resultsPaneWidth', 320, 224, 640)
 const totalPages = computed(() => Math.max(1, Math.ceil(totalRecords.value / perPage.value)))
 const hasFilters = computed(() => Boolean(query.value.trim() || department.value || tag.value || startYear.value || endYear.value))
@@ -349,8 +356,13 @@ async function createWorkspace() {
     newWorkspaceName.value = ''
     creatingWorkspace.value = false
 
-    for (const circularId of selectedIds.value) {
-      workspace = await pinWorkspaceCircular(workspace.id, circularId)
+    if (selectedIds.value.length) {
+      const pinned = await Promise.all(
+        selectedIds.value.map((circularId) => pinWorkspaceCircular(workspace.id, circularId)),
+      )
+      workspace = selectedIds.value.length > 1
+        ? await getResearchWorkspace(workspace.id)
+        : pinned[0]
     }
     upsertWorkspace(workspace)
     await syncRoute()
@@ -419,16 +431,50 @@ function isPinned(id: string): boolean {
   return pinnedIds.value.has(id)
 }
 
+function schedulePrefetch(id: string) {
+  window.clearTimeout(prefetchTimer)
+  prefetchTimer = window.setTimeout(() => {
+    prefetchCircular(id)
+  }, 80)
+}
+
+function cancelPrefetch() {
+  window.clearTimeout(prefetchTimer)
+}
+
 async function togglePinned(id: string) {
   if (!activeWorkspaceId.value && defaultWorkspace.value) activeWorkspaceId.value = defaultWorkspace.value.id
-  if (!activeWorkspaceId.value || workspaceSaving.value) return
+  const current = activeWorkspace.value
+  if (!activeWorkspaceId.value || !current || workspaceSaving.value) return
+  const wasPinned = isPinned(id)
+  const previousSnapshot = { ...current }
+
+  // Optimistic update so the bookmark icon and pinned rail respond immediately.
+  if (wasPinned) {
+    upsertWorkspace({
+      ...current,
+      pinned_circular_ids: current.pinned_circular_ids.filter((item) => item !== id),
+      pinned_circulars: current.pinned_circulars.filter((item) => item.id !== id),
+      pinned_count: Math.max(0, current.pinned_count - 1),
+    })
+  } else {
+    const summary = rows.value.find((row) => row.id === id)
+    upsertWorkspace({
+      ...current,
+      pinned_circular_ids: [...current.pinned_circular_ids, id],
+      pinned_circulars: summary ? [summary, ...current.pinned_circulars] : current.pinned_circulars,
+      pinned_count: current.pinned_count + 1,
+    })
+  }
+
   workspaceSaving.value = true
   try {
-    const workspace = isPinned(id)
+    const workspace = wasPinned
       ? await unpinWorkspaceCircular(activeWorkspaceId.value, id)
       : await pinWorkspaceCircular(activeWorkspaceId.value, id)
     upsertWorkspace(workspace)
   } catch (error) {
+    upsertWorkspace(previousSnapshot)
     toast.add({ severity: 'error', summary: 'Workspace update failed', detail: error instanceof Error ? error.message : 'Unable to update pinned circulars.', life: 6000 })
   } finally {
     workspaceSaving.value = false
@@ -459,9 +505,9 @@ function toggleSelectionMode() {
   if (!selectionMode.value) selectedIds.value = []
 }
 
-async function openCircular(id: string) {
-  await router.push({ path: `/circulars/${id}`, query: routeQuery() })
-  await saveActiveWorkspaceState({ last_circular_id: id })
+function openCircular(id: string) {
+  void router.push({ path: `/circulars/${id}`, query: routeQuery() })
+  void saveActiveWorkspaceState({ last_circular_id: id })
 }
 
 function closeCircular() {
@@ -504,6 +550,8 @@ watch(activeWorkspaceId, (nextWorkspaceId, previousWorkspaceId) => {
   }
 })
 
+let mountedOnce = false
+
 onMounted(async () => {
   readRouteFilters()
   void loadOptions()
@@ -515,9 +563,27 @@ onMounted(async () => {
   const workspacesLoaded = loadWorkspaces()
   if (!routeHasSearchState() && !selectedCircularId.value) await workspacesLoaded
   void loadCirculars()
+  mountedOnce = true
 })
 
-onBeforeUnmount(() => searchController?.abort())
+onActivated(() => {
+  if (!mountedOnce) return
+  // If another view linked to /circulars with explicit search params, honour them.
+  if (routeHasSearchState()) {
+    const nextQ = queryString(route.query.q)
+    const nextDept = queryString(route.query.department) || null
+    const nextTag = queryString(route.query.tag) || null
+    if (nextQ !== query.value || nextDept !== department.value || nextTag !== tag.value) {
+      readRouteFilters()
+      void loadCirculars()
+    }
+  }
+})
+
+onBeforeUnmount(() => {
+  window.clearTimeout(prefetchTimer)
+  searchController?.abort()
+})
 </script>
 
 <template>
@@ -719,6 +785,9 @@ onBeforeUnmount(() => searchController?.abort())
               type="button"
               class="circular-result-item pinned-result-item"
               :class="{ active: circular.id === selectedCircularId }"
+              @pointerenter="schedulePrefetch(circular.id)"
+              @pointerleave="cancelPrefetch"
+              @focus="schedulePrefetch(circular.id)"
               @click="openCircular(circular.id)"
             >
               <span class="result-select" @click.stop>
@@ -748,6 +817,9 @@ onBeforeUnmount(() => searchController?.abort())
             type="button"
             class="circular-result-item"
             :class="{ active: row.id === selectedCircularId }"
+            @pointerenter="schedulePrefetch(row.id)"
+            @pointerleave="cancelPrefetch"
+            @focus="schedulePrefetch(row.id)"
             @click="openCircular(row.id)"
           >
             <span v-if="selectionMode" class="result-select" @click.stop>

@@ -1,3 +1,51 @@
+import { TtlLruCache } from './apiCache'
+
+const FIVE_MINUTES = 5 * 60 * 1000
+const TEN_MINUTES = 10 * 60 * 1000
+
+const circularDetailCache = new TtlLruCache<CircularDetail>(40, FIVE_MINUTES)
+const circularSourceCache = new TtlLruCache<CircularSourceContent>(30, TEN_MINUTES)
+const lawDetailCache = new TtlLruCache<LawDetail>(40, FIVE_MINUTES)
+const departmentsCache = new TtlLruCache<DepartmentCount[]>(1, FIVE_MINUTES)
+const tagsCache = new TtlLruCache<TagCount[]>(1, FIVE_MINUTES)
+const lawTypesCache = new TtlLruCache<LawTypeCount[]>(1, FIVE_MINUTES)
+const mostCitedLawsCache = new TtlLruCache<MostCitedLaw[]>(4, FIVE_MINUTES)
+const ecoDataEntriesCache = new TtlLruCache<EcoDataEntry[]>(1, FIVE_MINUTES)
+
+export function invalidateCircularCache(id: string): void {
+  circularDetailCache.delete(id)
+  circularSourceCache.delete(id)
+}
+
+export function invalidateLawCache(id: string): void {
+  lawDetailCache.delete(id)
+}
+
+export function clearCorpusCaches(): void {
+  circularDetailCache.clear()
+  circularSourceCache.clear()
+  lawDetailCache.clear()
+  departmentsCache.clear()
+  tagsCache.clear()
+  lawTypesCache.clear()
+  mostCitedLawsCache.clear()
+}
+
+export function prefetchCircular(id: string): void {
+  if (!id) return
+  if (!circularDetailCache.hasFresh(id)) {
+    void getCircularDetail(id).catch(() => {})
+  }
+  if (!circularSourceCache.hasFresh(id)) {
+    void getCircularSource(id).catch(() => {})
+  }
+}
+
+export function prefetchLaw(id: string): void {
+  if (!id || lawDetailCache.hasFresh(id)) return
+  void getLawDetail(id).catch(() => {})
+}
+
 export interface IdentityMapping { old_id: string; new_id: string; reference: string; url: string; conflicts: string[] }
 export interface IdentityMaintenance {
   status: string; maintenance: boolean; busy: boolean; can_cancel: boolean; can_apply: boolean;
@@ -1171,13 +1219,15 @@ export async function getCircularSyncStatus(): Promise<CircularSyncStatus> {
 }
 
 export async function startCircularSync(payload: CircularSyncRequest): Promise<CircularSyncStatus> {
-  return requestJson<CircularSyncStatus>('/circulars/sync', {
+  const result = await requestJson<CircularSyncStatus>('/circulars/sync', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
     },
     body: JSON.stringify(payload),
   })
+  clearCorpusCaches()
+  return result
 }
 
 /** Result of one EcoData re-scrape. 409 while another is already running. */
@@ -1255,8 +1305,16 @@ export async function getCircularSearch(
   )
 }
 
-export async function getCircularDetail(id: string): Promise<CircularDetail> {
-  return requestJson<CircularDetail>(`/circulars/${encodeURIComponent(id)}`)
+export async function getCircularDetail(
+  id: string,
+  options?: AbortSignal | { signal?: AbortSignal; force?: boolean },
+): Promise<CircularDetail> {
+  const opts = options instanceof AbortSignal ? { signal: options } : (options ?? {})
+  return circularDetailCache.getOrFetch(
+    id,
+    () => requestJson<CircularDetail>(`/circulars/${encodeURIComponent(id)}`),
+    opts,
+  )
 }
 
 export async function queryCircularEntities(
@@ -1287,8 +1345,16 @@ export async function getCircularConsolidation(id: string): Promise<Consolidatio
   return requestJson<ConsolidationResponse>(`/circulars/${encodeURIComponent(id)}/consolidation`)
 }
 
-export async function getCircularSource(id: string): Promise<CircularSourceContent> {
-  return requestJson<CircularSourceContent>(`/circulars/${encodeURIComponent(id)}/source`)
+export async function getCircularSource(
+  id: string,
+  options?: AbortSignal | { signal?: AbortSignal; force?: boolean },
+): Promise<CircularSourceContent> {
+  const opts = options instanceof AbortSignal ? { signal: options } : (options ?? {})
+  return circularSourceCache.getOrFetch(
+    id,
+    () => requestJson<CircularSourceContent>(`/circulars/${encodeURIComponent(id)}/source`),
+    opts,
+  )
 }
 
 export async function getCircularByUrl(url: string): Promise<CircularSummary> {
@@ -1300,7 +1366,9 @@ export async function openCircularByUrl(url: string): Promise<CircularSummary> {
 }
 
 export async function refreshCircular(id: string): Promise<CircularSummary> {
-  return requestJson<CircularSummary>(`/circulars/${encodeURIComponent(id)}/refresh`, { method: 'POST' })
+  const result = await requestJson<CircularSummary>(`/circulars/${encodeURIComponent(id)}/refresh`, { method: 'POST' })
+  invalidateCircularCache(id)
+  return result
 }
 
 export async function resolveDocument(
@@ -1314,12 +1382,16 @@ export function buildDocumentContentUrl(id: string): string {
   return `${API_BASE}/documents/${encodeURIComponent(id)}/content`
 }
 
-export async function getCircularTags(): Promise<TagCount[]> {
-  return requestJson<TagCount[]>('/circulars/tags')
+export async function getCircularTags(force = false): Promise<TagCount[]> {
+  return tagsCache.getOrFetch('tags', () => requestJson<TagCount[]>('/circulars/tags'), { force })
 }
 
-export async function getCircularDepartments(): Promise<DepartmentCount[]> {
-  return requestJson<DepartmentCount[]>('/circulars/departments')
+export async function getCircularDepartments(force = false): Promise<DepartmentCount[]> {
+  return departmentsCache.getOrFetch(
+    'departments',
+    () => requestJson<DepartmentCount[]>('/circulars/departments'),
+    { force },
+  )
 }
 
 export async function getCircularYears(department: string): Promise<YearCount[]> {
@@ -1400,8 +1472,12 @@ export async function getEcoData(series = 'KIBOR_6M'): Promise<Array<{ date: str
   return requestJson<Array<{ date: string; value: number }>>(`/ecodata${toQueryString({ series })}`)
 }
 
-export async function getEcoDataEntries(): Promise<EcoDataEntry[]> {
-  return requestJson<EcoDataEntry[]>('/ecodata/entries')
+export async function getEcoDataEntries(force = false): Promise<EcoDataEntry[]> {
+  return ecoDataEntriesCache.getOrFetch(
+    'entries',
+    () => requestJson<EcoDataEntry[]>('/ecodata/entries'),
+    { force },
+  )
 }
 
 export interface EcoDataPdfSummaryResponse {
@@ -1948,18 +2024,32 @@ export async function getLaws(
   )
 }
 
-export async function getLawTypes(): Promise<LawTypeCount[]> {
-  return requestJson<LawTypeCount[]>('/laws/types')
+export async function getLawTypes(force = false): Promise<LawTypeCount[]> {
+  return lawTypesCache.getOrFetch('types', () => requestJson<LawTypeCount[]>('/laws/types'), { force })
 }
 
 /** Twelve by default: it fills a grid of one, two, three or four columns without a ragged row. */
-export async function getMostCitedLaws(limit = 12): Promise<MostCitedLaw[]> {
-  const response = await requestJson<{ items: MostCitedLaw[] }>(`/laws/most_cited?limit=${limit}`)
-  return response.items
+export async function getMostCitedLaws(limit = 12, force = false): Promise<MostCitedLaw[]> {
+  return mostCitedLawsCache.getOrFetch(
+    String(limit),
+    async () => {
+      const response = await requestJson<{ items: MostCitedLaw[] }>(`/laws/most_cited?limit=${limit}`)
+      return response.items
+    },
+    { force },
+  )
 }
 
-export async function getLawDetail(id: string, signal?: AbortSignal): Promise<LawDetail> {
-  return requestJson<LawDetail>(`/laws/${encodeURIComponent(id)}`, { signal })
+export async function getLawDetail(
+  id: string,
+  options?: AbortSignal | { signal?: AbortSignal; force?: boolean },
+): Promise<LawDetail> {
+  const opts = options instanceof AbortSignal ? { signal: options } : (options ?? {})
+  return lawDetailCache.getOrFetch(
+    id,
+    () => requestJson<LawDetail>(`/laws/${encodeURIComponent(id)}`),
+    opts,
+  )
 }
 
 export async function startLawGeneration(
@@ -2076,7 +2166,11 @@ export async function uploadLaw(
   }
   if (fields.pin) body.append('pin', 'true')
   // No Content-Type header: the browser sets it with the multipart boundary.
-  return requestJson<LawUploadResult>('/laws/upload', { method: 'POST', body })
+  const result = await requestJson<LawUploadResult>('/laws/upload', { method: 'POST', body })
+  lawDetailCache.clear()
+  lawTypesCache.clear()
+  mostCitedLawsCache.clear()
+  return result
 }
 
 export async function getLawUploads(): Promise<LawUploadRow[]> {
@@ -2084,29 +2178,37 @@ export async function getLawUploads(): Promise<LawUploadRow[]> {
 }
 
 export async function withdrawLaw(id: string): Promise<LawDetail> {
-  return requestJson<LawDetail>(`/laws/${encodeURIComponent(id)}/withdraw`, {
+  const result = await requestJson<LawDetail>(`/laws/${encodeURIComponent(id)}/withdraw`, {
     method: 'POST',
   })
+  lawDetailCache.set(id, result)
+  return result
 }
 
 export async function restoreLaw(id: string): Promise<LawDetail> {
-  return requestJson<LawDetail>(`/laws/${encodeURIComponent(id)}/restore`, {
+  const result = await requestJson<LawDetail>(`/laws/${encodeURIComponent(id)}/restore`, {
     method: 'POST',
   })
+  lawDetailCache.set(id, result)
+  return result
 }
 
 export async function pinLawVersion(id: string, versionId: string): Promise<LawDetail> {
-  return requestJson<LawDetail>(
+  const result = await requestJson<LawDetail>(
     `/laws/${encodeURIComponent(id)}/versions/${encodeURIComponent(versionId)}/pin`,
     { method: 'POST' },
   )
+  lawDetailCache.set(id, result)
+  return result
 }
 
 export async function unpinLawVersion(id: string, versionId: string): Promise<LawDetail> {
-  return requestJson<LawDetail>(
+  const result = await requestJson<LawDetail>(
     `/laws/${encodeURIComponent(id)}/versions/${encodeURIComponent(versionId)}/unpin`,
     { method: 'POST' },
   )
+  lawDetailCache.set(id, result)
+  return result
 }
 
 /** The archived file, served from our disk — never re-fetched from sbp.org.pk. */

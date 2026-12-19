@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useToast } from 'primevue/usetoast'
 import Button from 'primevue/button'
@@ -26,6 +26,7 @@ import {
 import { useResizablePane } from '@/lib/useResizablePane'
 import { circularStanding, standingLabel } from '@/lib/circularStatus'
 import { displayTitle } from '@/lib/displayTitle'
+import { formatDate } from '@/lib/formatDate'
 import { useAiGeneration } from '@/lib/useAiGeneration'
 import { ADMIN_ONLY_EMPTY_HINT, adminOnlyHint, adminOnlyLabel } from '@/lib/adminOnly'
 import { useCurrentUser } from '@/lib/useCurrentUser'
@@ -73,6 +74,8 @@ const graphHeader = computed(
 )
 const detailTab = ref<'document' | 'details'>('document')
 const detailRail = useResizablePane('sbp:detailRailWidth', 336, 240, 480, { reverse: true })
+let loadController: AbortController | null = null
+let loadEpoch = 0
 
 const generationFeatures: Array<{ feature: GenerationFeature; label: string; icon: string }> = [
   { feature: 'summary', label: 'Summary', icon: 'pi pi-align-left' },
@@ -87,12 +90,6 @@ const entityCount = computed(() => circular.value?.entities?.length ?? 0)
 const sourceUrl = computed(() => source.value?.url || circular.value?.url || '')
 const sourceWebsiteUrl = computed(() => source.value?.original_url || circular.value?.url || source.value?.url || '')
 const isPdf = computed(() => source.value?.type === 'pdf' || sourceUrl.value.toLowerCase().split('?', 1)[0].endsWith('.pdf'))
-
-function formatDate(value?: string | null): string {
-  if (!value) return ''
-  return new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'short', day: '2-digit' }).format(new Date(value))
-}
-
 
 function relationshipLabel(value?: string | null): string {
   return (value || 'Related').replace(/[_-]+/g, ' ').replace(/\b\w/g, (match) => match.toUpperCase())
@@ -264,7 +261,7 @@ function navigateFromConsolidated(id: string) {
 }
 
 async function refreshCircular() {
-  circular.value = await getCircularDetail(props.id)
+  circular.value = await getCircularDetail(props.id, { force: true })
 }
 
 const { activeJob, generate: startGeneration, stop: stopPolling } = useAiGeneration({
@@ -278,7 +275,12 @@ function generate(feature: GenerationAction) {
   void startGeneration(feature)
 }
 
-async function loadCircular() {
+async function loadCircular(force = false) {
+  loadController?.abort()
+  const controller = new AbortController()
+  loadController = controller
+  const epoch = ++loadEpoch
+
   stopPolling()
   activeJob.value = null
   consolidatedVisible.value = false
@@ -287,20 +289,22 @@ async function loadCircular() {
   sourceLoading.value = true
   errorMessage.value = ''
   sourceError.value = ''
-  circular.value = null
-  source.value = null
 
   // Two independent reads of the same circular. Awaiting the detail first meant the
   // source request did not leave the browser until the detail response came back, so
   // the pane cost two round trips where it needs one.
   const [detail, sourceContent] = await Promise.allSettled([
-    getCircularDetail(props.id),
-    getCircularSource(props.id),
+    getCircularDetail(props.id, { signal: controller.signal, force }),
+    getCircularSource(props.id, { signal: controller.signal, force }),
   ])
+  if (epoch !== loadEpoch || controller.signal.aborted) return
+
   loading.value = false
   sourceLoading.value = false
 
   if (detail.status === 'rejected') {
+    circular.value = null
+    source.value = null
     errorMessage.value = detail.reason instanceof Error
       ? detail.reason.message
       : 'Unable to load circular detail.'
@@ -309,6 +313,7 @@ async function loadCircular() {
   circular.value = detail.value
 
   if (sourceContent.status === 'rejected') {
+    source.value = null
     sourceError.value = sourceContent.reason instanceof Error
       ? sourceContent.reason.message
       : 'Unable to load circular source.'
@@ -322,7 +327,7 @@ async function refreshFromSbp() {
   refreshingSource.value = true
   try {
     await refreshCircularSource(props.id)
-    await loadCircular()
+    await loadCircular(true)
     toast.add({ severity: 'success', summary: 'Circular refreshed', detail: 'The local copy was updated from SBP.', life: 3500 })
   } catch (error) {
     toast.add({ severity: 'error', summary: 'Refresh failed', detail: error instanceof Error ? error.message : 'Unable to refresh the circular.', life: 6000 })
@@ -349,19 +354,22 @@ onMounted(() => {
   void loadCurrentUser()
   void loadCircular()
 })
-watch(() => props.id, loadCircular)
+onBeforeUnmount(() => {
+  loadController?.abort()
+})
+watch(() => props.id, () => void loadCircular())
 </script>
 
 <template>
   <aside class="circular-detail-pane" aria-label="Circular detail">
-    <div v-if="loading" class="preview-loading compact-loading">
+    <div v-if="loading && !circular" class="preview-loading compact-loading">
       <ProgressSpinner aria-label="Loading circular detail" />
       <span>Loading circular</span>
     </div>
 
-    <Message v-else-if="errorMessage" severity="error" :closable="false">{{ errorMessage }}</Message>
+    <Message v-else-if="errorMessage && !circular" severity="error" :closable="false">{{ errorMessage }}</Message>
 
-    <div v-else-if="circular" class="detail-pane-layout">
+    <div v-else-if="circular" class="detail-pane-layout" :class="{ 'is-loading': loading }">
       <header class="detail-document-header">
         <div class="detail-header-topline">
           <!-- Phone only: on that tier the detail replaces the results list rather
@@ -551,7 +559,7 @@ watch(() => props.id, loadCircular)
         <div class="detail-main">
           <section v-if="sourceLoading || sourceError || (source?.type === 'html' && source.content) || isPdf" class="detail-section source-section">
             <Message v-if="sourceError" severity="warn" :closable="false">{{ sourceError }}</Message>
-            <div v-if="sourceLoading" class="preview-loading compact-loading"><ProgressSpinner /><span>Loading source</span></div>
+            <div v-if="sourceLoading && !source" class="preview-loading compact-loading"><ProgressSpinner /><span>Loading source</span></div>
             <div v-else-if="source?.type === 'html' && source.content" class="source-frame">
               <div class="sbp-source-content" v-html="source.content" @click="handleSourceClick" />
             </div>
@@ -658,9 +666,14 @@ watch(() => props.id, loadCircular)
       </div>
     </div>
 
-    <PdfPreviewDialog v-model:visible="pdfDialogVisible" :title="displayTitle(circular?.title) || 'Circular'" :url="sourceUrl" />
     <PdfPreviewDialog
-      v-if="selectedAttachment"
+      v-if="pdfDialogVisible && isPdf"
+      v-model:visible="pdfDialogVisible"
+      :title="displayTitle(circular?.title) || 'Circular'"
+      :url="sourceUrl"
+    />
+    <PdfPreviewDialog
+      v-if="attachmentDialogVisible && selectedAttachment"
       v-model:visible="attachmentDialogVisible"
       :title="selectedAttachment.filename"
       :document-id="selectedAttachment.id"

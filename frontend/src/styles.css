@@ -1269,6 +1269,8 @@ a.context-chip:hover {
      the ~12px everything else in the chat window uses. */
   font-size: var(--sbp-fs-body);
   background: color-mix(in srgb, var(--sbp-surface) 84%, transparent);
+  content-visibility: auto;
+  contain-intrinsic-size: auto 120px;
 }
 
 .user-message {
@@ -2402,6 +2404,11 @@ a.context-chip:hover {
   background: var(--sbp-green);
 }
 
+/* Prevent PDF/document iframes from swallowing pointermove/pointerup during pane drags. */
+body.sbp-pane-resizing iframe {
+  pointer-events: none;
+}
+
 /* ---- Horizontal search controls bar (below workspace tabs) ---- */
 .search-controls-bar {
   display: flex;
@@ -2743,6 +2750,8 @@ a.context-chip:hover {
   text-align: left;
   background: transparent;
   cursor: pointer;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 84px;
 }
 
 .pinned-result-item {
@@ -2909,6 +2918,13 @@ a.context-chip:hover {
   flex-direction: column;
   container-type: inline-size;
   container-name: detail-pane;
+  transition: opacity 0.14s ease;
+}
+
+.detail-pane-layout.is-loading,
+.laws-reader.is-loading {
+  opacity: 0.55;
+  transition: opacity 0.14s ease;
 }
 
 .detail-pane-layout > .detail-document-header {

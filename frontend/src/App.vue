@@ -231,7 +231,9 @@ const syncButtonTitle = computed(() => {
 function updateStatusPolling() {
   if (shouldPollStatus.value && !statusPollId) {
     statusPollId = setInterval(() => {
-      void loadStatus()
+      if (!document.hidden) {
+        void loadStatus(true)
+      }
     }, 5000)
     return
   }
@@ -242,18 +244,30 @@ function updateStatusPolling() {
   }
 }
 
-async function loadStatus() {
-  statusLoading.value = true
+async function loadStatus(silent = false) {
+  if (!silent) {
+    statusLoading.value = true
+  }
   statusError.value = ''
 
   try {
     status.value = await getAppStatus()
   } catch (error) {
-    status.value = null
-    statusError.value = error instanceof Error ? error.message : 'Unable to load status'
+    if (!silent) {
+      status.value = null
+      statusError.value = error instanceof Error ? error.message : 'Unable to load status'
+    }
   } finally {
-    statusLoading.value = false
+    if (!silent) {
+      statusLoading.value = false
+    }
     updateStatusPolling()
+  }
+}
+
+function handleVisibilityChange() {
+  if (!document.hidden && shouldPollStatus.value) {
+    void loadStatus(true)
   }
 }
 
@@ -279,7 +293,7 @@ async function startSync() {
       detail: 'The app remains available while sync runs in the background.',
       life: 3500,
     })
-    void loadStatus()
+    void loadStatus(true)
   } catch (error) {
     const apiError = error as ApiError
     toast.add({
@@ -385,6 +399,7 @@ function toggleTheme() {
 
 onMounted(async () => {
   syncThemeClass()
+  document.addEventListener('visibilitychange', handleVisibilityChange)
   void loadStatus()
   void loadLlmStatus()
   // Awaited: the nav needs to know whether to show Admin, and the debug probe below is
@@ -397,6 +412,7 @@ onMounted(async () => {
 })
 
 onBeforeUnmount(() => {
+  document.removeEventListener('visibilitychange', handleVisibilityChange)
   if (statusPollId) {
     clearInterval(statusPollId)
   }
@@ -537,7 +553,11 @@ onBeforeUnmount(() => {
         App status endpoint is not available yet.
       </Message>
       <main class="app-main">
-        <RouterView />
+        <RouterView v-slot="{ Component }">
+          <KeepAlive :include="['CircularsView', 'LawsView', 'ChatView', 'EcoDataView']">
+            <component :is="Component" />
+          </KeepAlive>
+        </RouterView>
       </main>
     </div>
   </div>

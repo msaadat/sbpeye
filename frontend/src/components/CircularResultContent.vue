@@ -3,6 +3,7 @@ import Tag from 'primevue/tag'
 import type { CircularSummary } from '@/lib/api'
 import { circularStanding, standingLabel } from '@/lib/circularStatus'
 import { displayTitle } from '@/lib/displayTitle'
+import { formatDate } from '@/lib/formatDate'
 
 withDefaults(defineProps<{
   circular: CircularSummary
@@ -13,21 +14,14 @@ withDefaults(defineProps<{
   maxTags: 3,
 })
 
-function formatDate(value?: string | null): string {
-  if (!value) return 'Not dated'
-  return new Intl.DateTimeFormat(undefined, {
-    year: 'numeric',
-    month: 'short',
-    day: '2-digit',
-  }).format(new Date(value))
-}
+const formatCircularDate = (value?: string | null) => formatDate(value, 'Not dated')
 </script>
 
 <template>
   <span class="result-content">
     <strong>{{ displayTitle(circular.title) }}</strong>
     <span class="result-topline">
-      <span class="result-reference">{{ circular.reference || 'No reference' }} · {{ formatDate(circular.date) }}</span>
+      <span class="result-reference">{{ circular.reference || 'No reference' }} · {{ formatCircularDate(circular.date) }}</span>
       <!-- No chip for "in force" in a list: it is the default, and a green chip on every
            row of a 300px rail pushed the reference out. The detail header always shows it. -->
       <span

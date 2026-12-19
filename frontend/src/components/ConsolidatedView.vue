@@ -16,6 +16,7 @@ import {
 } from '@/lib/api'
 import { ADMIN_ONLY_EMPTY_HINT, adminOnlyHint } from '@/lib/adminOnly'
 import { useCurrentUser } from '@/lib/useCurrentUser'
+import { formatDate } from '@/lib/formatDate'
 
 const props = defineProps<{ circularId: string }>()
 const emit = defineEmits<{ navigate: [id: string] }>()
@@ -88,11 +89,6 @@ function memberLabel(id?: string | null): string {
 function memberDate(id?: string | null): string {
   if (!id) return ''
   return formatDate(chainById.value.get(id)?.date)
-}
-
-function formatDate(value?: string | null): string {
-  if (!value) return ''
-  return new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'short', day: '2-digit' }).format(new Date(value))
 }
 
 interface TextSegment {

@@ -357,41 +357,76 @@ def section_status() -> None:
 
 
 def section_detail() -> None:
-    from sqlalchemy import func
+    from sqlalchemy import event, func
     from sbpeye.database import SessionLocal
-    from sbpeye.models import Circular, CircularRelationship
+    from sbpeye.main import get_circular_detail, get_circular_relationships, get_law
+    from sbpeye.models import CircularRelationship, RegDocumentLink
+
+    def _measure_with_sql(fn):
+        def run():
+            db = SessionLocal()
+            count = 0
+
+            def _count_sql(*_args):
+                nonlocal count
+                count += 1
+
+            event.listen(db.get_bind(), "before_cursor_execute", _count_sql)
+            try:
+                fn(db)
+            finally:
+                event.remove(db.get_bind(), "before_cursor_execute", _count_sql)
+                db.close()
+            return count
+
+        sql_count = run()
+        return bench(lambda: run()), sql_count
 
     db = SessionLocal()
-    worst = (db.query(CircularRelationship.source_id, func.count())
-             .group_by(CircularRelationship.source_id)
-             .order_by(func.count().desc()).first())
-    db.close()
-    if not worst:
-        return
-    worst_id, edges = worst
+    try:
+        worst_out = (
+            db.query(CircularRelationship.source_id, func.count())
+            .group_by(CircularRelationship.source_id)
+            .order_by(func.count().desc())
+            .first()
+        )
+        worst_in = (
+            db.query(CircularRelationship.target_id, func.count())
+            .filter(CircularRelationship.target_id.isnot(None))
+            .group_by(CircularRelationship.target_id)
+            .order_by(func.count().desc())
+            .first()
+        )
+        worst_law = (
+            db.query(RegDocumentLink.document_id, func.count())
+            .group_by(RegDocumentLink.document_id)
+            .order_by(func.count().desc())
+            .first()
+        )
+    finally:
+        db.close()
 
-    print(f"\n### GET /api/circulars/{{id}}  (worst case: {edges} outgoing edges)")
+    if worst_out:
+        cid, edges = worst_out
+        print(f"\n### circular detail & relationships (max outgoing: {edges} edges)")
+        ms, sqls = _measure_with_sql(lambda s: get_circular_detail(cid, s))
+        report(f"GET /api/circulars/{{id}} ({sqls} SQL)", ms)
+        ms, sqls = _measure_with_sql(lambda s: get_circular_relationships(cid, s))
+        report(f"GET /api/circulars/{{id}}/relationships ({sqls} SQL)", ms)
 
-    def detail():
-        db = SessionLocal()
-        try:
-            circular = db.query(Circular).filter(Circular.id == worst_id).first()
-            outgoing = db.query(CircularRelationship).filter(
-                CircularRelationship.source_id == worst_id).all()
-            incoming = db.query(CircularRelationship).filter(
-                CircularRelationship.target_id == worst_id).all()
-            # The N+1 inside rel_dict: two point queries per edge.
-            for rel in list(outgoing) + list(incoming):
-                if rel.source_id:
-                    db.query(Circular).filter(Circular.id == rel.source_id).first()
-                if rel.target_id:
-                    db.query(Circular).filter(Circular.id == rel.target_id).first()
-            # `has_text` reads the whole extracted blob to test emptiness.
-            return [bool(a.content_text) for a in circular.attachments]
-        finally:
-            db.close()
+    if worst_in:
+        cid, edges = worst_in
+        print(f"\n### circular detail & relationships (max incoming: {edges} edges)")
+        ms, sqls = _measure_with_sql(lambda s: get_circular_detail(cid, s))
+        report(f"GET /api/circulars/{{id}} ({sqls} SQL)", ms)
+        ms, sqls = _measure_with_sql(lambda s: get_circular_relationships(cid, s))
+        report(f"GET /api/circulars/{{id}}/relationships ({sqls} SQL)", ms)
 
-    report("as written", bench(detail))
+    if worst_law:
+        lid, links = worst_law
+        print(f"\n### law detail (max linked circulars: {links} links)")
+        ms, sqls = _measure_with_sql(lambda s: get_law(lid, s))
+        report(f"GET /api/laws/{{id}} ({sqls} SQL)", ms)
 
 
 SECTIONS = {

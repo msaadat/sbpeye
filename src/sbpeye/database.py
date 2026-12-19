@@ -286,6 +286,13 @@ def _ensure_columns(bind=None):
                     "WHERE relationships_generated_at IS NULL AND id IN "
                     "(SELECT DISTINCT source_id FROM circular_relationships)"
                 ))
+            for statement in (
+                "CREATE INDEX IF NOT EXISTS ix_circulars_date ON circulars (date DESC)",
+                "CREATE INDEX IF NOT EXISTS ix_circulars_department_date "
+                "ON circulars (department, date DESC)",
+                "CREATE INDEX IF NOT EXISTS ix_circulars_indexed_at ON circulars (indexed_at)",
+            ):
+                conn.execute(text(statement))
 
         if "circular_relationships" in table_names:
             existing = {c["name"] for c in insp.get_columns("circular_relationships")}
@@ -296,6 +303,13 @@ def _ensure_columns(bind=None):
             for col_name, col_type in new_columns:
                 if col_name not in existing:
                     conn.execute(text(f"ALTER TABLE circular_relationships ADD COLUMN {col_name} {col_type}"))
+            for statement in (
+                "CREATE INDEX IF NOT EXISTS ix_relationships_source "
+                "ON circular_relationships (source_id)",
+                "CREATE INDEX IF NOT EXISTS ix_relationships_target "
+                "ON circular_relationships (target_id)",
+            ):
+                conn.execute(text(statement))
 
         if "attachments" in table_names:
             existing = {c["name"] for c in insp.get_columns("attachments")}

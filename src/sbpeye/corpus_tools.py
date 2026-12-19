@@ -28,8 +28,8 @@ from collections import OrderedDict
 from datetime import datetime
 from typing import Any, Callable
 
-from sqlalchemy import extract, func
-from sqlalchemy.orm import Session
+from sqlalchemy import extract, func, or_
+from sqlalchemy.orm import Session, defer, joinedload, selectinload
 
 from .ai import VALUES_TOOL_MIN_COVERAGE, CorpusTools, values_coverage
 from .citation_handles import TOKEN_PATTERN, CitationHandles
@@ -1317,6 +1317,63 @@ def _budget_named_lists(
     return payload
 
 
+def _preload_circular_refs(db: Session, circular_ids: set[str]) -> dict[str, dict]:
+    """Batch-load `circular_ref` dicts (including currency annotations) for `circular_ids`.
+
+    Replaces per-row lazy loads of `Circular`, `Circular.amended_by`, and
+    `CircularRelationship.source` with two SQL statements per batch of 500 IDs.
+    """
+    from .models import Circular, CircularRelationship
+
+    if not circular_ids:
+        return {}
+    ordered_ids = sorted(circular_ids)
+    refs: dict[str, dict] = {}
+    for start in range(0, len(ordered_ids), 500):
+        batch = ordered_ids[start : start + 500]
+        rows = (
+            db.query(Circular)
+            .options(
+                defer(Circular.content_text),
+                defer(Circular.compliance_checklist),
+                selectinload(Circular.amended_by)
+                .joinedload(CircularRelationship.source)
+                .defer(Circular.content_text)
+                .defer(Circular.compliance_checklist),
+            )
+            .filter(Circular.id.in_(batch))
+            .all()
+        )
+        for item in rows:
+            refs[item.id] = circular_ref(item)
+    return refs
+
+
+def _preload_law_refs(db: Session, document_ids: set[str]) -> dict[str, dict]:
+    """Batch-load `law_ref` dicts for `document_ids` without reading version text blobs."""
+    from .models import RegDocument, RegDocumentVersion
+
+    if not document_ids:
+        return {}
+    ordered_ids = sorted(document_ids)
+    refs: dict[str, dict] = {}
+    for start in range(0, len(ordered_ids), 500):
+        batch = ordered_ids[start : start + 500]
+        rows = (
+            db.query(RegDocument)
+            .options(
+                selectinload(RegDocument.versions)
+                .defer(RegDocumentVersion.content_text)
+                .defer(RegDocumentVersion.compliance_checklist),
+            )
+            .filter(RegDocument.id.in_(batch))
+            .all()
+        )
+        for doc in rows:
+            refs[doc.id] = law_ref(doc)
+    return refs
+
+
 def get_relationships(
     db: Session,
     document: str,
@@ -1337,7 +1394,7 @@ def get_relationships(
     payload: dict[str, Any] = (
         _circular_relationships(db, target, direction, wanted)
         if kind == "circular"
-        else _law_relationships(target, direction, wanted)
+        else _law_relationships(db, target, direction, wanted)
     )
     if note:
         payload["resolution_note"] = note
@@ -1356,41 +1413,81 @@ def _keep(kind: str | None, wanted: set[str]) -> bool:
 
 
 def _circular_relationships(db: Session, circular, direction: str, wanted: set[str]) -> dict:
-    from .api.serializers import _circular_regulations
+    from .api.serializers import _link_strength, _regulation_sort_key, law_summary_load_options
+    from .models import CircularRelationship, RegDocumentLink
 
-    def edge(row, other_id: str | None, other) -> dict:
+    edges = (
+        db.query(CircularRelationship)
+        .filter(
+            or_(
+                CircularRelationship.source_id == circular.id,
+                CircularRelationship.target_id == circular.id,
+            )
+        )
+        .all()
+    )
+    outgoing_rows = (
+        [row for row in edges if row.source_id == circular.id and _keep(row.type, wanted)]
+        if direction in ("out", "both")
+        else []
+    )
+    incoming_rows = (
+        [row for row in edges if row.target_id == circular.id and _keep(row.type, wanted)]
+        if direction in ("in", "both")
+        else []
+    )
+
+    circular_ids = {circular.id}
+    for row in outgoing_rows:
+        if row.target_id:
+            circular_ids.add(row.target_id)
+    for row in incoming_rows:
+        if row.source_id:
+            circular_ids.add(row.source_id)
+    circular_refs = _preload_circular_refs(db, circular_ids)
+
+    def edge(row, other_id: str | None) -> dict:
+        other = circular_refs.get(other_id) if other_id else None
         return {
             "type": row.type,
             "confidence": row.confidence,
-            "document": circular_ref(other) if other is not None else None,
+            "document": copy.deepcopy(other) if other is not None else None,
             # Kept when the target never resolved: the raw text is still evidence of a
             # relationship SBP stated, and dropping it would read as "none exists".
             "target_reference": row.target_reference,
             "resolved": other is not None,
         }
 
-    payload: dict[str, Any] = {"document": circular_ref(circular)}
+    reg_links = (
+        db.query(RegDocumentLink)
+        .options(joinedload(RegDocumentLink.document).options(*law_summary_load_options()))
+        .filter(RegDocumentLink.circular_id == circular.id)
+        .all()
+    )
+    best_links: dict[str, RegDocumentLink] = {}
+    for link in reg_links:
+        if link.document is None:
+            continue
+        seen = best_links.get(link.document_id)
+        if seen is None or _link_strength(link) > _link_strength(seen):
+            best_links[link.document_id] = link
+
+    payload: dict[str, Any] = {
+        "document": copy.deepcopy(circular_refs.get(circular.id)) or circular_ref(circular)
+    }
     if direction in ("out", "both"):
-        payload["outgoing"] = [
-            edge(row, row.target_id, row.target)
-            for row in circular.amends
-            if _keep(row.type, wanted)
-        ]
+        payload["outgoing"] = [edge(row, row.target_id) for row in outgoing_rows]
     if direction in ("in", "both"):
-        payload["incoming"] = [
-            edge(row, row.source_id, row.source)
-            for row in circular.amended_by
-            if _keep(row.type, wanted)
-        ]
+        payload["incoming"] = [edge(row, row.source_id) for row in incoming_rows]
     payload["laws"] = [
         {
-            "document": law_ref(_law_from_summary(db, item["document"]["id"])),
-            "link_type": item["link_type"],
-            "detected_via": item["detected_via"],
-            "confidence": item["confidence"],
+            "document": law_ref(link.document),
+            "link_type": link.link_type,
+            "detected_via": link.detected_via,
+            "confidence": link.confidence,
         }
-        for item in _circular_regulations(circular)
-        if _keep(item["link_type"], wanted)
+        for link in sorted(best_links.values(), key=_regulation_sort_key)
+        if _keep(link.link_type, wanted)
     ]
     payload["note"] = (
         "`outgoing`: what this circular does to others (amends, supersedes, cancels, "
@@ -1402,52 +1499,103 @@ def _circular_relationships(db: Session, circular, direction: str, wanted: set[s
     return payload
 
 
-def _law_from_summary(db: Session, document_id: str):
-    from .models import RegDocument
+def _law_relationships(db: Session, document, direction: str, wanted: set[str]) -> dict:
+    from .models import RegDocument, RegDocumentLink, RegDocumentRelationship
 
-    return db.get(RegDocument, document_id)
+    rel_edges = (
+        db.query(RegDocumentRelationship)
+        .filter(
+            or_(
+                RegDocumentRelationship.source_document_id == document.id,
+                RegDocumentRelationship.target_document_id == document.id,
+            )
+        )
+        .all()
+    )
+    outgoing_rows = (
+        [
+            row
+            for row in rel_edges
+            if row.source_document_id == document.id and _keep(row.type or "references", wanted)
+        ]
+        if direction in ("out", "both")
+        else []
+    )
+    incoming_rows = (
+        [
+            row
+            for row in rel_edges
+            if row.target_document_id == document.id and _keep(row.type or "references", wanted)
+        ]
+        if direction in ("in", "both")
+        else []
+    )
 
+    child_rows = (
+        db.query(RegDocument.id, RegDocument.part_order)
+        .filter(RegDocument.parent_id == document.id)
+        .all()
+    )
+    child_ids_ordered = [
+        row.id
+        for row in sorted(child_rows, key=lambda r: (r.part_order is None, r.part_order or 0))
+    ]
 
-def _law_relationships(document, direction: str, wanted: set[str]) -> dict:
-    def edge(row, other) -> dict:
+    law_ids = {document.id}
+    if document.parent_id:
+        law_ids.add(document.parent_id)
+    law_ids.update(child_ids_ordered)
+    for row in outgoing_rows:
+        if row.target_document_id:
+            law_ids.add(row.target_document_id)
+    for row in incoming_rows:
+        if row.source_document_id:
+            law_ids.add(row.source_document_id)
+    law_refs = _preload_law_refs(db, law_ids)
+
+    circular_links = (
+        db.query(RegDocumentLink)
+        .filter(RegDocumentLink.document_id == document.id)
+        .all()
+    )
+    kept_links = [link for link in circular_links if _keep(link.link_type, wanted)]
+    circular_refs = _preload_circular_refs(
+        db, {link.circular_id for link in kept_links if link.circular_id}
+    )
+
+    def edge(row, other_id: str | None) -> dict:
+        other = law_refs.get(other_id) if other_id else None
         return {
             "type": row.type or "references",
             "confidence": row.confidence,
             "detected_via": row.detected_via,
-            "document": law_ref(other) if other is not None else None,
+            "document": copy.deepcopy(other) if other is not None else None,
             "target_reference": row.target_reference,
             "resolved": other is not None,
         }
 
-    payload: dict[str, Any] = {"document": law_ref(document)}
+    payload: dict[str, Any] = {
+        "document": copy.deepcopy(law_refs.get(document.id)) or law_ref(document)
+    }
     if direction in ("out", "both"):
-        payload["outgoing"] = [
-            edge(row, row.target)
-            for row in document.outgoing_relationships
-            if _keep(row.type or "references", wanted)
-        ]
+        payload["outgoing"] = [edge(row, row.target_document_id) for row in outgoing_rows]
     if direction in ("in", "both"):
-        payload["incoming"] = [
-            edge(row, row.source)
-            for row in document.incoming_relationships
-            if _keep(row.type or "references", wanted)
-        ]
+        payload["incoming"] = [edge(row, row.source_document_id) for row in incoming_rows]
     payload["circulars"] = [
         {
-            "document": circular_ref(link.circular),
+            "document": copy.deepcopy(circular_refs[link.circular_id]),
             "link_type": link.link_type,
             "detected_via": link.detected_via,
             "confidence": link.confidence,
         }
-        for link in document.circular_links
-        if link.circular is not None and _keep(link.link_type, wanted)
+        for link in kept_links
+        if link.circular_id in circular_refs
     ]
-    if document.parent is not None:
-        payload["part_of"] = law_ref(document.parent)
-    if document.children:
+    if document.parent_id and document.parent_id in law_refs:
+        payload["part_of"] = copy.deepcopy(law_refs[document.parent_id])
+    if child_ids_ordered:
         payload["parts"] = [
-            law_ref(child)
-            for child in sorted(document.children, key=lambda c: (c.part_order is None, c.part_order or 0))
+            copy.deepcopy(law_refs[cid]) for cid in child_ids_ordered if cid in law_refs
         ]
     payload["note"] = (
         "`outgoing`/`incoming`: law-to-law edges (made_under, amends, repeals, "

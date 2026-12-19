@@ -9,7 +9,8 @@ from datetime import datetime
 
 import json
 
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy import or_
+from sqlalchemy.orm import Session, defer, joinedload, selectinload
 
 from ..ai import AIConfig, get_provider_api_key, get_provider_definition, normalize_provider
 from ..embeddings import EmbeddingConfig
@@ -19,8 +20,10 @@ from ..models import (
     CachedDocument,
     ChatSession,
     Circular,
+    CircularRelationship,
     RegDocument,
     RegDocumentLink,
+    RegDocumentRelationship,
     RegDocumentVersion,
     ResearchWorkspace,
     WorkspaceCircular,
@@ -172,33 +175,116 @@ def _analysis_row(document: RegDocument):
     return document.current_version or _EmptyAnalysis
 
 
+def load_circular_relationships(db: Session, circular_id: str) -> dict:
+    """Load outgoing and incoming relationships for one circular in two SQL queries.
+
+    Shared by ``GET /api/circulars/{id}`` and ``GET /api/circulars/{id}/relationships``
+    so both endpoints return identical shapes without per-edge endpoint queries.
+    Preserves unresolved targets, raw ``target_reference``, self-references, date
+    formatting, and ``status`` defaults.
+    """
+    edges = (
+        db.query(CircularRelationship)
+        .filter(
+            or_(
+                CircularRelationship.source_id == circular_id,
+                CircularRelationship.target_id == circular_id,
+            )
+        )
+        .all()
+    )
+    related_ids = {
+        endpoint_id
+        for edge in edges
+        for endpoint_id in (edge.source_id, edge.target_id)
+        if endpoint_id
+    }
+    endpoints: dict[str, dict] = {}
+    if related_ids:
+        rows = (
+            db.query(
+                Circular.id,
+                Circular.title,
+                Circular.reference,
+                Circular.url,
+                Circular.status,
+                Circular.date,
+            )
+            .filter(Circular.id.in_(related_ids))
+            .all()
+        )
+        for row in rows:
+            endpoints[row.id] = {
+                "id": row.id,
+                "title": row.title,
+                "reference": row.reference,
+                "url": row.url,
+                "status": row.status or "active",
+                "date": row.date.strftime("%Y-%m-%d") if row.date else None,
+            }
+
+    def _edge_payload(edge: CircularRelationship) -> dict:
+        source = endpoints.get(edge.source_id) if edge.source_id else None
+        target = endpoints.get(edge.target_id) if edge.target_id else None
+        return {
+            "type": edge.type,
+            "source_id": edge.source_id,
+            "target_id": edge.target_id,
+            "target_reference": edge.target_reference,
+            "confidence": edge.confidence,
+            "source": dict(source) if source is not None else None,
+            "target": dict(target) if target is not None else None,
+        }
+
+    return {
+        "outgoing": [_edge_payload(e) for e in edges if e.source_id == circular_id],
+        "incoming": [_edge_payload(e) for e in edges if e.target_id == circular_id],
+    }
+
+
 def law_summary_load_options():
     """Loader options for a query whose rows are going through `_law_summary`.
 
     `_law_summary` looks like a pure formatter and is not: reaching `current_version`
-    walks `document.versions`, `_analysis_row` walks `document.children`, and
-    `version_count` walks the versions again. Lazily, that is four round trips per
-    document — and the first of them drags `RegDocumentVersion.content_text` along, which
-    is the whole extracted text of the PDF.
-
-    Nothing in the payload contains that text. Listing 100 documents was therefore reading
-    **3.54 MB** of law text off disk, decoding it into Python strings, and dropping it, to
-    answer questions as small as "how many versions are there". On a warm dev machine that
-    is ~13 ms; on a container with a cold page cache it is disk I/O that buys nothing at
-    all, which is the better reason to avoid it.
-
-    Deferring the column rather than making it `deferred()` on the mapper, because plenty
-    of callers *do* want the text — search previews it, the AI pipeline summarises it, the
-    scraper writes it — and a mapper-level default would turn each of those into its own
-    lazy load, quietly, with no error to notice. Opting out here keeps the cost visible at
-    the query that chose to pay it.
+    walks `document.versions`, `_analysis_row` walks `document.children`, `parent_title`
+    walks `document.parent`, and `version_count` walks the versions again. Lazily, that
+    is four round trips per document — and the first of them drags
+    `RegDocumentVersion.content_text` and `compliance_checklist` along.
 
     Use on any query that feeds `_law_summary` and does not need the text; see
-    `docs/PERFORMANCE_PLAN.md` P5.
+    `docs/PERFORMANCE_PLAN.md` P5 and `docs/BACKEND_REVIEW.md` §3.1.
     """
     return (
-        selectinload(RegDocument.versions).defer(RegDocumentVersion.content_text),
+        selectinload(RegDocument.versions)
+        .defer(RegDocumentVersion.content_text)
+        .defer(RegDocumentVersion.compliance_checklist),
         selectinload(RegDocument.children),
+        selectinload(RegDocument.parent),
+    )
+
+
+def law_detail_load_options():
+    """Loader options for a query feeding `_law_detail` (avoids per-link circular N+1)."""
+    return (
+        selectinload(RegDocument.versions)
+        .defer(RegDocumentVersion.content_text),
+        selectinload(RegDocument.parent),
+        selectinload(RegDocument.children)
+        .selectinload(RegDocument.versions)
+        .defer(RegDocumentVersion.content_text)
+        .defer(RegDocumentVersion.compliance_checklist),
+        selectinload(RegDocument.entities),
+        selectinload(RegDocument.outgoing_relationships)
+        .joinedload(RegDocumentRelationship.target),
+        selectinload(RegDocument.incoming_relationships)
+        .joinedload(RegDocumentRelationship.source),
+        joinedload(RegDocument.circular)
+        .defer(Circular.content_text)
+        .defer(Circular.compliance_checklist),
+        selectinload(RegDocument.circular_links)
+        .joinedload(RegDocumentLink.circular)
+        .defer(Circular.content_text)
+        .defer(Circular.compliance_checklist),
     )
 
 

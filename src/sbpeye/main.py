@@ -8,10 +8,12 @@ from fastapi.responses import (
     StreamingResponse,
 )
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
-from sqlalchemy.orm import Session, aliased, selectinload
+from sqlalchemy.orm import Session, aliased, defer, selectinload
 from sqlalchemy import func, extract, and_, or_, text
+from typing import Any
 from urllib.parse import quote, urljoin, urlparse, urlencode
 from pathlib import Path
 from contextlib import asynccontextmanager
@@ -121,7 +123,9 @@ from .api.serializers import (
     _isoformat,
     _law_detail,
     _law_summary,
+    law_detail_load_options,
     law_summary_load_options,
+    load_circular_relationships,
     _law_version_payload,
     _load_workspace_circulars,
     split_law_title,
@@ -1559,17 +1563,38 @@ def get_years(department: str, db: Session = Depends(get_db)):
 
 @app.get("/api/circulars/browse")
 def browse_circulars(department: str, year: int, db: Session = Depends(get_db)):
-    from sqlalchemy import extract
-    circulars = db.query(Circular).filter(
-        Circular.department == department,
-        extract("year", Circular.date) == year
-    ).order_by(Circular.date.desc()).all()
-    return circulars
+    q_obj = (
+        db.query(Circular)
+        .options(
+            defer(Circular.content_text),
+            defer(Circular.compliance_checklist),
+        )
+        .filter(Circular.department == department)
+    )
+    if 1 <= year <= 9998:
+        q_obj = q_obj.filter(
+            Circular.date >= datetime(year, 1, 1),
+            Circular.date < datetime(year + 1, 1, 1),
+        )
+    else:
+        q_obj = q_obj.filter(extract("year", Circular.date) == year)
+    circulars = q_obj.order_by(Circular.date.desc(), Circular.id.asc()).all()
+    return [_circular_summary(c) for c in circulars]
 
 
 @app.get("/api/circulars/browse_recent")
 def browse_recent_circulars(limit: int = 100, db: Session = Depends(get_db)):
-    circulars = db.query(Circular).order_by(Circular.date.desc()).limit(limit).all()
+    limit = min(max(limit, 1), 500)
+    circulars = (
+        db.query(Circular)
+        .options(
+            defer(Circular.content_text),
+            defer(Circular.compliance_checklist),
+        )
+        .order_by(Circular.date.desc(), Circular.id.asc())
+        .limit(limit)
+        .all()
+    )
     return [
         _circular_summary(c)
         for c in circulars
@@ -1780,9 +1805,11 @@ def get_circular_detail(circular_id: str, db: Session = Depends(get_db)):
     c = (
         db.query(Circular)
         .options(
+            defer(Circular.content_text),
+            selectinload(Circular.entities),
             selectinload(Circular.reg_links)
             .joinedload(RegDocumentLink.document)
-            .options(*law_summary_load_options())
+            .options(*law_summary_load_options()),
         )
         .filter(Circular.id == circular_id)
         .first()
@@ -1790,33 +1817,23 @@ def get_circular_detail(circular_id: str, db: Session = Depends(get_db)):
     if not c:
         return JSONResponse({"error": "Circular not found"}, status_code=404)
 
-    outgoing = db.query(CircularRelationship).filter(
-        CircularRelationship.source_id == circular_id
-    ).all()
-    incoming = db.query(CircularRelationship).filter(
-        CircularRelationship.target_id == circular_id
-    ).all()
+    relationships = load_circular_relationships(db, circular_id)
 
-    def rel_dict(r):
-        source = None
-        target = None
-        if r.source_id:
-            sc = db.query(Circular).filter(Circular.id == r.source_id).first()
-            if sc:
-                source = {"id": sc.id, "title": sc.title, "reference": sc.reference, "url": sc.url, "status": sc.status or "active", "date": sc.date.strftime("%Y-%m-%d") if sc.date else None}
-        if r.target_id:
-            tc = db.query(Circular).filter(Circular.id == r.target_id).first()
-            if tc:
-                target = {"id": tc.id, "title": tc.title, "reference": tc.reference, "url": tc.url, "status": tc.status or "active", "date": tc.date.strftime("%Y-%m-%d") if tc.date else None}
-        return {
-            "type": r.type,
-            "source_id": r.source_id,
-            "target_id": r.target_id,
-            "target_reference": r.target_reference,
-            "confidence": r.confidence,
-            "source": source,
-            "target": target,
-        }
+    # Compute `has_text` in SQL rather than hydrating extracted PDF blobs into Python.
+    attachment_rows = (
+        db.query(
+            Attachment.id,
+            Attachment.filename,
+            Attachment.original_url,
+            Attachment.file_type,
+            Attachment.extraction_status,
+            Attachment.is_vectorized,
+            (func.length(func.coalesce(Attachment.content_text, "")) > 0).label("has_text"),
+        )
+        .filter(Attachment.circular_id == circular_id)
+        .order_by(Attachment.filename.asc())
+        .all()
+    )
 
     return {
         "id": c.id,
@@ -1841,16 +1858,13 @@ def get_circular_detail(circular_id: str, db: Session = Depends(get_db)):
                 "extraction_status": attachment.extraction_status,
                 "is_scanned": attachment.extraction_status == "scanned",
                 "is_vectorized": bool(attachment.is_vectorized),
-                "has_text": bool(attachment.content_text),
+                "has_text": bool(attachment.has_text),
                 "local_url": f"/documents/open?{urlencode({'id': attachment.id})}",
             }
-            for attachment in sorted(c.attachments, key=lambda item: item.filename)
+            for attachment in attachment_rows
         ],
-        "attachment_count": len(c.attachments),
-        "relationships": {
-            "outgoing": [rel_dict(r) for r in outgoing],
-            "incoming": [rel_dict(r) for r in incoming],
-        },
+        "attachment_count": len(attachment_rows),
+        "relationships": relationships,
         # The laws & regulations this circular cites. `relationships` above is
         # circular↔circular; this is the other half of the graph.
         "regulations": _circular_regulations(c),
@@ -2116,38 +2130,7 @@ def get_ai_generation_job(job_id: str, db: Session = Depends(get_db)):
 @app.get("/api/circulars/{circular_id}/relationships")
 def get_circular_relationships(circular_id: str, db: Session = Depends(get_db)):
     circular_id = resolve_identity_id(db, circular_id)
-    outgoing = db.query(CircularRelationship).filter(
-        CircularRelationship.source_id == circular_id
-    ).all()
-    incoming = db.query(CircularRelationship).filter(
-        CircularRelationship.target_id == circular_id
-    ).all()
-
-    def rel_dict(r):
-        source = None
-        target = None
-        if r.source_id:
-            sc = db.query(Circular).filter(Circular.id == r.source_id).first()
-            if sc:
-                source = {"id": sc.id, "title": sc.title, "reference": sc.reference, "url": sc.url, "status": sc.status or "active", "date": sc.date.strftime("%Y-%m-%d") if sc.date else None}
-        if r.target_id:
-            tc = db.query(Circular).filter(Circular.id == r.target_id).first()
-            if tc:
-                target = {"id": tc.id, "title": tc.title, "reference": tc.reference, "url": tc.url, "status": tc.status or "active", "date": tc.date.strftime("%Y-%m-%d") if tc.date else None}
-        return {
-            "type": r.type,
-            "source_id": r.source_id,
-            "target_id": r.target_id,
-            "target_reference": r.target_reference,
-            "confidence": r.confidence,
-            "source": source,
-            "target": target,
-        }
-
-    return {
-        "outgoing": [rel_dict(r) for r in outgoing],
-        "incoming": [rel_dict(r) for r in incoming],
-    }
+    return load_circular_relationships(db, circular_id)
 
 
 @app.get("/api/circulars/{circular_id}/consolidation")
@@ -2506,7 +2489,7 @@ async def resolve_law_upload(request: Request, db: Session = Depends(get_db)):
 
 
 @app.post("/api/laws/upload", status_code=202)
-async def upload_law(
+def upload_law(
     file: UploadFile = File(...),
     title: str = Form(...),
     doc_type: str = Form("law"),
@@ -2521,10 +2504,9 @@ async def upload_law(
 ):
     """Put an uploaded document into the laws corpus.
 
-    Extraction is synchronous so the response can report searchability — "no text layer,
-    this will not be searchable" belongs in the reply to the upload, not in a discovery
-    weeks later. Indexing and the backlink scan are not, so they run in a daemon thread
-    under a `SyncStatus` row, the same shape the circular sync route uses.
+    Declared synchronous (`def`) so file I/O, PDF extraction, and ORM persistence run
+    in FastAPI's worker threadpool rather than blocking the event loop. Indexing and
+    the backlink scan run asynchronously in a background thread under a `SyncStatus` row.
     """
     effective = None
     if effective_from and effective_from.strip():
@@ -2536,7 +2518,7 @@ async def upload_law(
                 status_code=400,
             )
 
-    # Streamed to a temp file rather than read whole. `UploadFile.read()` with no argument
+    # Streamed to a temp file rather than read whole. `file.file.read()` with no argument
     # would put an oversized upload in memory before anything could refuse it; this way the
     # cap is enforced on the way past, and the cap is then what bounds how much
     # `store_upload` loads to hash it.
@@ -2545,7 +2527,7 @@ async def upload_law(
     total = 0
     try:
         while True:
-            chunk = await file.read(1024 * 1024)
+            chunk = file.file.read(1024 * 1024)
             if not chunk:
                 break
             total += len(chunk)
@@ -2718,7 +2700,12 @@ def unpin_law_version(document_id: str, version_id: str, db: Session = Depends(g
 @app.get("/api/laws/{document_id}")
 def get_law(document_id: str, db: Session = Depends(get_db)):
     """One document: what is in force, its version timeline, parts, linked circulars."""
-    document = db.query(RegDocument).filter(RegDocument.id == document_id).first()
+    document = (
+        db.query(RegDocument)
+        .options(*law_detail_load_options())
+        .filter(RegDocument.id == document_id)
+        .first()
+    )
     if document is None:
         return JSONResponse({"error": "Document not found"}, status_code=404)
     return _law_detail(document)
@@ -3133,8 +3120,7 @@ def save_settings(data: dict = Body(...), db: Session = Depends(get_app_db)):
 
 
 @app.post("/api/settings/models", dependencies=[Depends(require_admin)])
-async def list_settings_models(request: Request):
-    data = await request.json()
+def list_settings_models(data: dict[str, Any] = Body(default_factory=dict)):
     provider = normalize_provider(data.get("provider", data.get("ai_provider", "lmstudio")))
     provider_definition = get_provider_definition(provider)
     api_key = (data.get("api_key") or data.get("ai_api_key") or "").strip()
@@ -3901,17 +3887,28 @@ def get_or_create_chat_session(
     return session, session_id, circular_ids
 
 
+class ChatMessageRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    message: str = ""
+    session_id: str | None = None
+    circular_ids: Any = Field(default_factory=list)
+
+
+class ChatStreamRequest(ChatMessageRequest):
+    replace_message_id: str | None = None
+
+
 @app.post("/api/chat")
-async def chat_message(
-    request: Request,
+def chat_message(
+    body: ChatMessageRequest,
     db: Session = Depends(get_db),
     app_db: Session = Depends(get_app_db),
     user: User = Depends(current_user),
 ):
-    data = await request.json()
-    message = data.get("message", "")
-    circular_ids = resolve_identity_ids(db, _normalize_circular_ids(data.get("circular_ids", [])))
-    session_id = data.get("session_id")
+    message = body.message or ""
+    circular_ids = resolve_identity_ids(db, _normalize_circular_ids(body.circular_ids))
+    session_id = body.session_id
     workspace = _get_workspace_for_chat_session(app_db, session_id)
 
     if not message.strip():
@@ -3996,17 +3993,16 @@ async def chat_message(
 
 
 @app.post("/api/chat/stream")
-async def chat_message_stream(
-    request: Request,
+def chat_message_stream(
+    body: ChatStreamRequest,
     db: Session = Depends(get_db),
     app_db: Session = Depends(get_app_db),
     user: User = Depends(current_user),
 ):
-    data = await request.json()
-    message = data.get("message", "")
-    circular_ids = resolve_identity_ids(db, _normalize_circular_ids(data.get("circular_ids", [])))
-    session_id = data.get("session_id")
-    replace_message_id = data.get("replace_message_id")
+    message = body.message or ""
+    circular_ids = resolve_identity_ids(db, _normalize_circular_ids(body.circular_ids))
+    session_id = body.session_id
+    replace_message_id = body.replace_message_id
     workspace = _get_workspace_for_chat_session(app_db, session_id)
 
     if not message.strip():

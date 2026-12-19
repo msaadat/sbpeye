@@ -1,5 +1,5 @@
 from sqlalchemy import (
-    Column, Integer, String, Text, DateTime, ForeignKey, Float, Index, UniqueConstraint, or_,
+    Column, Integer, String, Text, DateTime, ForeignKey, Float, Index, UniqueConstraint, or_, text,
 )
 from sqlalchemy.orm import relationship
 from datetime import datetime
@@ -7,6 +7,11 @@ from .database import AppBase, Base, DebugBase, app_engine
 
 class Circular(Base):
     __tablename__ = "circulars"
+    __table_args__ = (
+        Index("ix_circulars_date", text("date DESC")),
+        Index("ix_circulars_department_date", "department", text("date DESC")),
+        Index("ix_circulars_indexed_at", "indexed_at"),
+    )
 
     id = Column(String, primary_key=True, index=True)
     reference = Column(String)
@@ -55,6 +60,10 @@ class Circular(Base):
 
 class CircularRelationship(Base):
     __tablename__ = "circular_relationships"
+    __table_args__ = (
+        Index("ix_relationships_source", "source_id"),
+        Index("ix_relationships_target", "target_id"),
+    )
 
     id = Column(Integer, primary_key=True, index=True)
     source_id = Column(String, ForeignKey("circulars.id"))

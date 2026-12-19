@@ -282,9 +282,27 @@ def login_page(request: Request):
     return HTMLResponse(_LOGIN_PAGE)
 
 
+async def _json_or_form(request: Request) -> dict:
+    """Accept either, so the plain HTML login form and the SPA can post the same route."""
+    content_type = request.headers.get("content-type", "")
+    if content_type.startswith("application/json"):
+        try:
+            payload = await request.json()
+        except Exception:
+            return {}
+        return payload if isinstance(payload, dict) else {}
+    try:
+        return dict(await request.form())
+    except Exception:
+        return {}
+
+
 @router.post("/api/auth/login")
-async def login(request: Request, app_db: Session = Depends(get_app_db)):
-    payload = await _json_or_form(request)
+def login(
+    request: Request,
+    payload: dict = Depends(_json_or_form),
+    app_db: Session = Depends(get_app_db),
+):
     email = str(payload.get("email") or "")
     password = str(payload.get("password") or "")
 
@@ -346,14 +364,13 @@ async def get_my_ai_settings(user: User = Depends(current_user)):
 
 
 @router.put("/api/settings/ai")
-async def set_my_ai_settings(
-    request: Request,
+def set_my_ai_settings(
+    payload: dict = Depends(_json_or_form),
     user: User = Depends(current_user),
     app_db: Session = Depends(get_app_db),
 ):
     from .ai import encrypt_key_for_storage, normalize_provider
 
-    payload = await _json_or_form(request)
     provider = str(payload.get("provider") or "").strip()
     if provider:
         provider = normalize_provider(provider)
@@ -399,8 +416,8 @@ def list_users(
 
 
 @router.post("/api/admin/users")
-async def add_user(
-    request: Request,
+def add_user(
+    payload: dict = Depends(_json_or_form),
     admin: User = Depends(require_admin),
     app_db: Session = Depends(get_app_db),
 ):
@@ -410,7 +427,6 @@ async def add_user(
     standing claim on the provider bill. Keeping creation with the admin keeps that
     list short and known.
     """
-    payload = await _json_or_form(request)
     try:
         user = create_user(
             app_db,
@@ -460,21 +476,6 @@ def delete_user(
     app_db.commit()
     logging.warning("%s deleted user %s", admin.email, user.email)
     return {"ok": True}
-
-
-async def _json_or_form(request: Request) -> dict:
-    """Accept either, so the plain HTML login form and the SPA can post the same route."""
-    content_type = request.headers.get("content-type", "")
-    if content_type.startswith("application/json"):
-        try:
-            payload = await request.json()
-        except Exception:
-            return {}
-        return payload if isinstance(payload, dict) else {}
-    try:
-        return dict(await request.form())
-    except Exception:
-        return {}
 
 
 __all__ = [

@@ -4,8 +4,8 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime
 from functools import lru_cache
-from sqlalchemy import column, table, text
-from sqlalchemy.orm import Session, joinedload, selectinload
+from sqlalchemy import column, func, table, text
+from sqlalchemy.orm import Session, defer, joinedload, selectinload
 
 from .models import (
     Circular,
@@ -1731,16 +1731,22 @@ class SearchEngine:
         *,
         doc_type: str | None = None,
     ) -> dict[str, str]:
-        """Authoritative ``{document_id: current_version_id}`` from SQLite.
+        """Authoritative ``{document_id: current_version_id}`` from SQLite in one SQL query.
 
         Only non-delisted documents (matching `doc_type`, if given) whose
         `searchable_law_version()` is non-manifest and has non-empty text are
         eligible to supply semantic hits or passages.
         """
         q_obj = (
-            db.query(RegDocument)
-            .options(selectinload(RegDocument.versions))
+            db.query(
+                RegDocument.id,
+                RegDocumentVersion.id,
+                RegDocumentVersion.file_type,
+                func.length(func.trim(func.coalesce(RegDocumentVersion.content_text, ""))),
+            )
+            .join(RegDocumentVersion, RegDocumentVersion.document_id == RegDocument.id)
             .filter(RegDocument.delisted_at.is_(None))
+            .filter(RegDocumentVersion.is_current == 1)
         )
         if document_ids is not None:
             ids_list = list(document_ids)
@@ -1749,11 +1755,16 @@ class SearchEngine:
             q_obj = q_obj.filter(RegDocument.id.in_(ids_list))
         if doc_type and doc_type.strip():
             q_obj = q_obj.filter(RegDocument.doc_type == doc_type.strip())
+
         valid: dict[str, str] = {}
-        for document in q_obj.all():
-            version = searchable_law_version(document)
-            if version is not None and (version.content_text or "").strip():
-                valid[document.id] = version.id
+        # Order by `first_seen_at` to match `RegDocument.current_version`'s rule.
+        for doc_id, version_id, file_type, text_len in q_obj.order_by(
+            RegDocumentVersion.first_seen_at.asc()
+        ).all():
+            if doc_id in valid:
+                continue
+            if file_type not in NON_TEXT_LAW_FILE_TYPES and (text_len or 0) > 0:
+                valid[doc_id] = version_id
         return valid
 
     @staticmethod
@@ -1873,7 +1884,11 @@ class SearchEngine:
 
         documents_query = (
             db.query(RegDocument)
-            .options(selectinload(RegDocument.versions))
+            .options(
+                selectinload(RegDocument.versions).defer(RegDocumentVersion.compliance_checklist),
+                selectinload(RegDocument.children),
+                selectinload(RegDocument.parent),
+            )
             .filter(RegDocument.id.in_(candidate_ids))
             .filter(RegDocument.delisted_at.is_(None))
         )
@@ -2039,7 +2054,14 @@ class SearchEngine:
             q_obj = q_obj.filter(RegDocument.doc_type == doc_type.strip())
         total = q_obj.count()
         documents = (
-            q_obj.order_by(RegDocument.first_seen_at.desc(), RegDocument.id.asc())
+            q_obj.options(
+                selectinload(RegDocument.versions)
+                .defer(RegDocumentVersion.content_text)
+                .defer(RegDocumentVersion.compliance_checklist),
+                selectinload(RegDocument.children),
+                selectinload(RegDocument.parent),
+            )
+            .order_by(RegDocument.first_seen_at.desc(), RegDocument.id.asc())
             .offset(offset)
             .limit(limit)
             .all()
@@ -2556,7 +2578,11 @@ class SearchEngine:
             q_obj = apply_filters(q_obj)
             total = q_obj.count()
             circulars = (
-                q_obj.order_by(Circular.date.desc(), Circular.id.asc())
+                q_obj.options(
+                    defer(Circular.content_text),
+                    defer(Circular.compliance_checklist),
+                )
+                .order_by(Circular.date.desc(), Circular.id.asc())
                 .offset(offset)
                 .limit(limit)
                 .all()
@@ -2642,23 +2668,29 @@ class SearchEngine:
         if eligible_ids is not None:
             all_candidate_ids &= eligible_ids
 
-        # Fetch candidate circulars once — used for bonuses, sorting, and snippets.
-        # (The lexical arm no longer keeps title/department/date in memory.)
-        circulars = (
-            db.query(Circular)
-            .options(joinedload(Circular.attachments))
-            .filter(Circular.id.in_(all_candidate_ids))
-            .all()
+        # Rank using lightweight metadata columns only; full rows and attachments are
+        # batch-loaded below strictly for the selected page.
+        rank_meta = (
+            {
+                row.id: row
+                for row in db.query(
+                    Circular.id,
+                    Circular.title,
+                    Circular.department,
+                    Circular.date,
+                )
+                .filter(Circular.id.in_(all_candidate_ids))
+                .all()
+            }
             if all_candidate_ids
-            else []
+            else {}
         )
-        id_to_circular = {c.id: c for c in circulars}
 
         rrf_scores: dict[str, float] = {}
         query_words = set(query_tokens)
         now = datetime.now()
 
-        for cid in all_candidate_ids:
+        for cid, meta in rank_meta.items():
             score = 0.0
 
             # RRF from the FTS5 lexical arm
@@ -2674,18 +2706,30 @@ class SearchEngine:
                 score += self.REFERENCE_BONUS
 
             # Title / department word-overlap + recency bonuses
-            c = id_to_circular.get(cid)
-            if c is not None:
-                title_words = set(tokenize(c.title or ""))
-                dept_words = set(tokenize(c.department or ""))
-                score += len(query_words & title_words) * self.TITLE_MATCH_BONUS
-                score += len(query_words & dept_words) * self.DEPT_MATCH_BONUS
+            title_words = set(tokenize(meta.title or ""))
+            dept_words = set(tokenize(meta.department or ""))
+            score += len(query_words & title_words) * self.TITLE_MATCH_BONUS
+            score += len(query_words & dept_words) * self.DEPT_MATCH_BONUS
 
-                if c.date:
-                    age_years = max((now - c.date).days / 365.25, 0)
-                    score += self.RECENCY_WEIGHT / (1 + age_years)
+            if meta.date:
+                age_years = max((now - meta.date).days / 365.25, 0)
+                score += self.RECENCY_WEIGHT / (1 + age_years)
 
             rrf_scores[cid] = score
+
+        def _load_page_circulars(page_ids: list[str]) -> dict[str, Circular]:
+            if not page_ids:
+                return {}
+            rows = (
+                db.query(Circular)
+                .options(
+                    defer(Circular.compliance_checklist),
+                    selectinload(Circular.attachments),
+                )
+                .filter(Circular.id.in_(page_ids))
+                .all()
+            )
+            return {c.id: c for c in rows}
 
         # 5. Sort — with laws merged in when asked for. Both corpora produce RRF scores
         # on the same scale and constant, so one sorted list is meaningful.
@@ -2698,9 +2742,10 @@ class SearchEngine:
             if sort_by == "date":
                 merged.sort(
                     key=lambda item: (
-                        -_result_sort_date(
-                            id_to_circular.get(item[1]) if item[0] == "circular"
-                            else law_documents.get(item[1])
+                        -(
+                            (rank_meta[item[1]].date.timestamp() if rank_meta[item[1]].date else 0.0)
+                            if item[0] == "circular"
+                            else _result_sort_date(law_documents.get(item[1]))
                         ),
                         item[0],
                         item[1],
@@ -2709,9 +2754,13 @@ class SearchEngine:
             else:
                 merged.sort(key=lambda item: (-item[2], item[0], item[1]))
             total = len(merged)
+            page_slice = merged[offset:offset + limit]
+            page_circulars = _load_page_circulars(
+                [item_id for kind, item_id, _ in page_slice if kind == "circular"]
+            )
             snippet_tokens = set(query_tokens) | set(expanded_tokens)
             ordered = []
-            for kind, item_id, _score in merged[offset:offset + limit]:
+            for kind, item_id, _score in page_slice:
                 if kind == "law":
                     ordered.append(
                         self._law_result(
@@ -2719,7 +2768,7 @@ class SearchEngine:
                         )
                     )
                     continue
-                circular = id_to_circular.get(item_id)
+                circular = page_circulars.get(item_id)
                 if circular is not None:
                     ordered.append(
                         self._circular_result(circular, snippet_tokens, vector_evidence)
@@ -2728,12 +2777,15 @@ class SearchEngine:
 
         if sort_by == "date":
             # Sort valid candidates by date with deterministic ID tie-breaker
-            sorted_circulars = sorted(
-                circulars,
-                key=lambda c: (-(c.date.timestamp() if c.date else 0), c.id),
+            sorted_ids = sorted(
+                rank_meta,
+                key=lambda cid: (
+                    -(rank_meta[cid].date.timestamp() if rank_meta[cid].date else 0),
+                    cid,
+                ),
             )
-            total = len(sorted_circulars)
-            sorted_ids = [c.id for c in sorted_circulars[offset:offset + limit]]
+            total = len(sorted_ids)
+            sorted_ids = sorted_ids[offset:offset + limit]
         else:
             sorted_ids = sorted(
                 rrf_scores, key=lambda cid: (-rrf_scores[cid], cid),
@@ -2744,7 +2796,8 @@ class SearchEngine:
         if not sorted_ids:
             return [], total
 
-        # 6. Generate snippets
+        # 6. Load full rows + attachments strictly for the selected page and generate snippets
+        id_to_circular = _load_page_circulars(sorted_ids)
         snippet_tokens = set(query_tokens) | set(expanded_tokens)
         ordered: list[dict] = []
         for cid in sorted_ids:

@@ -31,12 +31,19 @@ export function clearCorpusCaches(): void {
   mostCitedLawsCache.clear()
 }
 
-export function prefetchCircular(id: string): void {
+/**
+ * Warm the cache for a circular the user may open next.
+ *
+ * Hover warms the detail alone. The letter comes from sbp.org.pk when it is not on disk, and
+ * a run of those holds every connection the browser allows this host, so the click that
+ * follows queues behind them.
+ */
+export function prefetchCircular(id: string, options: { withSource?: boolean } = {}): void {
   if (!id) return
   if (!circularDetailCache.hasFresh(id)) {
     void getCircularDetail(id).catch(() => {})
   }
-  if (!circularSourceCache.hasFresh(id)) {
+  if (options.withSource && !circularSourceCache.hasFresh(id)) {
     void getCircularSource(id).catch(() => {})
   }
 }

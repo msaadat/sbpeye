@@ -11,6 +11,8 @@ import InputText from 'primevue/inputtext'
 import Message from 'primevue/message'
 import Select from 'primevue/select'
 import CircularResultContent from '@/components/CircularResultContent.vue'
+import { isHeadingTo } from '@/lib/navigation'
+import { useKeepScroll } from '@/lib/useKeepScroll'
 import { useResizablePane } from '@/lib/useResizablePane'
 import {
   createResearchWorkspace,
@@ -175,6 +177,7 @@ async function scrollResultsToTop() {
 }
 
 async function syncRoute() {
+  if (!isHeadingTo('/circulars')) return
   await router.replace({ path: selectedCircularId.value ? `/circulars/${selectedCircularId.value}` : '/circulars', query: routeQuery() })
 }
 
@@ -258,10 +261,12 @@ async function activateWorkspace(workspaceId: string, restoreState = true) {
     localStorage.setItem('sbpeye-active-workspace', workspace.id)
     if (restoreState) {
       applySearchState(workspace.search_state)
-      await router.replace({
-        path: workspace.last_circular_id ? `/circulars/${workspace.last_circular_id}` : '/circulars',
-        query: routeQuery(),
-      })
+      if (isHeadingTo('/circulars')) {
+        await router.replace({
+          path: workspace.last_circular_id ? `/circulars/${workspace.last_circular_id}` : '/circulars',
+          query: routeQuery(),
+        })
+      }
     } else {
       await syncRoute()
     }
@@ -277,14 +282,15 @@ async function activateWorkspace(workspaceId: string, restoreState = true) {
 
 async function loadWorkspaces() {
   workspacesLoading.value = true
+  // Read before the await: the user may be on another view by the time the list arrives.
+  const requestedWorkspaceId = queryString(route.query.workspace)
+  const shouldRestoreWorkspaceState = !routeHasSearchState() && !selectedCircularId.value
   try {
     workspaces.value = orderWorkspaces(await getResearchWorkspaces())
-    const requestedWorkspaceId = queryString(route.query.workspace)
     const storedWorkspaceId = localStorage.getItem('sbpeye-active-workspace') || ''
     const defaultId = defaultWorkspace.value?.id || ''
     const requestedExists = requestedWorkspaceId && workspaces.value.some((workspace) => workspace.id === requestedWorkspaceId)
     const storedExists = storedWorkspaceId && workspaces.value.some((workspace) => workspace.id === storedWorkspaceId)
-    const shouldRestoreWorkspaceState = !routeHasSearchState() && !selectedCircularId.value
     const workspaceId = requestedExists
       ? requestedWorkspaceId
       : (shouldRestoreWorkspaceState && storedExists ? storedWorkspaceId : defaultId)
@@ -325,7 +331,8 @@ async function loadCirculars(resetPage = false, scrollToTop = false) {
     await syncRoute()
     // A PATCH recording where the user got to. Nobody is waiting on it, and awaiting it
     // held the results spinner open for an extra round trip on every single search.
-    void saveActiveWorkspaceState()
+    // Skipped from another view, where no circular is selected and it would record that.
+    if (isHeadingTo('/circulars')) void saveActiveWorkspaceState()
   } catch (error) {
     if (controller !== searchController) return
     rows.value = []
@@ -508,7 +515,7 @@ function toggleSelectionMode() {
 function openCircular(id: string) {
   // Kick off detail + source fetches immediately so they overlap with the first-click
   // async chunk download of CircularDetailPane.
-  prefetchCircular(id)
+  prefetchCircular(id, { withSource: true })
   void router.push({ path: `/circulars/${id}`, query: routeQuery() })
   void saveActiveWorkspaceState({ last_circular_id: id })
 }
@@ -553,6 +560,8 @@ watch(activeWorkspaceId, (nextWorkspaceId, previousWorkspaceId) => {
   }
 })
 
+useKeepScroll(['.circular-result-list'])
+
 let mountedOnce = false
 
 onMounted(async () => {
@@ -580,6 +589,9 @@ onActivated(() => {
       readRouteFilters()
       void loadCirculars()
     }
+  } else if (!Object.keys(route.query).length) {
+    // Back through the sidebar: the list still holds its search, so the URL says so too.
+    void syncRoute()
   }
 })
 

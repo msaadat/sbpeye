@@ -290,11 +290,14 @@ async function loadCircular(force = false) {
   sourceLoading.value = true
   errorMessage.value = ''
   sourceError.value = ''
+  // Another circular's letter must never sit under this one's title, nor its PDF behind
+  // this one's preview button.
+  if (circular.value?.id !== targetId) source.value = null
 
-  // Fire both reads in parallel, but resolve them independently: `/detail` finishes in
-  // ~2 ms and carries the header, metadata, summary, relationships, values, and
-  // attachments, so the user sees the circular immediately while `/source` streams into
-  // the document frame on its own schedule.
+  // Fire both reads in parallel. `/detail` finishes in ~2 ms and carries the header,
+  // metadata, summary, relationships, values, and attachments, so the user sees the
+  // circular immediately while `/source` arrives on its own schedule. The letter waits for
+  // the header, never the other way round, so the two always belong to the same circular.
   const detailPromise = getCircularDetail(targetId, { signal: controller.signal, force })
     .then((detail) => {
       if (epoch !== loadEpoch || controller.signal.aborted) return
@@ -312,13 +315,15 @@ async function loadCircular(force = false) {
     })
 
   const sourcePromise = getCircularSource(targetId, { signal: controller.signal, force })
-    .then((sourceContent) => {
+    .then(async (sourceContent) => {
+      await detailPromise
       if (epoch !== loadEpoch || controller.signal.aborted) return
       source.value = sourceContent
       sourceError.value = sourceContent.error || ''
       sourceLoading.value = false
     })
-    .catch((reason) => {
+    .catch(async (reason) => {
+      await detailPromise
       if (epoch !== loadEpoch || controller.signal.aborted) return
       source.value = null
       sourceError.value = reason instanceof Error

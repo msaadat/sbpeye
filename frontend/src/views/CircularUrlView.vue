@@ -5,6 +5,7 @@ import Button from 'primevue/button'
 import Message from 'primevue/message'
 import ProgressSpinner from 'primevue/progressspinner'
 import { openCircularByUrl } from '@/lib/api'
+import { isHeadingTo } from '@/lib/navigation'
 
 const route = useRoute()
 const router = useRouter()
@@ -19,7 +20,7 @@ onMounted(async () => {
   }
   try {
     const circular = await openCircularByUrl(originalUrl.value)
-    await router.replace(`/circulars/${circular.id}`)
+    if (isHeadingTo('/circulars/open')) await router.replace(`/circulars/${circular.id}`)
   } catch (error) {
     errorMessage.value = error instanceof Error ? error.message : 'Unable to cache this circular.'
   }

@@ -11,13 +11,13 @@ import Button from 'primevue/button'
 import InputText from 'primevue/inputtext'
 import Menu from 'primevue/menu'
 import ProgressSpinner from 'primevue/progressspinner'
-import Textarea from 'primevue/textarea'
+import ChatComposer from '@/components/ChatComposer.vue'
+import ChatMessageItem, { type LocalMessage, type TurnStep } from '@/components/ChatMessageItem.vue'
 import CircularResultContent from '@/components/CircularResultContent.vue'
 import {
   buildDocumentContentUrl,
   deleteChatSession,
   downloadChatSessionMarkdown,
-  getChatMessageStep,
   getChatSession,
   getChatSessions,
   getCircularDetail,
@@ -26,27 +26,15 @@ import {
   resolveDocument,
   streamChatMessage,
   truncateChatSession,
-  type AnswerWarning,
-  type ChatMessage,
   type ChatSession,
-  type ChatStep,
   type CircularSummary,
   type ResolvedDocument,
 } from '@/lib/api'
+import { isHeadingTo } from '@/lib/navigation'
+import { useKeepScroll } from '@/lib/useKeepScroll'
 import { useLlmStatus } from '@/lib/useLlmStatus'
 
 const PdfPreviewDialog = defineAsyncComponent(() => import('@/components/PdfPreviewDialog.vue'))
-
-interface LocalMessage extends ChatMessage {
-  pending?: boolean
-  /** Stable DOM key across stream-end reconciliation so finished bubbles never remount or re-animate. */
-  renderKey?: string
-}
-
-interface TurnStep {
-  tools: string[]
-  note: string
-}
 
 const route = useRoute()
 const router = useRouter()
@@ -62,7 +50,6 @@ const messages = ref<LocalMessage[]>([])
 const selectedCirculars = ref<CircularSummary[]>([])
 const searchResults = ref<CircularSummary[]>([])
 const currentSessionId = ref<string | null>(null)
-const inputMessage = ref('')
 const contextQuery = ref('')
 const sessionFilter = ref('')
 const sessionsLoading = ref(false)
@@ -70,14 +57,13 @@ const sessionLoading = ref(false)
 const searchLoading = ref(false)
 const sending = ref(false)
 const editingMessageId = ref<string | null>(null)
-const editDraft = ref('')
 const renamingSessionId = ref<string | null>(null)
 const renameDraft = ref('')
 const errorMessage = ref('')
 const stoppedNotice = ref(false)
 const railOpen = ref(false)
 const messagesEl = ref<HTMLElement | null>(null)
-const composerShellEl = ref<HTMLElement | null>(null)
+const composerRef = ref<InstanceType<typeof ChatComposer> | null>(null)
 const pinnedToBottom = ref(true)
 const attachmentDialogVisible = ref(false)
 const selectedAttachment = ref<ResolvedDocument | null>(null)
@@ -87,13 +73,6 @@ const circularCitationCache = ref<Record<string, CircularSummary | null>>({})
 const activityLabel = ref('')
 const turnSteps = ref<TurnStep[]>([])
 const turnStepsSessionId = ref<string | null>(null)
-// What each opened step found, keyed `${messageId}:${index}`. A finished turn's
-// evidence is several times the size of the answer it produced and is rarely read,
-// so it does not travel with the conversation: a step is fetched when someone opens
-// it, and kept afterwards because a stored step never changes.
-const stepDetails = ref<Record<string, ChatStep>>({})
-const stepPending = ref<Record<string, boolean>>({})
-const stepErrors = ref<Record<string, string>>({})
 const elapsedSeconds = ref(0)
 let elapsedTimer: number | undefined
 
@@ -460,10 +439,6 @@ async function handleCitationClick(event: MouseEvent) {
   }
 }
 
-function messageClass(role: string): string {
-  return role === 'user' ? 'chat-message user-message' : 'chat-message assistant-message'
-}
-
 function isSelected(id: string): boolean {
   return selectedCirculars.value.some((item) => item.id === id)
 }
@@ -560,7 +535,7 @@ function endStreaming() {
 
 function focusComposer() {
   void nextTick(() => {
-    composerShellEl.value?.querySelector('textarea')?.focus()
+    composerRef.value?.focus()
   })
 }
 
@@ -647,7 +622,7 @@ function newSession() {
   currentSessionId.value = null
   messages.value = []
   selectedCirculars.value = []
-  inputMessage.value = ''
+  composerRef.value?.clear()
   errorMessage.value = ''
   stoppedNotice.value = false
   turnSteps.value = []
@@ -806,11 +781,6 @@ async function downloadSession(session: ChatSession) {
   }
 }
 
-function startEditing(message: LocalMessage) {
-  editingMessageId.value = message.id
-  editDraft.value = message.content
-}
-
 function confirmDeleteMessage(message: LocalMessage) {
   if (!currentSessionId.value) return
   confirm.require({
@@ -899,7 +869,7 @@ async function loadCircularContextFromQuery() {
     }
   })
 
-  await router.replace({ path: '/chat' })
+  if (isHeadingTo('/chat')) await router.replace({ path: '/chat' })
 }
 
 async function loadWorkspaceSessionFromQuery(): Promise<boolean> {
@@ -1026,7 +996,8 @@ async function generateMessage(
         onSession: (sessionId) => {
           currentSessionId.value = sessionId
           turnStepsSessionId.value = sessionId
-          if (route.params.sessionId !== sessionId) {
+          // The turn keeps running after the user leaves; it must not bring them back.
+          if (isHeadingTo('/chat') && route.params.sessionId !== sessionId) {
             void router.replace(`/chat/${encodeURIComponent(sessionId)}`)
           }
         },
@@ -1110,14 +1081,6 @@ async function generateMessage(
   }
 }
 
-function sendMessage() {
-  if (sending.value) return
-  const text = inputMessage.value
-  if (!text.trim()) return
-  inputMessage.value = ''
-  void generateMessage(text)
-}
-
 const examplePrompts = computed(() => (hasContext.value
   ? [
     'Summarise the key obligations in the attached documents.',
@@ -1132,12 +1095,12 @@ const examplePrompts = computed(() => (hasContext.value
 
 function useExamplePrompt(text: string) {
   if (sending.value) return
-  inputMessage.value = ''
+  composerRef.value?.clear()
   void generateMessage(text)
 }
 
-function saveEditedMessage(message: LocalMessage) {
-  const text = editDraft.value.trim()
+function saveEditedMessage(message: LocalMessage, draft: string) {
+  const text = draft.trim()
   if (!text || text === message.content) {
     editingMessageId.value = null
     return
@@ -1202,55 +1165,6 @@ function showsTurnSteps(index: number): boolean {
     && index === messages.value.length - 1
 }
 
-/** One answer check as renderable markdown: the citation, what is wrong, and what
-    replaced or amended it — rendered like the answer so its citations open the same way. */
-function warningMarkdown(warning: AnswerWarning): string {
-  const related = warning.related?.length ? ` See ${warning.related.join(', ')}.` : ''
-  return `${warning.citation} — ${warning.message}${related}`
-}
-
-/** A withdrawn circular cited as current is worth opening unasked; the rest are not. */
-function hasHighWarning(message: LocalMessage): boolean {
-  return Boolean(message.verification?.some((warning) => warning.severity === 'high'))
-}
-
-function stepKey(messageId: string, index: number): string {
-  return `${messageId}:${index}`
-}
-
-/** What an opened step found, or nothing while it is still closed. */
-function stepDetail(message: LocalMessage, index: number): ChatStep | undefined {
-  return stepDetails.value[stepKey(message.id, index)]
-}
-
-function stepArguments(step: ChatStep): string {
-  return Object.entries(step.arguments || {})
-    .map(([key, value]) => `${key}: ${String(value)}`)
-    .join(' · ')
-}
-
-/** Fetch one stored step the first time it is opened, and never again: a step is a
-    record of something that already happened, so it cannot change under the reader. */
-async function openStep(message: LocalMessage, index: number, event: Event) {
-  if (!(event.target as HTMLDetailsElement).open) return
-  const sessionId = currentSessionId.value
-  const key = stepKey(message.id, index)
-  if (!sessionId || stepDetails.value[key] || stepPending.value[key]) return
-
-  stepPending.value[key] = true
-  delete stepErrors.value[key]
-  try {
-    const payload = await getChatMessageStep(sessionId, message.id, index)
-    stepDetails.value[key] = payload.step
-  } catch (error) {
-    stepErrors.value[key] = error instanceof Error
-      ? error.message
-      : 'Unable to load this research step.'
-  } finally {
-    delete stepPending.value[key]
-  }
-}
-
 watch(contextQuery, () => {
   if (searchTimer) {
     window.clearTimeout(searchTimer)
@@ -1279,6 +1193,8 @@ watch(() => route.params.sessionId, (raw) => {
   void loadSession(decoded)
 })
 
+useKeepScroll(['.chat-rail', '.chat-messages'])
+
 let initialMountDone = false
 
 onMounted(async () => {
@@ -1287,6 +1203,7 @@ onMounted(async () => {
   void loadLlmStatus()
   await loadSessions()
   initialMountDone = true
+  if (!isHeadingTo('/chat')) return
   const raw = route.params.sessionId
   const sessionId = Array.isArray(raw) ? raw[0] : raw
   if (sessionId) {
@@ -1304,11 +1221,17 @@ onActivated(async () => {
   if (!initialMountDone) return
   if (route.query.workspace) {
     await loadSessions()
+    if (!isHeadingTo('/chat')) return
     if (await loadWorkspaceSessionFromQuery()) return
   }
   if (route.query.circular_ids) {
     await loadCircularContextFromQuery()
+  } else if (currentSessionId.value && !route.params.sessionId) {
+    // The sidebar links to /chat, but the open conversation is still the one on screen.
+    void router.replace(`/chat/${encodeURIComponent(currentSessionId.value)}`)
   }
+  // Someone who left at the latest message comes back to it, whatever arrived meanwhile.
+  keepPinnedToBottom()
   focusComposer()
 })
 
@@ -1569,230 +1492,30 @@ onBeforeUnmount(() => {
         </div>
 
         <template v-else>
-          <article
+
+          <ChatMessageItem
             v-for="(message, index) in messages"
             :key="message.renderKey || message.id"
-            :class="messageClass(message.role)"
-          >
-            <div class="chat-message-meta">
-              <strong>{{ message.role === 'user' ? 'You' : 'Assistant' }}</strong>
-              <div class="message-actions">
-                <Button
-                  v-if="!message.pending || message.content"
-                  icon="pi pi-copy"
-                  text
-                  rounded
-                  size="small"
-                  severity="secondary"
-                  aria-label="Copy message"
-                  title="Copy as plain text"
-                  @click="copyMessage(message)"
-                />
-                <Button
-                  v-if="message.role === 'assistant' && !message.pending && message.content"
-                  icon="pi pi-download"
-                  text
-                  rounded
-                  size="small"
-                  severity="secondary"
-                  aria-label="Download answer as markdown"
-                  title="Download as Markdown"
-                  @click="downloadMessage(message)"
-                />
-                <Button
-                  v-if="message.role === 'user' && !message.pending"
-                  icon="pi pi-pencil"
-                  text
-                  rounded
-                  size="small"
-                  severity="secondary"
-                  aria-label="Edit message"
-                  title="Edit and regenerate"
-                  :disabled="sending"
-                  @click="startEditing(message)"
-                />
-                <Button
-                  v-if="message.role === 'assistant' && !message.pending"
-                  icon="pi pi-refresh"
-                  text
-                  rounded
-                  size="small"
-                  severity="secondary"
-                  aria-label="Regenerate response"
-                  title="Regenerate"
-                  :disabled="sending"
-                  @click="regenerateMessage(index)"
-                />
-                <Button
-                  v-if="!message.pending"
-                  icon="pi pi-trash"
-                  text
-                  rounded
-                  size="small"
-                  severity="danger"
-                  aria-label="Delete message and following history"
-                  title="Delete from here"
-                  :disabled="sending"
-                  @click="confirmDeleteMessage(message)"
-                />
-              </div>
-            </div>
-
-            <!-- Tool rounds, shown above the answer they produced. Live while the
-                 turn runs; once it is saved the same rounds come back from the
-                 server, one openable step at a time. -->
-            <details
-              v-if="message.steps?.length"
-              class="assistant-steps"
-            >
-              <summary>
-                <i class="pi pi-wrench" />
-                <span>{{ message.steps.length }} research {{ message.steps.length === 1 ? 'step' : 'steps' }}</span>
-                <i class="pi pi-chevron-right steps-chevron" />
-              </summary>
-              <ol>
-                <li v-for="(header, stepIndex) in message.steps" :key="stepIndex">
-                  <details
-                    class="research-step"
-                    @toggle="openStep(message, stepIndex, $event)"
-                  >
-                    <summary>
-                      <span class="step-tools">{{ header.label }}</span>
-                      <i class="pi pi-chevron-right steps-chevron" />
-                    </summary>
-                    <div class="step-detail" @click="handleCitationClick">
-                      <p v-if="stepPending[stepKey(message.id, stepIndex)]" class="step-status">
-                        <i class="pi pi-spin pi-spinner" />
-                        <span>Loading</span>
-                      </p>
-                      <p
-                        v-else-if="stepErrors[stepKey(message.id, stepIndex)]"
-                        class="step-status step-status-error"
-                      >
-                        {{ stepErrors[stepKey(message.id, stepIndex)] }}
-                      </p>
-                      <template v-else-if="stepDetail(message, stepIndex)">
-                        <p v-if="stepDetail(message, stepIndex)!.note" class="step-note">
-                          {{ stepDetail(message, stepIndex)!.note }}
-                        </p>
-                        <p class="step-meta">
-                          <span
-                            v-if="stepArguments(stepDetail(message, stepIndex)!)"
-                            class="step-arguments"
-                          >{{ stepArguments(stepDetail(message, stepIndex)!) }}</span>
-                          <span class="step-summary">{{ stepDetail(message, stepIndex)!.summary }}</span>
-                        </p>
-                        <p
-                          v-if="stepDetail(message, stepIndex)!.error"
-                          class="step-status step-status-error"
-                        >
-                          {{ stepDetail(message, stepIndex)!.error }}
-                        </p>
-                        <ul v-if="stepDetail(message, stepIndex)!.hits?.length" class="step-hits">
-                          <li
-                            v-for="(hit, hitIndex) in stepDetail(message, stepIndex)!.hits"
-                            :key="hitIndex"
-                          >
-                            <span
-                              v-if="hit.citation"
-                              class="step-hit-citation"
-                              v-html="normalizeCitationTokens(hit.citation)"
-                            />
-                            <span v-else class="step-hit-title">{{ displayTitle(hit.title) }}</span>
-                            <span class="step-hit-meta">
-                              <span v-if="hit.reference">{{ hit.reference }}</span>
-                              <span v-if="hit.date">{{ hit.date }}</span>
-                              <span v-if="hit.department">{{ hit.department }}</span>
-                              <span v-if="hit.status" class="step-hit-status">{{ hit.status }}</span>
-                              <span v-if="hit.match?.length">{{ hit.match.join(' + ') }}</span>
-                            </span>
-                            <p v-if="hit.snippet" class="step-hit-snippet">{{ hit.snippet }}</p>
-                            <p v-if="hit.note" class="step-hit-note">{{ hit.note }}</p>
-                          </li>
-                        </ul>
-                      </template>
-                    </div>
-                  </details>
-                </li>
-              </ol>
-            </details>
-            <details
-              v-else-if="(message.pending || showsTurnSteps(index)) && turnSteps.length"
-              class="assistant-steps"
-            >
-              <summary>
-                <i class="pi pi-wrench" />
-                <span>{{ turnSteps.length }} research {{ turnSteps.length === 1 ? 'step' : 'steps' }}</span>
-                <i class="pi pi-chevron-right steps-chevron" />
-              </summary>
-              <ol>
-                <li v-for="(step, stepIndex) in turnSteps" :key="stepIndex">
-                  <span class="step-tools">{{ step.tools.join(' · ') }}</span>
-                  <p v-if="step.note">{{ step.note }}</p>
-                </li>
-              </ol>
-            </details>
-
-            <div v-if="editingMessageId === message.id" class="message-editor">
-              <Textarea v-model="editDraft" rows="3" auto-resize autofocus />
-              <div class="message-editor-actions">
-                <Button label="Cancel" size="small" text severity="secondary" @click="editingMessageId = null" />
-                <Button label="Save and regenerate" size="small" @click="saveEditedMessage(message)" />
-              </div>
-            </div>
-            <div
-              v-else-if="message.role === 'assistant'"
-              class="markdown-body"
-              v-html="renderMarkdown(message.content, !message.pending)"
-              @click="handleCitationClick"
-            />
-            <p v-else>{{ message.content }}</p>
-
-            <!-- Warn-only answer checks (R6). They never change the answer; they say
-                 where it may not be what it looks like. -->
-            <details
-              v-if="message.role === 'assistant' && message.verification?.length"
-              class="answer-checks"
-              :open="hasHighWarning(message)"
-            >
-              <summary>
-                <i class="pi pi-exclamation-triangle" />
-                <span>
-                  {{ message.verification.length }} citation
-                  {{ message.verification.length === 1 ? 'check' : 'checks' }} flagged
-                </span>
-                <i class="pi pi-chevron-right steps-chevron" />
-              </summary>
-              <ul @click="handleCitationClick">
-                <li
-                  v-for="(warning, warningIndex) in message.verification"
-                  :key="warningIndex"
-                  :class="`answer-check answer-check-${warning.severity}`"
-                >
-                  <span class="answer-check-kind">
-                    {{ warning.check === 'supersession' ? 'Superseded or amended' : 'Not read' }}
-                  </span>
-                  <div class="answer-check-body" v-html="renderMarkdown(warningMarkdown(warning))" />
-                </li>
-              </ul>
-            </details>
-
-            <div v-if="message.pending" class="assistant-activity">
-              <i class="pi pi-spin pi-spinner" />
-              <span>{{ activityLabel || 'Working' }}</span>
-              <span class="activity-elapsed">{{ elapsedLabel }}</span>
-            </div>
-
-            <Button
-              v-if="isUnansweredUser(index) && !sending"
-              class="retry-message"
-              icon="pi pi-refresh"
-              label="Retry"
-              size="small"
-              text
-              @click="retryMessage(message)"
-            />
-          </article>
+            :message="message"
+            :session-id="currentSessionId"
+            :sending="sending"
+            :editing="editingMessageId === message.id"
+            :unanswered="isUnansweredUser(index)"
+            :live-steps="message.pending || showsTurnSteps(index) ? turnSteps : undefined"
+            :activity="message.pending ? activityLabel || 'Working' : ''"
+            :elapsed="message.pending ? elapsedLabel : ''"
+            :render-markdown="renderMarkdown"
+            :normalize-citations="normalizeCitationTokens"
+            @copy="copyMessage(message)"
+            @download="downloadMessage(message)"
+            @edit="editingMessageId = message.id"
+            @cancel-edit="editingMessageId = null"
+            @save-edit="saveEditedMessage(message, $event)"
+            @regenerate="regenerateMessage(index)"
+            @delete="confirmDeleteMessage(message)"
+            @retry="retryMessage(message)"
+            @citation-click="handleCitationClick"
+          />
 
           <!-- Failures belong next to the turn that failed, not pinned above the
                whole thread where they outlive the problem. -->
@@ -1853,41 +1576,13 @@ onBeforeUnmount(() => {
         />
       </div>
 
-      <form class="composer" @submit.prevent="sendMessage">
-        <div ref="composerShellEl" class="composer-shell">
-          <Textarea
-            v-model="inputMessage"
-            rows="2"
-            auto-resize
-            :placeholder="hasContext ? 'Ask about the attached circulars' : 'Ask about SBP circulars and regulations'"
-            aria-label="Message"
-            @keydown.enter.exact.prevent="sendMessage"
-          />
-          <div class="composer-actions">
-            <span class="composer-hint">
-              <kbd>Enter</kbd> to send · <kbd>Shift</kbd>+<kbd>Enter</kbd> for a new line
-            </span>
-            <Button
-              v-if="sending"
-              icon="pi pi-stop"
-              label="Stop"
-              type="button"
-              size="small"
-              severity="danger"
-              outlined
-              @click="stopGeneration"
-            />
-            <Button
-              v-else
-              icon="pi pi-send"
-              label="Send"
-              type="submit"
-              size="small"
-              :disabled="!inputMessage.trim()"
-            />
-          </div>
-        </div>
-      </form>
+      <ChatComposer
+        ref="composerRef"
+        :sending="sending"
+        :placeholder="hasContext ? 'Ask about the attached circulars' : 'Ask about SBP circulars and regulations'"
+        @send="generateMessage($event)"
+        @stop="stopGeneration"
+      />
     </section>
   </div>
   <PdfPreviewDialog

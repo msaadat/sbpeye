@@ -1,4 +1,5 @@
 import { createRouter, createWebHistory } from 'vue-router'
+import { trackNavigation } from '@/lib/navigation'
 
 const router = createRouter({
   history: createWebHistory('/'),
@@ -163,5 +164,7 @@ const router = createRouter({
     },
   ],
 })
+
+trackNavigation(router)
 
 export default router

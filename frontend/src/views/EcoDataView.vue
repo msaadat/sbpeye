@@ -12,6 +12,7 @@ import ProgressSpinner from 'primevue/progressspinner'
 import Tag from 'primevue/tag'
 import EcoDataTable from '@/components/EcoDataTable.vue'
 import StateBlock from '@/components/StateBlock.vue'
+import { useKeepScroll } from '@/lib/useKeepScroll'
 import {
   getEcoDataEntries,
   getEcoDataPdfSummary,
@@ -260,6 +261,9 @@ async function openSummary(entry: EcoDataEntry) {
     summaryLoading.value = false
   }
 }
+
+// This view scrolls with the app body rather than in a pane of its own.
+useKeepScroll(['.app-body'])
 
 onMounted(() => {
   void fetchEntries()

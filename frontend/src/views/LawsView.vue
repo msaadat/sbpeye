@@ -11,6 +11,7 @@ import RegulatoryValueList from '@/components/RegulatoryValueList.vue'
 import RelationshipGroups, {
   type RelationGroup,
 } from '@/components/RelationshipGroups.vue'
+import { useKeepScroll } from '@/lib/useKeepScroll'
 import { useResizablePane } from '@/lib/useResizablePane'
 import { useAiGeneration } from '@/lib/useAiGeneration'
 import { ADMIN_ONLY_EMPTY_HINT, adminOnlyHint, adminOnlyLabel } from '@/lib/adminOnly'
@@ -1103,6 +1104,8 @@ watch(selectedId, (id) => void loadDetail(id), { immediate: true })
 watch(selectedId, (id) => {
   if (!id) loadMostCited()
 }, { immediate: true })
+
+useKeepScroll(['.laws-library', '.reader-overview'])
 
 onMounted(() => {
   void loadCurrentUser()

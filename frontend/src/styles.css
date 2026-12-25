@@ -1269,8 +1269,6 @@ a.context-chip:hover {
      the ~12px everything else in the chat window uses. */
   font-size: var(--sbp-fs-body);
   background: color-mix(in srgb, var(--sbp-surface) 84%, transparent);
-  content-visibility: auto;
-  contain-intrinsic-size: auto 120px;
 }
 
 .user-message {
@@ -2190,6 +2188,9 @@ a.context-chip:hover {
   padding: 0.85rem;
   overflow: auto;
   overscroll-behavior: contain;
+  /* The composer grows with its text, and without this each keystroke re-measured the
+     whole thread. Flex sizes this box, so it needs nothing from its contents. */
+  contain: strict;
 }
 
 .composer {
@@ -2750,8 +2751,6 @@ body.sbp-pane-resizing iframe {
   text-align: left;
   background: transparent;
   cursor: pointer;
-  content-visibility: auto;
-  contain-intrinsic-size: auto 84px;
 }
 
 .pinned-result-item {

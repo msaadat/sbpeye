@@ -165,6 +165,14 @@ a {
   text-decoration: none;
 }
 
+/* Browsers give form controls their own font (Arial) unless told otherwise. */
+button,
+input,
+select,
+textarea {
+  font-family: inherit;
+}
+
 #app {
   min-height: 100vh;
 }
@@ -367,7 +375,6 @@ a {
 .sbp-filter-pill-count {
   font-size: var(--sbp-fs-eyebrow);
   font-variant-numeric: tabular-nums;
-  opacity: 0.75;
 }
 
 /* ---- List row: selectable rows in every rail and result list ---- */
@@ -646,6 +653,7 @@ a {
 }
 
 .app-body:has(.circular-workspace),
+.app-body:has(.laws-view),
 .app-body:has(.chat-view) {
   overflow: hidden;
 }
@@ -674,36 +682,14 @@ a {
   font-size: var(--sbp-fs-body);
 }
 
+/* A page that scrolls as a whole (Values, EcoData, Settings, Admin, Debug). One inset and one
+   measure, left-aligned, so moving between them does not move the heading. */
 .view-stack {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: 0.65rem;
-}
-
-.page-heading {
-  display: flex;
-  justify-content: space-between;
-  align-items: flex-end;
   gap: 1rem;
-}
-
-.page-heading p {
-  margin: 0 0 0.25rem;
-  color: color-mix(in srgb, var(--sbp-gold) 70%, var(--sbp-text));
-  font-size: var(--sbp-fs-sm);
-  font-weight: 700;
-  letter-spacing: 0;
-  text-transform: uppercase;
-}
-
-.page-heading h1 {
-  margin: 0;
-  color: var(--sbp-text);
-  font-family: var(--sbp-font-serif);
-  font-size: clamp(1.5rem, 2.2vw, var(--sbp-fs-display));
-  font-weight: 600;
-  line-height: 1.15;
-  letter-spacing: -0.01em;
+  max-width: 96rem;
+  padding: 0.75rem 0.75rem 2rem;
 }
 
 .filter-grid,
@@ -749,6 +735,10 @@ a {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: 0.45rem;
+}
+
+.settings-grid + .button-row {
+  margin-top: 1rem;
 }
 
 .settings-grid label > span,
@@ -870,9 +860,33 @@ a {
   font-size: var(--sbp-fs-eyebrow);
 }
 
-.chat-citation-pill {
-  margin: 0.1rem 0.15rem;
-  vertical-align: middle;
+/* A reference inside running text is a link, not a pill (RD5): a pill taller than the line
+   pushed the lines apart and broke the sentence around it. The server marks references in a
+   letter as .document-pill, so those are flattened here; the pill stays for the Documents
+   list, where each one is a button. */
+.citation-link,
+.sbp-source-content a.document-pill {
+  display: inline;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  color: var(--sbp-green-text);
+  font: inherit;
+  line-height: inherit;
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, currentColor 45%, transparent);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.18em;
+}
+
+.citation-link:hover,
+.citation-link:focus-visible,
+.sbp-source-content a.document-pill:hover,
+.sbp-source-content a.document-pill:focus-visible {
+  background: none;
+  text-decoration-color: currentColor;
+  text-decoration-thickness: 2px;
 }
 
 .route-loading-page,
@@ -1571,7 +1585,8 @@ a.context-chip:hover {
   align-items: center;
   gap: 0.4rem;
   padding: 0.35rem 0.5rem;
-  color: var(--sbp-warning);
+  /* The warning colour alone measures 4.1:1 on this tint. */
+  color: color-mix(in srgb, var(--sbp-warning) 80%, var(--sbp-text));
   cursor: pointer;
   list-style: none;
 }
@@ -2111,6 +2126,7 @@ a.context-chip:hover {
 }
 
 .app-main:has(.circular-workspace),
+.app-main:has(.laws-view),
 .app-main:has(.chat-view) {
   min-height: 0;
   overflow: hidden;
@@ -2336,7 +2352,7 @@ a.context-chip:hover {
 
 .workspace-tab.active .workspace-tab-count {
   color: var(--sbp-green-text);
-  background: color-mix(in srgb, var(--sbp-green) 16%, var(--sbp-subtle));
+  background: color-mix(in srgb, var(--sbp-green) 9%, var(--sbp-surface));
 }
 
 .workspace-actions {
@@ -2737,7 +2753,7 @@ body.sbp-pane-resizing iframe {
 .circular-result-item {
   position: relative;
   display: grid;
-  grid-template-columns: 1.35rem minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr);
   gap: 0.5rem;
   width: 100%;
   padding: 0.68rem 0.72rem;
@@ -2751,6 +2767,12 @@ body.sbp-pane-resizing iframe {
   text-align: left;
   background: transparent;
   cursor: pointer;
+}
+
+/* Only rows that carry a control (checkbox, unpin, attach) give it a column; reserving it
+   on every row cost the reference and date 30px of a 300px rail. */
+.circular-result-item:has(> .result-select) {
+  grid-template-columns: 1.35rem minmax(0, 1fr);
 }
 
 .pinned-result-item {
@@ -2785,7 +2807,6 @@ body.sbp-pane-resizing iframe {
 .result-content {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  grid-column: 2;
   min-width: 0;
   gap: 0.3rem;
 }
@@ -2826,7 +2847,8 @@ body.sbp-pane-resizing iframe {
 
 .result-topline {
   justify-content: space-between;
-  /* The reference ellipsizes before the status chip drops to a line of its own. */
+  align-items: flex-start;
+  /* The reference wraps before the status chip drops to a line of its own. */
   flex-wrap: nowrap;
 }
 
@@ -2860,8 +2882,23 @@ body.sbp-pane-resizing iframe {
   font-size: var(--sbp-fs-meta);
   font-weight: 400;
   line-height: 1.3;
-  text-overflow: ellipsis;
+  /* The date takes a second line when it does not fit, rather than being cut off. */
+  display: flex;
+  flex-wrap: wrap;
+  column-gap: 0.9rem;
+}
+
+/* The separator hangs in the gap, so when the date starts a line it falls outside the
+   box and is clipped instead of leading the line. */
+.result-date {
+  position: relative;
   white-space: nowrap;
+}
+
+.result-date::before {
+  content: '·';
+  position: absolute;
+  left: -0.6rem;
 }
 
 .result-meta,
@@ -3327,11 +3364,12 @@ body.sbp-pane-resizing iframe {
 }
 
 /* Coloured by verb (FN5), not by direction: "Amends" and "Amended by" are the same
-   relationship read from either end, so both are gold. --rel is the verb's text colour;
+   relationship read from either end, so both are gold. A verb with no colour of its own
+   ("Referenced by", "Made under") is neutral: nothing changed. --rel is the verb's text colour;
    the chip tints it and the count inverts it, which clears AA in both themes for every
    verb because each --sbp-rel-* token is itself a text colour. */
 .relationship-group-chip {
-  --rel: var(--sbp-green-text);
+  --rel: color-mix(in srgb, var(--sbp-muted) 70%, var(--sbp-text));
   display: inline-flex;
   align-items: center;
   gap: 0.3rem;
@@ -3346,15 +3384,11 @@ body.sbp-pane-resizing iframe {
   border: 1px solid color-mix(in srgb, var(--rel) 28%, transparent);
 }
 
-/* :where() keeps this at one class of weight, so a verb below always outranks direction. */
-:where(.relationship-group.incoming) .relationship-group-chip {
-  --rel: var(--sbp-gold-text);
-}
-
 .relationship-group-chip[data-rel='amends'] { --rel: var(--sbp-rel-amends); }
 .relationship-group-chip[data-rel='adds_to'] { --rel: var(--sbp-rel-adds-to); }
 .relationship-group-chip[data-rel='clarifies'] { --rel: var(--sbp-rel-clarifies); }
 .relationship-group-chip[data-rel='supersedes'] { --rel: var(--sbp-rel-supersedes); }
+.relationship-group-chip[data-rel='repeals'],
 .relationship-group-chip[data-rel='cancels'] { --rel: var(--sbp-rel-cancels); }
 
 .relationship-group-count {
@@ -3384,11 +3418,6 @@ body.sbp-pane-resizing iframe {
 .relationship-ref-pill:not(:disabled):focus-visible {
   outline: 2px solid var(--sbp-green);
   outline-offset: 2px;
-}
-
-.relationship-group.incoming .relationship-ref-pill:not(:disabled):hover {
-  border-color: var(--sbp-gold);
-  background: color-mix(in srgb, var(--sbp-gold) 8%, var(--sbp-subtle));
 }
 
 .relationship-ref-pill:disabled {
@@ -4067,9 +4096,8 @@ body.sbp-pane-resizing iframe {
     display: none;
   }
 
-  .page-heading {
-    align-items: flex-start;
-    flex-direction: column;
+  .view-stack {
+    padding: 0.35rem 0.25rem 1.5rem;
   }
 
   .app-footer {
@@ -4109,6 +4137,7 @@ body.sbp-pane-resizing iframe {
    their list rather than replacing it, so neither needs a way back. */
 .sidebar-more,
 .sidebar-sheet,
+.detail-meta-status,
 .detail-back,
 .filter-toggle {
   display: none;
@@ -4397,6 +4426,16 @@ body.sbp-pane-resizing iframe {
     flex: 0 0 auto;
   }
 
+  /* Standing is never hidden: beside a long reference the chip ran off the screen, so
+     here it sits with the department and date, which always fit. */
+  .detail-header-topline .detail-badges > .status-chip {
+    display: none;
+  }
+
+  .detail-inline-meta > .detail-meta-status {
+    display: inline-flex;
+  }
+
   /* ---- Less detail on a phone ----
      The tag chips come off the result rows: they are classification, not identity,
      and dropping them takes a row from ~120px to 94px, so seven results fit where
@@ -4459,78 +4498,11 @@ body.sbp-pane-resizing iframe {
     display: none;
   }
 
-  /* ---- L4 · EcoData rows become cards ----
-     Six fixed-width columns and a 50rem min-width made .app-main 836px wide inside a
-     319px column, so the toolbar and the section headings scrolled off with the table.
-     Each row becomes a stacked card instead, labelled from the column classes since
-     the header row is hidden. */
-  .eco-data-view .p-datatable-table {
-    min-width: 0 !important;
-  }
-
-  .eco-data-view .p-datatable-thead {
-    display: none;
-  }
-
-  .eco-data-view .p-datatable-tbody > tr {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr);
-    gap: 0.2rem;
-    padding: 0.6rem 0.15rem;
-    border-bottom: 1px solid var(--sbp-border);
-  }
-
-  .eco-data-view .p-datatable-tbody > tr > td {
-    display: flex;
-    align-items: baseline;
-    justify-content: flex-start;
-    gap: 0.5rem;
-    width: auto !important;
-    padding: 0.1rem 0.4rem;
-    border: 0;
-    text-align: left !important;
-  }
-
-  .eco-data-view .p-datatable-tbody > tr > td.eco-col::before {
-    flex: 0 0 5.25rem;
-    color: var(--sbp-muted);
-    font-size: var(--sbp-fs-eyebrow);
-    font-weight: 700;
-    letter-spacing: 0.04em;
-    text-transform: uppercase;
-  }
-
-  .eco-data-view .eco-col-frequency::before { content: 'Frequency'; }
-  .eco-data-view .eco-col-format::before { content: 'Format'; }
-  .eco-data-view .eco-col-update::before { content: 'Updated'; }
-  .eco-data-view .eco-col-archive::before { content: 'Archive'; }
-  .eco-data-view .eco-col-actions::before { content: 'Actions'; }
-
-  /* The description is the card's title, so it gets the full width and no label. */
-  .eco-data-view .eco-col-description {
-    display: block;
-    padding-bottom: 0.25rem;
-    font-size: var(--sbp-fs-sm);
-    font-weight: 600;
-  }
-
-  .eco-data-view .eco-col-description .record-title {
-    color: var(--sbp-green-text);
-  }
-
-  /* A row whose only content is an em dash is noise once it has a label beside it. */
-  .eco-data-view .p-datatable-tbody > tr > td.eco-col:has(> .muted-text:only-child) {
-    display: none;
-  }
-
+  /* ---- L4 · EcoData ---- The rows' card layout lives in EcoDataTable.vue, with the table. */
   .eco-data-view .eco-data-toolbar {
     display: grid;
     grid-template-columns: minmax(0, 1fr);
     gap: 0.6rem;
-  }
-
-  .eco-data-view .row-actions {
-    justify-content: flex-start;
   }
 }
 
@@ -4697,6 +4669,10 @@ body.sbp-pane-resizing iframe {
   .workspace-tab,
   .p-accordionheader {
     min-height: 2.75rem;
+  }
+
+  .sbp-filter-pill {
+    align-items: center;
   }
 
   .eco-data-view .record-title,

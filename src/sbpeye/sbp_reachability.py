@@ -25,9 +25,9 @@ Three things make the answer trustworthy rather than anecdotal:
   settled this the first time.
 
 Run it from inside the environment being questioned — the egress path is the subject, so
-`railway run` (which executes locally) proves nothing:
+a run on a maintainer's machine proves nothing about the deployment:
 
-    railway ssh -- python -m sbpeye.sbp_reachability --attempts 20
+    docker exec <container> python -m sbpeye.sbp_reachability --attempts 20
 
 Imports stay to the HTTP clients on purpose: this must run in a container whose database
 or volume may be exactly what is broken.
@@ -450,7 +450,7 @@ def main(argv: list[str] | None = None) -> int:
     arms = args.arms or [a for a in ARMS if a != "curl_cffi" or curl_requests is not None]
 
     # Progress goes to stderr so `--json > file` still yields clean JSON, and so a run
-    # over `railway ssh` shows something within a couple of seconds. A full run is 48
+    # over `docker exec` shows something within a couple of seconds. A full run is 48
     # serial requests; announcing the size up front is what lets someone narrow it with
     # -t/-a instead of waiting out a scope they did not want.
     def report_progress(record, done, total):

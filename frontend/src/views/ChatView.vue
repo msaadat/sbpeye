@@ -203,7 +203,7 @@ function circularCitationLabel(id: string): string {
 
 function circularCitationHtml(id: string, label = circularCitationLabel(id)): string {
   const href = `/circulars/${encodeURIComponent(id)}`
-  return `<a href="${href}" class="document-pill chat-citation-pill" data-document-link="true"><i class="pi pi-file"></i><span>${escapeHtml(label)}</span></a>`
+  return `<a href="${href}" class="citation-link" data-document-link="true">${escapeHtml(label)}</a>`
 }
 
 function citationHtml(kind: string, id: string, label: string): string {
@@ -215,11 +215,11 @@ function citationHtml(kind: string, id: string, label: string): string {
   // cache to fall back on, so an unlabelled token degrades to the corpus's own word.
   if (kind === 'law') {
     const href = `/laws/${encodeURIComponent(id)}`
-    return `<a href="${href}" class="document-pill chat-citation-pill" data-document-link="true"><i class="pi pi-book"></i><span>${escapeHtml(label.trim() || 'Regulation')}</span></a>`
+    return `<a href="${href}" class="citation-link" data-document-link="true">${escapeHtml(label.trim() || 'Regulation')}</a>`
   }
 
   const href = `/documents/open?id=${encodeURIComponent(id)}`
-  return `<a href="${href}" class="document-pill chat-citation-pill" data-document-link="true"><i class="pi pi-paperclip"></i><span>${escapeHtml(label.trim() || 'Attachment')}</span></a>`
+  return `<a href="${href}" class="citation-link" data-document-link="true">${escapeHtml(label.trim() || 'Attachment')}</a>`
 }
 
 function normalizeCitationTokens(content: string): string {
@@ -384,7 +384,7 @@ function renderMarkdown(content: string, cacheable = true): string {
   template.content.querySelectorAll<HTMLAnchorElement>('a[href]').forEach((anchor) => {
     const href = anchor.getAttribute('href') || ''
     if (href.startsWith('/circulars/') || href.startsWith('/documents/')) {
-      anchor.classList.add('document-pill', 'chat-citation-pill')
+      anchor.classList.add('citation-link')
       anchor.dataset.documentLink = 'true'
     }
   })

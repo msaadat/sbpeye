@@ -1446,7 +1446,7 @@ onBeforeUnmount(() => {
                 icon="pi pi-sparkles"
                 text
                 rounded
-                severity="help"
+                severity="secondary"
                 :loading="Boolean(activeJob)"
                 :disabled="!isAdmin"
                 :aria-label="isAdmin ? 'Generate AI analysis' : adminOnlyLabel('Generate AI analysis')"

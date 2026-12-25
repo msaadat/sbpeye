@@ -11,6 +11,7 @@ import Message from 'primevue/message'
 import ProgressSpinner from 'primevue/progressspinner'
 import Tag from 'primevue/tag'
 import EcoDataTable from '@/components/EcoDataTable.vue'
+import PageHeader from '@/components/PageHeader.vue'
 import StateBlock from '@/components/StateBlock.vue'
 import { useKeepScroll } from '@/lib/useKeepScroll'
 import {
@@ -276,7 +277,23 @@ onBeforeUnmount(() => {
 
 <template>
   <section class="view-stack eco-data-view">
-    <div class="eco-data-toolbar glass-panel" style="border-radius: 1rem; padding: 1rem; margin-bottom: 1rem;">
+    <PageHeader
+      eyebrow="EcoData"
+      title="Economic data"
+      description="SBP's statistical releases, with when each was last updated."
+    >
+      <Button
+        label="Refresh"
+        icon="pi pi-refresh"
+        severity="secondary"
+        outlined
+        size="small"
+        :loading="loading"
+        @click="fetchEntries(true)"
+      />
+    </PageHeader>
+
+    <div class="eco-data-toolbar">
       <span class="eco-data-search">
         <i class="pi pi-search" />
         <InputText
@@ -319,7 +336,6 @@ onBeforeUnmount(() => {
           text
           @click="toggleExpandAll"
         />
-        <Button class="refresh-button" label="Refresh" icon="pi pi-refresh" :loading="loading" @click="fetchEntries(true)" />
       </div>
     </div>
 
@@ -485,8 +501,6 @@ onBeforeUnmount(() => {
   grid-template-columns: minmax(25rem, 1.35fr) minmax(0, 3fr) auto;
   align-items: center;
   gap: 0.5rem;
-  padding: 0.15rem 0 0.55rem;
-  border-bottom: 1px solid var(--sbp-border);
 }
 
 /* Pinned to the last track. Auto-placed, it slid into the 3fr quick-links track

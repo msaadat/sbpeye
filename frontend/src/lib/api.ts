@@ -1213,6 +1213,17 @@ export async function getAdminRunHistory(limit = 25): Promise<AdminRunHistory> {
   return requestJson<AdminRunHistory>(`/admin/runs${toQueryString({ limit })}`)
 }
 
+export interface AdminVersion {
+  version: string | null
+  /** Full SHA, or null when the server cannot tell. */
+  commit: string | null
+  started_at: string
+}
+
+export async function getAdminVersion(): Promise<AdminVersion> {
+  return requestJson<AdminVersion>('/admin/version')
+}
+
 export async function getAdminEnvironment(): Promise<AdminEnvironment> {
   return requestJson<AdminEnvironment>('/admin/environment')
 }

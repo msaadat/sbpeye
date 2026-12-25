@@ -8,6 +8,7 @@ import Select from 'primevue/select'
 import Checkbox from 'primevue/checkbox'
 import Message from 'primevue/message'
 import ProgressSpinner from 'primevue/progressspinner'
+import PageHeader from '@/components/PageHeader.vue'
 import {
   queryCircularEntities,
   type CircularEntity,
@@ -157,11 +158,12 @@ function sourceFlag(entity: CircularEntity): string {
 </script>
 
 <template>
-  <section class="values-screen">
-    <header class="values-header">
-      <h1><i class="pi pi-percentage" /> Regulatory Values</h1>
-      <p>Query the structured database of ratios, thresholds, limits, and deadlines extracted from circulars and regulations.</p>
-    </header>
+  <section class="view-stack">
+    <PageHeader
+      eyebrow="Values"
+      title="Regulatory values"
+      description="Ratios, thresholds, limits and deadlines extracted from circulars and regulations."
+    />
 
     <form class="values-filters" @submit.prevent="runQuery">
       <div class="filter-field">
@@ -216,37 +218,39 @@ function sourceFlag(entity: CircularEntity): string {
 
     <template v-else-if="hasSearched">
       <p class="values-count">{{ total.toLocaleString() }} value{{ total === 1 ? '' : 's' }} found</p>
-      <table v-if="results.length" class="values-table">
-        <thead>
-          <tr>
-            <th>Metric</th>
-            <th>Value</th>
-            <th>Applies to</th>
-            <th>Effective</th>
-            <th>Source</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-for="entity in results" :key="entity.id">
-            <td class="col-metric">{{ entity.metric || '—' }}</td>
-            <td class="col-value">
-              {{ displayValue(entity) }}
-              <span v-if="entity.unit && entity.unit !== '%' && !entity.value_text?.includes(entity.unit)" class="unit">{{ entity.unit }}</span>
-            </td>
-            <td>{{ entity.subject || '' }}</td>
-            <td class="col-date">{{ entity.effective_date ? formatDate(entity.effective_date) : '' }}</td>
-            <td>
-              <button type="button" class="circular-link" @click="openSource(entity)">
-                {{ sourceLabel(entity) }}
-              </button>
-              <!-- Which corpus stated it: a Prudential Regulation and a circular that
-                   moved it by a point are different kinds of authority. -->
-              <span v-if="entity.document" class="source-kind">{{ entity.document.doc_type || 'regulation' }}</span>
-              <span v-if="sourceFlag(entity)" class="status-flag">{{ sourceFlag(entity) }}</span>
-            </td>
-          </tr>
-        </tbody>
-      </table>
+      <div v-if="results.length" class="values-table-wrap">
+        <table class="values-table">
+          <thead>
+            <tr>
+              <th>Metric</th>
+              <th>Value</th>
+              <th>Applies to</th>
+              <th>Effective</th>
+              <th>Source</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="entity in results" :key="entity.id">
+              <td class="col-metric">{{ entity.metric || '—' }}</td>
+              <td class="col-value">
+                {{ displayValue(entity) }}
+                <span v-if="entity.unit && entity.unit !== '%' && !entity.value_text?.includes(entity.unit)" class="unit">{{ entity.unit }}</span>
+              </td>
+              <td>{{ entity.subject || '' }}</td>
+              <td class="col-date">{{ entity.effective_date ? formatDate(entity.effective_date) : '' }}</td>
+              <td>
+                <button type="button" class="circular-link" @click="openSource(entity)">
+                  {{ sourceLabel(entity) }}
+                </button>
+                <!-- Which corpus stated it: a Prudential Regulation and a circular that
+                     moved it by a point are different kinds of authority. -->
+                <span v-if="entity.document" class="source-kind">{{ entity.document.doc_type || 'regulation' }}</span>
+                <span v-if="sourceFlag(entity)" class="status-flag">{{ sourceFlag(entity) }}</span>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
       <Message v-else severity="info" :closable="false">
         No values matched. Try broadening the filters, or generate "Regulatory Values" on more circulars and regulations.
       </Message>
@@ -260,27 +264,6 @@ function sourceFlag(entity: CircularEntity): string {
 </template>
 
 <style scoped>
-.values-screen {
-  padding: 1.25rem 1.5rem 2.5rem;
-  max-width: 1100px;
-  margin: 0 auto;
-  display: flex;
-  flex-direction: column;
-  gap: 1.1rem;
-}
-
-.values-header h1 {
-  display: flex;
-  align-items: center;
-  gap: 0.5rem;
-  margin: 0 0 0.25rem;
-}
-
-.values-header p {
-  margin: 0;
-  color: var(--sbp-muted);
-}
-
 .values-filters {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -344,6 +327,11 @@ function sourceFlag(entity: CircularEntity): string {
   font-weight: 600;
 }
 
+/* On a phone the columns still need more than the screen, so the table scrolls, not the page. */
+.values-table-wrap {
+  overflow-x: auto;
+}
+
 .values-table {
   width: 100%;
   border-collapse: collapse;
@@ -370,8 +358,9 @@ function sourceFlag(entity: CircularEntity): string {
   color: var(--sbp-muted);
 }
 
-.col-metric { font-weight: 600; white-space: nowrap; }
-.col-value { font-variant-numeric: tabular-nums; white-space: nowrap; }
+/* Both wrap: held to one line, a long metric pushed the Source column off the screen. */
+.col-metric { font-weight: 600; }
+.col-value { font-variant-numeric: tabular-nums; }
 .col-date { white-space: nowrap; color: var(--sbp-muted); }
 .unit { color: var(--sbp-muted); margin-left: 0.2rem; }
 
@@ -417,6 +406,10 @@ function sourceFlag(entity: CircularEntity): string {
 
   .filter-actions {
     flex-wrap: wrap;
+  }
+
+  .values-table {
+    min-width: 44rem;
   }
 }
 </style>

@@ -24,7 +24,7 @@ standing is always in view, and every claim carries a receipt.
 Each phase is independently shippable. Within a phase, items land in table order unless noted.
 
 **Status:** Foundations FN1–FN8 landed (2026-10-03); every screen passes the contrast sweep in
-both themes and at 375px. Everything else open.
+both themes and at 375px. SH5 and RD5 done (2026-12-25). Everything else open.
 
 ---
 
@@ -47,7 +47,7 @@ IDs are two-letter phase codes, because `F1`–`F7` already belong to `LAWS_FRON
 | **SH2** | Account menu: sync, AI key, news, about, theme, sign out | `App.vue` | S | ☐ |
 | **SH3** | One search box: circulars, laws, or ask (`/` to focus) | `App.vue`, router | M | ☐ |
 | **SH4** | Reading mode: sidebar collapses to an icon rail | `App.vue`, `CircularsView.vue`, `LawsView.vue` | S | ☐ |
-| **SH5** | One page-header pattern for Values, Settings, EcoData, Admin | views | S | ☐ |
+| **SH5** | One page-header pattern for Values, Settings, EcoData, Admin | `PageHeader.vue`, views | S | ☑ done |
 | **SR1** | Facet rail: standing, department, issued (with per-year bars) | `CircularsView.vue` | M | ☐ |
 | **SR2** | Preview pane: standing, changed-by, changes, actions | `CircularsView.vue` | M | ☐ |
 | **SR3** | Superseded hidden by default, one row to show them | `CircularsView.vue`, search API | S | ☐ |
@@ -56,7 +56,7 @@ IDs are two-letter phase codes, because `F1`–`F7` already belong to `LAWS_FRON
 | **RD2** | Document header and reading column | `CircularDetailPane.vue` | S | ☐ |
 | **RD3** | Labelled action bar (Pin, Ask about this, Original PDF, More) | `CircularDetailPane.vue` | S | ☐ |
 | **RD4** | Margin change notes from consolidation requirements | `CircularDetailPane.vue`, `ConsolidatedView.vue` | L | ☐ |
-| **RD5** | Inline references as text links, not pills | `CircularDetailPane.vue`, `styles.css` | XS | ☐ |
+| **RD5** | Inline references as text links, not pills (letters and chat) | `styles.css`, `ChatView.vue` | XS | ☑ done |
 | **LN1** | Lineage tab: vertical timeline, oldest first | new `LineageTimeline.vue` | M | ☐ |
 | **LN2** | Graph becomes "View as graph" from the timeline | `CircularDetailPane.vue` | XS | ☐ |
 | **AK1** | Sources panel: quoted passage, standing, "open at passage" | `ChatView.vue` | M | ☐ |

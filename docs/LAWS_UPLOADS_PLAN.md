@@ -86,7 +86,7 @@ lock, daemon thread).
 
 `files/` and `sbpeye.db` are not in the image. `scripts/sync_volume.py` pushes the local
 tree **to** the volume and has no pull direction. An upload made through the console on
-Railway therefore exists on the volume and nowhere else, in both its bytes and its DB row.
+the deployment therefore exists on the volume and nowhere else, in both its bytes and its DB row.
 The deployment runbook re-uploads `sbpeye.db` wholesale, which would overwrite rows created
 on the volume.
 
@@ -387,9 +387,9 @@ Where the code diverged from the plan, and why.
   that the query drops a moment later is how `withdraw` left a title-only FTS row behind.
 - **`txt` joined `PARSEABLE_LAW_FILE_TYPES`.** It carries no `local_path` into the corpus
   payload, so like `html` it reaches Docling through the Markdown-string branch.
-- **`sync_volume.py pull` fetches over `railway ssh` + base64**, because the CLI has no
-  counterpart to `volume files upload` that fetches and `ssh` is the one remote primitive
-  the script already depends on. It batches the file list (argv is an ARG_MAX budget),
+- **`sync_volume.py pull` fetches over ssh + base64**, because the host's CLI at the time
+  could upload files but not fetch them. (The service has since moved, and `VOLUME_SYNC.md` now
+  uses `rsync`.) It batches the file list (argv is an ARG_MAX budget),
   refuses a payload over 256 MB rather than streaming it through a pipe, and never deletes
   or overwrites — a size mismatch is reported as a conflict, since under `files/laws/` a
   filename carries its own content hash.

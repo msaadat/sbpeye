@@ -21,7 +21,10 @@ const formatCircularDate = (value?: string | null) => formatDate(value, 'Not dat
   <span class="result-content">
     <strong>{{ displayTitle(circular.title) }}</strong>
     <span class="result-topline">
-      <span class="result-reference">{{ circular.reference || 'No reference' }} · {{ formatCircularDate(circular.date) }}</span>
+      <span class="result-reference">
+        <span>{{ circular.reference || 'No reference' }}</span>
+        <span class="result-date">{{ formatCircularDate(circular.date) }}</span>
+      </span>
       <!-- No chip for "in force" in a list: it is the default, and a green chip on every
            row of a 300px rail pushed the reference out. The detail header always shows it. -->
       <span

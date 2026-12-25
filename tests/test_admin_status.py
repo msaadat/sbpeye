@@ -32,6 +32,7 @@ ADMIN_ROUTES = (
     "/api/admin/index",
     "/api/admin/index/audit",
     "/api/admin/runs",
+    "/api/admin/version",
     "/api/admin/environment",
     "/api/admin/sbp-reachability",
 )
@@ -344,6 +345,51 @@ def test_environment_reports_paths_and_capabilities(client, monkeypatch, tmp_pat
 
     assert isinstance(body["capabilities"]["checklist_generation"], bool)
     assert body["embedding"]["fingerprint"].startswith("sha256:")
+
+
+def test_version_names_the_running_build(client):
+    test_client, _ = client
+    body = test_client.get("/api/admin/version").json()
+
+    assert body["version"]
+    # With an offset, or the browser reads UTC as local time.
+    assert datetime.fromisoformat(body["started_at"]).tzinfo is not None
+
+
+def test_commit_is_read_from_every_shape_of_head(tmp_path):
+    from sbpeye.version import read_commit
+
+    sha, other = "a" * 40, "b" * 40
+    assert read_commit(tmp_path) is None
+
+    (tmp_path / "HEAD").write_text(f"{sha}\n")
+    assert read_commit(tmp_path) == sha
+
+    (tmp_path / "HEAD").write_text("ref: refs/heads/main\n")
+    assert read_commit(tmp_path) is None
+
+    (tmp_path / "packed-refs").write_text(
+        f"# pack-refs with: peeled\n{other} refs/heads/main-old\n{sha} refs/heads/main\n"
+    )
+    assert read_commit(tmp_path) == sha
+
+    # A loose ref is newer than the packed copy of it.
+    (tmp_path / "refs" / "heads").mkdir(parents=True)
+    (tmp_path / "refs" / "heads" / "main").write_text(f"{other}\n")
+    assert read_commit(tmp_path) == other
+
+
+def test_the_deployed_commit_wins_over_the_checkout(tmp_path, monkeypatch):
+    from sbpeye.version import running_commit
+
+    checkout, deployed = "a" * 40, "b" * 40
+    (tmp_path / "HEAD").write_text(checkout)
+
+    monkeypatch.setenv("SOURCE_COMMIT", deployed)
+    assert running_commit(tmp_path) == deployed
+
+    monkeypatch.setenv("SOURCE_COMMIT", "unknown")
+    assert running_commit(tmp_path) == checkout
 
 
 # ----------------------------------------------------------------------- read-only

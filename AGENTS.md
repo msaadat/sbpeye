@@ -332,6 +332,7 @@ re-indexing and generation remain CLI commands. The UI is `/admin`, whose tabs a
 | GET | `/api/admin/index` | Index health as *recorded* by the ledger, plus FTS sizes and embedding-fingerprint drift |
 | GET | `/api/admin/index/audit` | Live `reconcile(write=False)` against the vector store — a measurement, never a repair |
 | GET | `/api/admin/runs` | Sync runs (both corpora) and AI generation jobs, newest first |
+| GET | `/api/admin/version` | Package version, running commit (`SOURCE_COMMIT` from Coolify, else the local `.git`; `version.py`) and process start time; shown in the console header |
 | GET | `/api/admin/environment` | Data root, database and file-tree sizes, and capability flags (docling, vector store, tracing) |
 | GET | `/api/admin/users` | User management (in `auth_routes.py`; shares the prefix) |
 | GET | `/api/admin/mcp/calls` | Recent MCP tool calls from the audit log. Query: `limit`, `token_id` |

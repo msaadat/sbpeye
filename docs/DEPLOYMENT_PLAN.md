@@ -1,7 +1,8 @@
 # Multi-User Web Deployment
 
-SBPEye runs as a shared, authenticated web application on Railway. The build-out is done and
-the service is live; this document is now **what is left, and how to operate what exists**.
+SBPEye runs as a shared, authenticated web application on a Contabo server managed by
+Coolify. The build-out is done and the service is live; this document is now **what is left, and
+how to operate what exists**.
 
 Scope is still a **test deploy** — a small set of known testers, not a production service.
 Decisions that would be wrong for production were taken anyway where they bought a materially
@@ -20,22 +21,16 @@ through `984893d`.
 
 | Piece | State |
 |---|---|
-| Service | Deployed from the GitHub repo; Railway builds the `Dockerfile`, no Nixpacks |
+| Service | Coolify pulls the GitHub repo on each push and builds the `Dockerfile` |
+| Version | The admin console header shows the running commit, from the `SOURCE_COMMIT` Coolify sets |
 | Image | 1.51 GB (`docling` is an optional extra, §3.11) |
-| Plan | Hobby — the floor, since Free/Trial caps volumes at 0.5 GB |
-| Volume | `sbpeye-volume-76qt`, mounted at `/data`, `SBPEYE_DATA_DIR=/data` |
-| `sbpeye.db` | 70 MB — uploaded |
-| `chroma_db/` | 522 MB — uploaded |
-| `files/` | 963 MB, 5251 files — uploaded in full via `scripts/sync_volume.py` |
+| Volume | Mounted at `/data`, `SBPEYE_DATA_DIR=/data` |
+| Corpus | `sbpeye.db` 70 MB, `chroma_db/` 522 MB, `files/` 963 MB (local sizes, 2026-08-22) |
 | Health check | `GET /healthz` — `corpus_db`, `app_db`, `vector_store` |
 
-The redeploy that makes the process open the **uploaded** store rather than the empty one it
-created on its own first boot has been done. `chromadb.PersistentClient` is constructed at
-import (`database.py:88`), so that redeploy was the only thing that could pick it up; before
-it, search returned nothing against a 522 MB store sitting on the volume.
-
-Volume budget: 985 MB in use of 4.6 GB, measured 2026-08-22. The full corpus is ~1.55 GB, so
-closing the `files/circulars` gap still leaves well over half the volume free.
+`chromadb.PersistentClient` is constructed at import (`database.py:88`), so the process has to
+start after the store is in place. Started before it, search returns nothing against a full
+store sitting on the volume.
 
 ### 0.2 Test baseline
 
@@ -57,16 +52,15 @@ Last measured on the working tree: 1 failed / 582 passed, the baseline failure o
 
 Three items are outstanding, all of which need the running service.
 
-1. **Cold start on Railway.** `/healthz` green on all three checks, and a search returning
+1. **Cold start on the server.** `/healthz` green on all three checks, and a search returning
    correct results — the latter is the proof that the container's `chromadb>=1.5.9` opened a
    store built on the development machine. This passed locally against the same image
-   (boot ~6 s, correct semantically relevant hits) but has not been confirmed on Railway
-   itself.
+   (boot ~6 s, correct semantically relevant hits) but has not been confirmed on the
+   server itself.
 
-   The PDF arm is worth being precise about, and it changed twice. Download-on-miss now
-   works — SBP is reachable (§2.1) — but `files/circulars` is not on the volume (§2.3), so
-   circular attachments are *all* serving by refetch rather than from disk. Law PDFs and the
-   HTML cache do serve from the volume. Confirming both halves separately is the point.
+   Check PDFs from both halves separately: a law PDF, which must come from the volume, and a
+   circular attachment, which falls back to a refetch from SBP when the file is not there
+   (§2.3).
 
 2. **Redeploy test.** Change a setting through the UI, redeploy the same image, confirm the
    setting survived and the uploaded corpus was untouched. This is what proves `DATA_ROOT`
@@ -103,10 +97,10 @@ Each is a knowing trade for a test deploy, and each is wrong for production.
 | Item | Detail |
 |---|---|
 | **Password floor is 8** | `auth.MIN_PASSWORD_LENGTH`, relaxed from 12 on request. Twelve is the better number; it belongs back there before this stops being a test, and it is one constant. It governs every account including the seeded admin, which is the right way round |
-| **The container runs as root** | So files it creates on the volume, and everything `sync_volume.py` extracts, are root-owned |
+| **The container runs as root** | So files it creates on the volume are root-owned |
 | **No backup of `sbpeye_app.db`** | It holds every user, their encrypted provider keys and all chat history, and nothing else has a copy. A dependency-override leak once had the test suite writing to the developer's real copy, and chat rows were lost with no way to establish when. Worth a scheduled copy off the volume |
-| **`.env.local` is writable in production** | `MANAGED_ENV_FILE` is `DATA_ROOT / ".env.local"`, so the Settings UI persists across redeploys. The more correct answer is provider config from Railway variables only, with the secret-writing paths refusing. Railway variables already win over file values either way |
-| **`DATA_ROOT` is not self-creating** | Nothing creates the directory. It matters for the staging procedure in §2.4, where `railway ssh … mkdir -p` covers it, but making `env.py` create it is worth doing on its own merits |
+| **`.env.local` is writable in production** | `MANAGED_ENV_FILE` is `DATA_ROOT / ".env.local"`, so the Settings UI persists across redeploys. The more correct answer is provider config from Coolify's environment variables only, with the secret-writing paths refusing. Those already win over file values either way |
+| **`DATA_ROOT` is not self-creating** | Nothing creates the directory. A mounted volume always exists, so it only bites a run that points `SBPEYE_DATA_DIR` somewhere new, but making `env.py` create it is worth doing on its own merits |
 | **Keys in the local `.env.local`** | Rotate them. Hygiene rather than a deployment prerequisite — since per-user keys (§3.5) the deployment does not need those values in its environment at all |
 
 ---
@@ -126,7 +120,7 @@ The symptom was real enough:
 ```
 
 and intermittent, which is what made "IP reputation" look like the answer. Measured from
-the deployment, 20 attempts per client against `/circulars/`:
+the host in use at the time, 20 attempts per client against `/circulars/`:
 
 | client | ok | median |
 |---|---|---|
@@ -187,11 +181,11 @@ against a Dockerfile that already turns down weight it does not need (§9.1.3). 
 skips itself when absent, so run `uv add curl-cffi` and redeploy if an investigation wants
 the comparison back.
 
-It has to run from the address SBP sees, which rules out `railway run` — that executes
-locally, and a maintainer's machine is not blocked:
+It has to run from the address SBP sees, so inside the container rather than on a
+maintainer's machine: from the application's Terminal in Coolify, or on the server:
 
-```
-railway ssh -- python -m sbpeye.sbp_reachability --attempts 20
+```bash
+docker exec <container> python -m sbpeye.sbp_reachability --attempts 20
 ```
 
 or, without a shell, `GET /api/admin/sbp-reachability?attempts=5` (admin-only, serialized,
@@ -220,8 +214,7 @@ is silent. The paths that were affected:
 | Circular sync, refresh, open-by-link | Admin only |
 | The scheduled EcoData refresh | Nobody — it fails on a timer and logs |
 
-**The mitigation is that everything fetchable is already on the volume** — `files/` was
-uploaded for exactly this reason. `cache/html` alone covers 3649 of 3653 circulars (99%),
+**The mitigation is a volume that already holds everything fetchable.** `cache/html` alone covers 3649 of 3653 circulars (99%),
 because `fetch_page_cached` consults the cache before the network and the key is
 `uuid5(NAMESPACE_URL, url)`, stable across machines.
 
@@ -237,14 +230,14 @@ never write.
 
 **Sync now runs on the deployment**, from the admin console's Sync tab (§2.8). Uploading is the
 fallback, not the path. The one tree that keeps the old model is `files/laws`: it is an archive
-nothing may re-fetch (invariant 3.7), so it goes up through `scripts/sync_volume.py` and only
-ever that way.
+nothing may re-fetch (invariant 3.7), so it is copied to the server by hand
+(§2.5) and only ever that way.
 
 ### 2.2 Environment
 
 | Variable | Purpose |
 |---|---|
-| `SBPEYE_DATA_DIR` | `/data` |
+| `SBPEYE_DATA_DIR` | `/data`, which is also the image's default |
 | `SBPEYE_SECRET_KEY` | Cookie signing and key encryption. The container refuses to start without it; 32 characters minimum |
 | `SBPEYE_ADMIN_EMAIL` / `SBPEYE_ADMIN_PASSWORD` | First-admin seeding. Only consulted when no admin exists, so leaving them set does not resurrect a deleted account |
 | `SBPEYE_ECODATA_REFRESH_SECONDS` | Default 3600. **Currently unset in production**, so the scheduler runs hourly — see §2.8 for what that writes |
@@ -252,6 +245,7 @@ ever that way.
 | Provider key (`OPENAI_API_KEY`, `GROQ_API_KEY`, …) | Per chosen provider |
 | `EMBEDDING_PROVIDER` | Leave at `fastembed`. It must match the model the uploaded Chroma index was built with (`BAAI/bge-base-en-v1.5`) or search returns nonsense rather than an error |
 | `FASTEMBED_CACHE_PATH` | `/opt/models` — the weights baked into the image. Set in the `Dockerfile`; must stay in step with `EMBEDDING_MODEL` |
+| `SOURCE_COMMIT` | Set by Coolify, not by hand. The commit shown in the admin console header |
 | `LLM_DEBUG_ALLOWED` | `false` unless actively debugging — traces store full prompts, including other users' chat turns |
 
 **Only the first three rows are required.** Since per-user provider keys, the AI variables are
@@ -271,25 +265,16 @@ provider** in the admin console to copy it into the deployment configuration.
 ```
 files/
 ├── laws/       76 MB   archive — irreplaceable, nothing may delete from here
-├── circulars/ 570 MB   re-fetchable (given an unblocked IP)
+├── circulars/ 570 MB   re-fetchable
 └── cache/     318 MB   disposable — `rm -rf files/cache` is ALWAYS safe
     ├── html/
     └── parses/
 ```
 
-**`files/circulars` is not on the volume.** Measured 2026-08-22: the push in §2.5 covered
-`laws` and `cache` and stopped there, so the volume holds 985 MB of a 1.5 GB corpus and
-`/data/files` has two entries, not three. The ledger in `sbpeye.db` says those 570 MB of
-attachments exist; the disk says otherwise, and every attachment open is a download-on-miss
-that only started working again when SBP became reachable. Closing the gap is now a
-**Re-download** sync from the console (§2.8) rather than an upload — the deployment fetching
-570 MB itself beats pushing it through the CLI. Headroom is not the constraint: 3.6 GB free.
-
-```
-/data/files/laws     76M   ✓        /data/chroma_db  522M  ✓
-/data/files/cache   318M   ✓        /data/sbpeye.db   70M  ✓
-/data/files/circulars      ✗ absent
-```
+**`files/circulars` may be missing from a volume without anything looking broken.** The ledger in
+`sbpeye.db` says those attachments exist whether or not the disk agrees, and every open quietly
+becomes a download from SBP. Check what is there with `du -sh /data/files/*` in the container.
+A **Re-download** sync from the console (§2.8) fills the gap without an upload.
 
 No data ships in the image: `sbpeye.db`, `chroma_db/` and `files/` are all excluded by
 `.dockerignore`, which takes the build context from 7.5 GB to 17.9 MB.
@@ -311,104 +296,57 @@ sqlite3 sbpeye.db 'PRAGMA wal_checkpoint(TRUNCATE);'
 
 Then check `ls -l sbpeye.db-wal` reads 0 before uploading anything.
 
-Two known paths replaced wholesale, so `--overwrite` is **required**, not optional — the paths
-already exist:
+**Pull first.** The server's `sbpeye.db` may hold admin uploads that exist nowhere else, and this
+procedure replaces it whole. See §2.5.
+
+The volume is a directory on the server, `<data>` below; [VOLUME_SYNC.md](VOLUME_SYNC.md) says
+how to find it. Copy next to the live files while the app runs, then swap with it stopped.
 
 ```bash
-railway volume files -v sbpeye-volume-76qt upload --overwrite ./sbpeye.db /sbpeye.db
+rsync -tv --partial sbpeye.db root@<server>:<data>/_staging/
 ```
 
 ```bash
-railway volume files -v sbpeye-volume-76qt upload --overwrite ./chroma_db /chroma_db
+rsync -rtv --partial --delete chroma_db/ root@<server>:<data>/_staging/chroma_db/
 ```
 
-`/` is the volume root, which is the `/data` mount. 521 MB across 11 files takes a few minutes.
+Then **stop the application in Coolify**, and on the server, in `<data>`:
 
-Four things that will otherwise cost an afternoon:
+```bash
+mkdir -p _previous && mv sbpeye.db chroma_db _previous/ && rm -f sbpeye.db-wal sbpeye.db-shm && mv _staging/sbpeye.db _staging/chroma_db .
+```
 
-- **Flag position.** `-v/--volume` is an option on `files`, not on `volume`, so it sits between
-  the two. `railway volume <name> files …` and `railway volume -v <name> files …` are both
-  rejected as an unrecognised subcommand.
-- **The volume is only reachable through a running container.** `railway volume files` proxies
-  through it: with no active deployment it refuses — *"Service … has no active deployment in
-  environment production."* The service cannot be stopped first.
+Start it again, confirm `/healthz` and a search, then delete `_previous`.
+
 - **Chroma must never be written under a live process.** `PersistentClient` is single-process
   and `/healthz` calls `collection.count()`, so the store is open from the moment the container
-  is ready. This is the one way to corrupt it on this route.
-- **`railway ssh` is a real shell in the container**, and the image has `/usr/bin/tar`:
-  `railway ssh -s <service> -- sh -c '<command>'`. Use it for verification instead of
-  `railway volume files list`, which truncates silently (§2.5).
-
-Those last two collide, and the way to get the guarantee back is to move the running app out of
-the way first: create the staging directory, point the app at it and redeploy so the process
-opens `/data/_staging/chroma_db` and never touches the target, upload to `/chroma_db`, then set
-`SBPEYE_DATA_DIR` back to `/data` and redeploy onto the new store.
-
-```bash
-railway ssh -s <service> -- mkdir -p /data/_staging
-```
-
-On a deployment with no users and no admin actions in flight the exposure is acceptable
-without the staging dance — everything that writes Chroma is admin-triggered — but with testers
-using it, "nothing writes during the window" stops being true. Either way, redeploy afterwards:
-the running process is left holding replaced files until it does.
-
-**On Windows, export `MSYS_NO_PATHCONV=1`** for any raw `railway` command carrying a remote
-path. Git Bash rewrites a leading slash before the CLI sees it — `list /` became
-`Failed to list remote directory /data/D:/Progs/Git/`.
+  is ready. Copying into it while the app runs is the one way to corrupt it on this route.
+- **The old `-wal` must not outlive the old database.** It belongs to the file being replaced,
+  so it goes at the same moment.
 
 ### 2.5 Pushing the file trees
 
-**This is the fallback path now, with one exception.** With SBP reachable, `circulars` and
-`cache` are cheaper for the deployment to fetch than for a maintainer to upload, so they come
-from a console sync (§2.8). `files/laws` is the exception and stays upload-only: SBP replaces
-law PDFs in place and keeps no history, two superseded editions already exist nowhere else, and
-a re-fetch cannot reproduce them (invariant 3.7). The tool also remains the recovery path for
-a volume that has to be rebuilt from a known-good local tree.
+**This is the fallback path, with one exception.** With SBP reachable, `circulars` and `cache`
+are cheaper for the deployment to fetch than for a maintainer to upload, so they come from a
+console sync (§2.8). `files/laws` is the exception and stays upload-only: SBP replaces law PDFs
+in place and keeps no history, two superseded editions already exist nowhere else, and a
+re-fetch cannot reproduce them (invariant 3.7).
 
-Use `scripts/sync_volume.py`, never a raw directory upload. **Operator runbook:
-[VOLUME_SYNC.md](VOLUME_SYNC.md).**
-
-```bash
-python scripts/sync_volume.py push laws --apply
-```
-
-Then `cache/parses`, `cache/html`, `circulars`, and `status` to confirm. Laws first: it is the
-one tree that cannot be re-fetched. Re-run any command that dies; it resumes.
-
-Why the tool exists, measured against CLI 5.41.2:
-
-- **A directory upload onto an existing path nests rather than merges.** `upload <dir>
-  <remote>` has `cp -r` semantics, so re-running a timed-out upload is not a resume — it is a
-  second, misplaced copy. It does not merge, skip, or error, and `--overwrite` does not change
-  it. This happened: 2662 files landed one level too deep, and nothing warned.
-- **`railway volume files list` truncates without saying so.** It reported 5 files in a
-  directory holding 2561. No pagination cursor, no indication the result is partial, so any
-  verification built on it can report a full directory as empty. Use `find` over `railway ssh`
-  instead, which returns the whole tree with sizes in one call.
-- **Each CLI invocation costs ~6.5 s of handshake.** Diffing the tree with `list` (1985
-  directories) is ~3.6 hours; uploading 2664 files one at a time is ~4.8 hours. The tool tars,
-  splits, uploads a handful of chunks, and extracts in-container instead.
-- **Size decides what to re-send, not presence.** A file interrupted mid-upload is present and
-  short; treating existence as success leaves it truncated forever. Six such files existed
-  after the timed-out run.
+It is `rsync` over SSH. **Commands: [VOLUME_SYNC.md](VOLUME_SYNC.md).**
 
 #### Pulling before a database push
 
 Admin-uploaded law documents (`docs/LAWS_UPLOADS_PLAN.md`) make the volume a writer of
-`files/laws`, not only a reader of it. That inverts the direction for one case:
-
-```bash
-python scripts/sync_volume.py pull laws --apply
-```
+`files/laws`, not only a reader of it. That inverts the direction for one case: pull `files/laws` before replacing `sbpeye.db`
+([VOLUME_SYNC.md](VOLUME_SYNC.md) §"Pulling").
 
 | Risk | Detail |
 |---|---|
-| **Uploaded law files and rows exist only on the volume until pulled** | An upload made through the console lands on the volume and in the volume's `sbpeye.db`. This runbook re-uploads `sbpeye.db` wholesale — doing that without pulling first orphans the files and loses the documents. `pull laws` recovers the bytes; nothing recovers the rows. Invariants 3.7a and 3.7b. |
+| **Uploaded law files and rows exist only on the volume until pulled** | An upload made through the console lands on the volume and in the volume's `sbpeye.db`. This runbook re-uploads `sbpeye.db` wholesale — doing that without pulling first orphans the files and loses the documents. Pulling recovers the bytes; nothing recovers the rows. Invariants 3.7a and 3.7b. |
 
 The operating rule, in full, is in [VOLUME_SYNC.md](VOLUME_SYNC.md) §"Two writers, one
-archive": **production is the writer, local is for seeding before a push.** `pull` never
-deletes and never overwrites, so running it when in doubt costs nothing.
+archive": **production is the writer, local is for seeding before a push.** The pull
+command never deletes and never overwrites, so running it when in doubt costs nothing.
 
 ### 2.6 Rebuilding the vector store
 
@@ -437,18 +375,20 @@ assume it is alone; a rebuild inside the serving process has readers arriving mi
 
 Kept because it is the recovery procedure, not because anything here is pending.
 
-1. **Create the service** from the GitHub repo; Railway detects the `Dockerfile`.
-2. **Upgrade to Hobby** before adding the volume — Free/Trial caps volumes at 0.5 GB, which
-   does not fit the corpus alone.
-3. **Add a volume, mount path `/data`.**
-4. **Set the three required variables** (§2.2). Generate the secret with
+1. **Create the application** in Coolify from the GitHub repo, with the Dockerfile build pack and
+   port 8000, and leave automatic deployment on.
+2. **Add persistent storage, mount path `/data`.**
+3. **Turn on Consistent container names**, so a deploy stops the old container before starting the
+   new one (invariant 3.10).
+4. **Set the required variables** (§2.2). Generate the secret with
    `python -c "import secrets; print(secrets.token_urlsafe(48))"`.
-5. **Point the health check at `/healthz`.**
+5. **Health check.** Coolify runs it inside the container with `curl` or `wget`, and the
+   `Dockerfile` installs neither, so leave it off or add `curl` to the image before pointing it
+   at `/healthz`.
 6. **Deploy and let the first boot finish.** It comes up with an empty corpus and reports
    `vector_store: "ok (empty)"` — the un-uploaded state, not a fault.
-7. **Upload the corpus** (§2.4), then **push `files/`** (§2.5). Do not browse the app while
-   either runs.
-8. **Redeploy**, and confirm `/healthz` reports `vector_store: "ok"` rather than `"ok (empty)"`.
+7. **Upload the corpus** (§2.4), then **push `files/`** (§2.5).
+8. **Start it again**, and confirm `/healthz` reports `vector_store: "ok"` rather than `"ok (empty)"`.
    A search returning results is the proof the container opened a store built elsewhere.
 9. **Sign in as the admin**, set your own provider key under Settings, then press **Use my
    provider** in the admin console so corpus generation has credentials too.
@@ -549,7 +489,7 @@ while an uploaded consolidated text never did. They are the least reproducible b
 system.
 
 **3.7b An upload made on the deployment exists on the volume and nowhere else** — both its
-bytes and its database row. `scripts/sync_volume.py pull laws --apply` recovers the bytes; no
+bytes and its database row. Pulling `files/laws` recovers the bytes; no
 tool recovers the row, so §2.5's runbook rule is the protection. Re-uploading `sbpeye.db`
 without pulling first orphans the files and loses the documents.
 
@@ -566,9 +506,11 @@ four consumers, one of which tells the chat model a retrievable source is uninde
 guard that fails any test in which a plain miss reaches the re-ingest path.
 
 **3.10 One replica, always.** `chromadb.PersistentClient` is single-process by design and the
-sync and remote-check guards in `main.py` are module-level `threading.Lock`s. Railway does not
-allow scaling a volume-attached service past one replica, which makes this a hard ceiling
-rather than a convention — and it is the correct topology here, not a compromise.
+sync and remote-check guards in `main.py` are module-level `threading.Lock`s. Nothing on
+the host enforces this. Coolify's default is a rolling update, which starts the new container
+before stopping the old one, so for a moment two processes hold the same store. Turning on
+**Consistent container names** makes it stop the old one first, at the cost of a short outage
+per deploy.
 
 **3.11 `docling` is an optional extra, absent from the image.** It was the sole path to torch,
 CUDA, triton, transformers and opencv — 19.3 GB of image, against 1.51 GB without. Every
@@ -593,7 +535,7 @@ which would be a large corpus write on first boot with no admin involved. The cu
 eight worker sessions writing while users read — and under the default rollback journal that is
 `database is locked` on ordinary page loads, not a slow sync. The cost is that recent commits
 live in `sbpeye.db-wal` until checkpointed, and **every path that moves this corpus between
-machines is a file copy**: §2.4's upload, `scripts/sync_volume.py`, and `git add sbpeye.db`,
+machines is a file copy**: §2.4's upload and `git add sbpeye.db`,
 which is tracked. `checkpoint_sqlite()` runs on lifespan shutdown so a clean stop leaves a
 zero-length `-wal`; a killed process does not. Check `ls -l sbpeye.db-wal` before copying, and
 never copy one out from under a running app. The sidecars are gitignored so they cannot be
@@ -605,10 +547,10 @@ committed alongside a stale `.db`.
 
 Recorded so they are not silently re-litigated.
 
-**4.1 Railway, not desktop packaging.** Rejected **for now**, not on technical grounds — a
+**4.1 A hosted service, not desktop packaging.** Rejected **for now**, not on technical grounds — a
 desktop build dissolves the auth requirement, the single-writer constraints and the secrets
-problem entirely — but on iteration speed. A fix reaches every tester in two minutes on
-Railway and requires re-downloading a ~700 MB bundle on desktop. Desktop remains viable later,
+problem entirely — but on iteration speed. A fix reaches every tester on the next
+deploy and requires re-downloading a ~700 MB bundle on desktop. Desktop remains viable later,
 and the data-root work is a prerequisite for it too, so that part is already paid.
 
 **4.2 Two databases, both SQLite.** `sbpeye.db` (corpus, tracked in git) and `sbpeye_app.db`

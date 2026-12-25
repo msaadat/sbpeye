@@ -75,7 +75,7 @@ runs beside the real server on 8000 rather than restarting it:
 2. The deployment is a shared-vCPU container. Assume CPU-bound figures (P2, P3, P5) land
    **2–4× slower** there, and add the tester's round-trip latency to every request count.
 
-So "search costs 132 ms" here plausibly means 300–500 ms on Railway, and the 804 KB of P1 is
+So "search costs 132 ms" here plausibly means 300–500 ms on the deployment, and the 804 KB of P1 is
 gated by the tester's uplink, not by ours.
 
 **Baseline before any of this landed** (this machine, 2026-08-22). Re-run the benchmark for
@@ -168,8 +168,8 @@ body before asserting and would not notice buffering.
 **Still open.** Nothing compresses ahead of time, so each cache miss re-compresses the same
 485 KB. P7 means a given browser pays that once, and at test-deployment traffic it does not
 matter — but if the tester count grows, pre-compressed `.js.gz` on disk is the next move.
-Brotli would beat gzip by a further ~15% here, but needs a dependency and Railway terminates
-TLS in front of us. Not worth it at this size.
+Brotli would beat gzip by a further ~15% here, but needs a dependency and Coolify's proxy
+terminates TLS in front of us. Not worth it at this size.
 
 <details>
 <summary>Original finding</summary>

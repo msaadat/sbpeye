@@ -407,6 +407,14 @@ watch(() => props.id, () => void loadCircular())
         <h1>{{ displayTitle(circular.title) }}</h1>
         <div class="detail-meta-actions">
           <div class="detail-inline-meta">
+            <!-- Phone only; see .detail-meta-status. -->
+            <span
+              v-if="circular.status"
+              class="status-chip detail-meta-status"
+              :class="`status-${circularStanding(circular.status)}`"
+            >
+              <span class="status-dot" />{{ standingLabel(circular.status) }}
+            </span>
             <span v-if="circular.department"><i class="pi pi-building" /> {{ circular.department }}</span>
             <span v-if="circular.date"><i class="pi pi-calendar" /> {{ formatDate(circular.date) }}</span>
           </div>

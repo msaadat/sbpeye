@@ -264,4 +264,81 @@ function isPdfUrl(url?: string | null): boolean {
 .muted-text {
   color: var(--sbp-muted);
 }
+
+/* Phone: six columns do not fit, so each row becomes a stacked card, labelled from the
+   column classes since the header row is hidden. Kept in this file because it follows the
+   markup above: in the global sheet it targeted PrimeVue's table classes and silently
+   stopped matching when this became a native table. */
+@media (max-width: 768px) {
+  .eco-table {
+    min-width: 0;
+  }
+
+  .eco-table thead {
+    display: none;
+  }
+
+  .eco-table tbody,
+  .eco-table {
+    display: block;
+  }
+
+  .eco-table tbody tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0.2rem;
+    padding: 0.6rem 0.15rem;
+    border-bottom: 1px solid var(--sbp-border);
+    /* The 38px estimate is a table row's; a card is several times that, and the page
+       would jump as cards came into view. */
+    content-visibility: visible;
+  }
+
+  .eco-table tbody tr:last-child {
+    border-bottom: 0;
+  }
+
+  .eco-table td.eco-col {
+    display: flex;
+    align-items: center;
+    justify-content: flex-start;
+    gap: 0.5rem;
+    width: auto;
+    padding: 0.1rem 0.4rem;
+    border: 0;
+    text-align: left;
+  }
+
+  .eco-table td.eco-col::before {
+    flex: 0 0 5.25rem;
+    color: var(--sbp-muted);
+    font-size: var(--sbp-fs-eyebrow);
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+  }
+
+  .eco-table td.eco-col-frequency::before { content: 'Frequency'; }
+  .eco-table td.eco-col-format::before { content: 'Format'; }
+  .eco-table td.eco-col-update::before { content: 'Updated'; }
+  .eco-table td.eco-col-archive::before { content: 'Archive'; }
+  .eco-table td.eco-col-actions::before { content: 'Actions'; }
+
+  /* The description is the card's title, so it gets the full width and no label. */
+  .eco-table td.eco-col-description {
+    display: block;
+    padding-bottom: 0.25rem;
+    font-weight: 600;
+  }
+
+  .eco-col-description .record-title {
+    color: var(--sbp-green-text);
+  }
+
+  /* A field holding only a dash is noise once it has a label beside it. */
+  .eco-table td.eco-col:has(> .muted-text:only-child),
+  .eco-table td.eco-col:has(> .row-actions > .muted-text:only-child) {
+    display: none;
+  }
+}
 </style>

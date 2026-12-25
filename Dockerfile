@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
 # The image carries code and the embedding model. It carries no data: the corpus and
-# the vector store are uploaded to the Railway volume once, by hand, and found there
+# the vector store are uploaded to the server's volume once, by hand, and found there
 # via SBPEYE_DATA_DIR (deployment plan, 5.1).
 
 # --------------------------------------------------------------- frontend build
@@ -68,14 +68,13 @@ from fastembed import TextEmbedding; \
 TextEmbedding(model_name='BAAI/bge-base-en-v1.5', cache_dir='/opt/models')"
 
 # Where mutable data lives. Set as a default so a plain `docker run -v ...:/data` behaves
-# the same way Railway does; Railway sets it explicitly too.
+# the same way the deployment does.
 #
-# Deliberately no `VOLUME` instruction: Railway rejects the build outright with "docker
-# VOLUME is not supported, use Railway Volumes". It bought nothing anyway — a bind mount
-# or a Railway volume attaches to this path regardless, and declaring it only changes
-# what an *undeclared* `docker run` does with writes to it.
+# Deliberately no `VOLUME` instruction: a bind mount or a named volume attaches to this
+# path regardless, and declaring it only changes what an *undeclared* `docker run` does
+# with writes to it.
 ENV SBPEYE_DATA_DIR=/data
 
-# run.py reads $PORT and falls back to 8000. Railway injects the port it routes to.
+# run.py reads $PORT and falls back to 8000.
 EXPOSE 8000
 CMD ["python", "run.py"]

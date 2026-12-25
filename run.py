@@ -16,7 +16,7 @@ if __name__ == "__main__":
     uvicorn.run(
         "sbpeye.main:app",
         host="0.0.0.0",
-        # Railway (and most PaaS) inject the port to listen on and route to it. A
+        # Some hosts inject the port to listen on and route to it. A
         # hardcoded 8000 means the health check never connects and the deploy is
         # marked failed with the process running fine.
         port=int(os.environ.get("PORT") or 8000),

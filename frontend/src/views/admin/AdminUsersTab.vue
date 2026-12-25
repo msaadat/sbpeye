@@ -220,7 +220,8 @@ onMounted(loadUsers)
 
 .role-chip.is-admin {
   border-color: transparent;
-  background: var(--p-primary-color, #2563eb);
-  color: #fff;
+  background: var(--p-primary-color);
+  /* White in light, near-black in dark, where the primary is a pale green. */
+  color: var(--p-primary-contrast-color);
 }
 </style>

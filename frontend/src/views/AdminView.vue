@@ -14,11 +14,14 @@
  * section are the only ones on screen, so there is nothing left to duplicate, and
  * `matches()` below is used for sections and children alike.
  */
-import { computed, onMounted } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import Message from 'primevue/message'
 
+import PageHeader from '@/components/PageHeader.vue'
+import { getAdminVersion, type AdminVersion } from '@/lib/api'
 import { useCurrentUser } from '@/lib/useCurrentUser'
+import { formatDate } from './admin/adminFormat'
 import './admin/adminTab.css'
 
 interface AdminLink {
@@ -99,15 +102,41 @@ const activeChild = computed(() =>
   activeSection.value?.children?.find((child) => matches(route.path, child.to)),
 )
 
-onMounted(loadCurrentUser)
+const running = ref<AdminVersion | null>(null)
+
+// Waits for the gate: the route refuses anyone else.
+watch(
+  isAdmin,
+  async (admin) => {
+    if (!admin || running.value) return
+    // Left out of the header if it fails; the tabs report their own errors.
+    running.value = await getAdminVersion().catch(() => null)
+  },
+  { immediate: true },
+)
+
+void loadCurrentUser()
 </script>
 
 <template>
-  <div class="admin-view">
-    <header class="admin-header">
-      <h1>Admin console</h1>
-      <p>{{ activeSection?.blurb ?? 'Audit the corpus, complete missing work, and keep the deployment honest.' }}</p>
-    </header>
+  <div class="view-stack admin-view">
+    <PageHeader
+      eyebrow="Admin"
+      title="Admin console"
+      :description="activeSection?.blurb ?? 'Audit the corpus, complete missing work, and keep the deployment honest.'"
+    >
+      <dl v-if="running" class="admin-version">
+        <dt>Version</dt>
+        <dd>
+          {{ running.version ?? 'unknown' }}
+          <span class="admin-version-commit" :title="running.commit ?? undefined">
+            {{ running.commit ? running.commit.slice(0, 7) : '(commit unknown)' }}
+          </span>
+        </dd>
+        <dt>Running since</dt>
+        <dd>{{ formatDate(running.started_at) }}</dd>
+      </dl>
+    </PageHeader>
 
     <!--
       The server is the authority here: every route these tabs call is admin-gated and
@@ -157,24 +186,27 @@ onMounted(loadCurrentUser)
 
 <style scoped>
 .admin-view {
-  display: flex;
-  flex-direction: column;
   gap: 1.25rem;
-  padding: 1.5rem;
-  /* Wide on purpose: the tabs beneath render eight-column tables, and the console used
-     to cap at 72rem — the widest content in the app under the tightest measure. */
-  max-width: 96rem;
 }
 
-.admin-header h1 {
+.admin-version {
+  display: grid;
+  grid-template-columns: auto auto;
+  gap: 0.15rem 0.6rem;
   margin: 0;
-  font-size: 1.35rem;
+  font-size: var(--sbp-fs-sm);
 }
 
-.admin-header p {
-  margin: 0.25rem 0 0;
+.admin-version dt {
   color: var(--sbp-muted);
-  font-size: 0.875rem;
+}
+
+.admin-version dd {
+  margin: 0;
+}
+
+.admin-version-commit {
+  font-family: var(--sbp-font-mono);
 }
 
 .admin-tabs {
@@ -236,8 +268,8 @@ onMounted(loadCurrentUser)
 }
 
 .admin-subtab.is-active {
-  color: var(--sbp-green, #156f52);
-  border-color: var(--sbp-green, #156f52);
+  color: var(--sbp-green-text);
+  border-color: var(--sbp-green-text);
   background: var(--sbp-subtle);
   font-weight: 600;
 }

@@ -7,6 +7,7 @@ import InputText from 'primevue/inputtext'
 import Message from 'primevue/message'
 import Password from 'primevue/password'
 import Select from 'primevue/select'
+import PageHeader from '@/components/PageHeader.vue'
 import { getMyAiSettings, saveMyAiSettings } from '@/lib/api'
 import { useLlmStatus } from '@/lib/useLlmStatus'
 
@@ -106,19 +107,14 @@ onMounted(() => {
 
 <template>
   <section class="view-stack">
-    <div class="page-heading">
-      <div>
-        <p>Settings</p>
-        <h1>Your AI provider</h1>
-      </div>
-    </div>
+    <PageHeader
+      eyebrow="Settings"
+      title="Your AI provider"
+      description="Chat runs on your own provider credentials on this deployment, so usage is billed to you rather than shared. Nothing here affects anyone else."
+    />
 
-    <Card class="glass-panel">
+    <Card class="glass-panel settings-card">
       <template #content>
-        <p class="field-hint">
-          Chat runs on your own provider credentials on this deployment, so usage is billed to
-          you rather than shared. Nothing here affects anyone else.
-        </p>
         <Message v-if="myError" severity="error" :closable="false">{{ myError }}</Message>
 
         <div class="settings-grid">
@@ -131,11 +127,11 @@ onMounted(() => {
             <InputText v-model="myModel" placeholder="Provider default" />
           </label>
           <label>
-            Chat model <span class="optional">optional</span>
+            <span class="field-name">Chat model <span class="optional">(optional)</span></span>
             <InputText v-model="myChatModel" placeholder="Same as model" />
           </label>
           <label>
-            Base URL <span class="optional">optional</span>
+            <span class="field-name">Base URL <span class="optional">(optional)</span></span>
             <InputText v-model="myBaseUrl" placeholder="Provider default" />
           </label>
           <label>
@@ -170,10 +166,19 @@ onMounted(() => {
 </template>
 
 <style scoped>
+.settings-card {
+  max-width: 60rem;
+}
+
 .field-hint {
-  margin: 0 0 1rem;
+  margin: 0;
   color: var(--sbp-muted);
   font-size: var(--sbp-fs-sm);
+}
+
+.settings-grid .field-name {
+  color: inherit;
+  font-size: inherit;
 }
 
 .optional {

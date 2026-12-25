@@ -51,8 +51,6 @@ const laws = computed(() => status.value?.laws)
  *
  * Reused from `/api/app/status`, which the sidebar already polls, rather than probed
  * again here — one answer, one cache, no chance of the banner and the badge disagreeing.
- * On the Railway deployment this reads `error`, and that is the expected state rather
- * than a fault: the IP is blocked, so corpus updates happen on a maintainer's machine.
  */
 const remoteState = computed(() => appStatus.value?.remote_check_status ?? null)
 

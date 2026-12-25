@@ -37,6 +37,7 @@ from sqlalchemy import func, or_, text
 from sqlalchemy.orm import Session
 
 from .. import database as database_module
+from .. import version as app_version
 from ..auth_routes import require_admin
 from ..database import get_db
 from ..env import (
@@ -701,6 +702,20 @@ def _docling_available() -> bool:
         return False
 
 
+@router.get("/version")
+def running_version() -> dict:
+    """Which build this process is running, and since when.
+
+    Apart from `/environment` because the console header shows it on every tab, and that
+    route walks the file trees.
+    """
+    return {
+        "version": app_version.VERSION,
+        "commit": app_version.COMMIT,
+        "started_at": app_version.STARTED_AT.isoformat(),
+    }
+
+
 @router.get("/environment")
 def environment(db: Session = Depends(get_db)) -> dict:
     """Where this deployment keeps its data, and what it is able to do.
@@ -764,8 +779,7 @@ def sbp_reachability(
     is a boolean, and the block SBP applies is not: some requests get through. An
     operator deciding whether to retry, to sync from elsewhere, or to escalate the IP
     needs the rate and the Cloudflare ray IDs, and this is the only place that runs the
-    check from the address SBP actually sees — `railway run` executes on the laptop, and
-    the laptop is not blocked.
+    check from the address SBP actually sees. A maintainer's laptop has its own.
 
     Still read-only in the sense the module header means: it writes nothing to the
     corpus, the vector store or the ledger. It does cost wall-clock — the probe is serial

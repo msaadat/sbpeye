@@ -580,12 +580,9 @@ onMounted(() => {
   flex-wrap: wrap;
 }
 
-/* Not `.page-heading`: that class carries an eyebrow rule that uppercases its <p>, which
-   turned this explanation into a paragraph of shouting. */
 .heading-note {
   margin: 0;
   max-width: 44rem;
-  text-transform: none;
   color: var(--sbp-muted);
   font-size: var(--sbp-fs-sm);
   line-height: 1.45;

@@ -3,7 +3,7 @@
 .env
 .env.local
 
-# Application data. Uploaded to the Railway volume, never into the image (see the
+# Application data. Uploaded to the server's volume, never into the image (see the
 # deployment plan, 5.1) — and `files/` alone is ~1 GB.
 files/
 models/

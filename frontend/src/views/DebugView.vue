@@ -7,6 +7,7 @@ import Select from 'primevue/select'
 import { useConfirm } from 'primevue/useconfirm'
 import { useToast } from 'primevue/usetoast'
 import JsonInspector from '@/components/JsonInspector.vue'
+import PageHeader from '@/components/PageHeader.vue'
 import {
   deleteAllLlmTraces,
   deleteLlmTrace,
@@ -220,17 +221,15 @@ onBeforeUnmount(() => {
 
 <template>
   <section class="view-stack debug-view">
-    <div class="page-heading">
-      <div>
-        <p>Diagnostics</p>
-        <h1>LLM debug console</h1>
-      </div>
-      <div class="button-row">
-        <Button :label="paused ? 'Resume' : 'Pause'" :icon="paused ? 'pi pi-play' : 'pi pi-pause'" severity="secondary" outlined @click="togglePause" />
-        <Button label="Refresh" icon="pi pi-refresh" severity="secondary" outlined :loading="loading" @click="refresh(true)" />
-        <Button label="Delete all" icon="pi pi-trash" severity="danger" outlined :disabled="!traces.length" @click="confirmDeleteAll" />
-      </div>
-    </div>
+    <PageHeader
+      eyebrow="Diagnostics"
+      title="LLM debug console"
+      description="Every request sent to a model, with its prompt, tool calls and response."
+    >
+      <Button :label="paused ? 'Resume' : 'Pause'" :icon="paused ? 'pi pi-play' : 'pi pi-pause'" severity="secondary" outlined @click="togglePause" />
+      <Button label="Refresh" icon="pi pi-refresh" severity="secondary" outlined :loading="loading" @click="refresh(true)" />
+      <Button label="Delete all" icon="pi pi-trash" severity="danger" outlined :disabled="!traces.length" @click="confirmDeleteAll" />
+    </PageHeader>
 
     <Message v-if="!gate.allowed" severity="warn" :closable="false">
       LLM tracing is disabled by the server. Set <code>LLM_DEBUG_ALLOWED=true</code> to permit it.

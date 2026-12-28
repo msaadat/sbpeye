@@ -13,7 +13,7 @@ def _repair_circular(db, circular):
     if not _index_circular(circular, db=db):
         raise RuntimeError("Circular vector indexing failed")
     for attachment in circular.attachments:
-        if (attachment.content_text or "").strip() and not vectorize_attachment(db, attachment):
+        if (attachment.content_text or "").strip() and not vectorize_attachment(db, attachment, refresh_fts=False):
             raise RuntimeError(f"Attachment vector indexing failed: {attachment.id}")
 
 

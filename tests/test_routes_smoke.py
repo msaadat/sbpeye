@@ -9,6 +9,8 @@ from datetime import datetime
 from bs4 import BeautifulSoup
 import sbpeye.database as database_module
 import sbpeye.main as main_module
+from sbpeye.api import chat as chat_routes
+from sbpeye.corpus import files as corpus_files
 from sbpeye import llm_debug
 from sbpeye.models import (
     Attachment,
@@ -267,8 +269,8 @@ def test_document_content_redownloads_missing_attachment_file(client, monkeypatc
         repaired_path.write_bytes(b"%PDF repaired")
         return repaired_path, True, None, att_info["url"]
 
-    monkeypatch.setattr(main_module, "download_attachment", fake_download_attachment)
-    monkeypatch.setattr(main_module, "process_attachment", _unexpected_reingest)
+    monkeypatch.setattr(corpus_files, "download_attachment", fake_download_attachment)
+    monkeypatch.setattr(corpus_files, "process_attachment", _unexpected_reingest)
 
     resp = test_client.get("/api/documents/att-1/content")
 
@@ -313,7 +315,7 @@ def test_document_content_redownloads_missing_standalone_file(client, monkeypatc
         repaired_path.write_bytes(b"%PDF standalone")
         return repaired_path, True, None, info["url"]
 
-    monkeypatch.setattr(main_module, "download_attachment", fake_download_attachment)
+    monkeypatch.setattr(corpus_files, "download_attachment", fake_download_attachment)
 
     resp = test_client.get("/api/documents/doc-1/content")
 
@@ -354,8 +356,8 @@ def test_document_content_reports_failed_redownload(client, monkeypatch, tmp_pat
     def fake_download_attachment(circular_id, att_info, force=False):
         return None, False, "download failed", None
 
-    monkeypatch.setattr(main_module, "download_attachment", fake_download_attachment)
-    monkeypatch.setattr(main_module, "process_attachment", _unexpected_reingest)
+    monkeypatch.setattr(corpus_files, "download_attachment", fake_download_attachment)
+    monkeypatch.setattr(corpus_files, "process_attachment", _unexpected_reingest)
 
     resp = test_client.get("/api/documents/att-1/content")
 
@@ -403,10 +405,10 @@ def test_ensure_document_cached_redownloads_missing_attachment(db_factory, monke
             repaired_path.write_bytes(b"%PDF repaired")
             return repaired_path, True, None, att_info["url"]
 
-        monkeypatch.setattr(main_module, "download_attachment", fake_download_attachment)
-        monkeypatch.setattr(main_module, "process_attachment", _unexpected_reingest)
+        monkeypatch.setattr(corpus_files, "download_attachment", fake_download_attachment)
+        monkeypatch.setattr(corpus_files, "process_attachment", _unexpected_reingest)
 
-        repaired, path = main_module._ensure_document_cached(db, attachment)
+        repaired, path = corpus_files._ensure_document_cached(db, attachment)
 
         assert repaired.id == "att-1"
         assert path == repaired_path
@@ -439,9 +441,9 @@ def test_ensure_document_cached_redownloads_missing_standalone(db_factory, monke
             repaired_path.write_bytes(b"%PDF repaired")
             return repaired_path, True, None, info["url"]
 
-        monkeypatch.setattr(main_module, "download_attachment", fake_download_attachment)
+        monkeypatch.setattr(corpus_files, "download_attachment", fake_download_attachment)
 
-        repaired, path = main_module._ensure_document_cached(db, document)
+        repaired, path = corpus_files._ensure_document_cached(db, document)
 
         assert repaired.id == "doc-1"
         assert path == repaired_path
@@ -535,7 +537,7 @@ def test_default_chat_auto_scopes_unpinned_circular_for_one_turn(client, monkeyp
     # Chat resolves the requesting user's own credentials (7.5), so the capture has
     # to be installed on that resolver rather than the deployment-level one.
     monkeypatch.setattr(
-        main_module, "get_ai_client_for_user", lambda user: CapturingAIClient()
+        chat_routes, "get_ai_client_for_user", lambda user: CapturingAIClient()
     )
 
     response = test_client.post("/api/chat", json={
@@ -637,7 +639,7 @@ def test_chat_stream_records_one_complete_trace(client, monkeypatch):
                 )
 
     monkeypatch.setattr(
-        main_module, "get_ai_client_for_user", lambda user: TracingAIClient()
+        chat_routes, "get_ai_client_for_user", lambda user: TracingAIClient()
     )
 
     with test_client.stream("POST", "/api/chat/stream", json={"message": "Trace me"}) as resp:
@@ -715,9 +717,9 @@ def test_ensure_document_cached_refresh_reingests(db_factory, monkeypatch, tmp_p
             calls.append(force_download)
             return db.query(Attachment).filter(Attachment.id == "att-1").one()
 
-        monkeypatch.setattr(main_module, "process_attachment", fake_process_attachment)
+        monkeypatch.setattr(corpus_files, "process_attachment", fake_process_attachment)
 
-        main_module._ensure_document_cached(db, attachment, refresh=True)
+        corpus_files._ensure_document_cached(db, attachment, refresh=True)
 
         assert calls == [True]
     finally:
@@ -769,7 +771,7 @@ def test_law_file_redownloads_when_the_hash_matches(client, monkeypatch, tmp_pat
         archived.write_bytes(b"%PDF act")
         return archived, "hash-a", None
 
-    monkeypatch.setattr(main_module, "download_law_file", fake_download_law_file)
+    monkeypatch.setattr(corpus_files, "download_law_file", fake_download_law_file)
 
     resp = test_client.get("/api/laws/d1/file")
 
@@ -801,7 +803,7 @@ def test_law_file_refuses_when_the_live_file_is_a_different_edition(client, monk
         fetched.write_bytes(b"%PDF a newer act")
         return fetched, "hash-b", None
 
-    monkeypatch.setattr(main_module, "download_law_file", fake_download_law_file)
+    monkeypatch.setattr(corpus_files, "download_law_file", fake_download_law_file)
 
     resp = test_client.get("/api/laws/d1/file")
 
@@ -839,7 +841,7 @@ def test_healthz_survives_an_llm_provider_outage(client, monkeypatch):
     def unreachable(*args, **kwargs):
         raise RuntimeError("provider is down")
 
-    monkeypatch.setattr(main_module, "get_ai_client", unreachable)
+    monkeypatch.setattr("sbpeye.api.settings.get_ai_client", unreachable)
 
     assert test_client.get("/healthz").status_code == 200
 

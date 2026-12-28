@@ -436,7 +436,7 @@ def test_an_admin_can_copy_their_own_provider_to_the_deployment(client, db_facto
     test_client, db = client
     saved: dict = {}
     monkeypatch.setattr(
-        main_module, "_save_ai_secret",
+        "sbpeye.api.settings._save_ai_secret",
         lambda provider, api_key, clear_secret=False: saved.update(
             provider=provider, api_key=api_key
         ),

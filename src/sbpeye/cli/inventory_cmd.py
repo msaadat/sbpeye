@@ -118,7 +118,10 @@ def _repair(db, report) -> tuple[int, int]:
     from sbpeye.scraper.circulars import _index_circular, vectorize_attachment
     from sbpeye.scraper.laws import index_law_document
 
+    from sbpeye.search import index_circular_fts
+
     repaired = failed = 0
+    refreshed = set()
     with click.progressbar(report.stale_sources, label="Repairing") as sources:
         for source in sources:
             try:
@@ -129,7 +132,10 @@ def _repair(db, report) -> tuple[int, int]:
                 elif source.source_kind == "attachment":
                     attachment = db.query(Attachment).get(source.source_id)
                     if attachment is not None:
-                        vectorize_attachment(db, attachment)
+                        if attachment.circular_id not in refreshed:
+                            index_circular_fts(db, attachment.circular)
+                            refreshed.add(attachment.circular_id)
+                        vectorize_attachment(db, attachment, refresh_fts=False)
                 else:
                     document = db.query(RegDocument).get(source.logical_document_id)
                     if document is not None:

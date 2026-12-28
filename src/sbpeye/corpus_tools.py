@@ -31,7 +31,8 @@ from typing import Any, Callable
 from sqlalchemy import extract, func, or_
 from sqlalchemy.orm import Session, defer, joinedload, selectinload
 
-from .ai import VALUES_TOOL_MIN_COVERAGE, CorpusTools, values_coverage
+from .corpus.readers import CorpusTools
+from .corpus.values import VALUES_TOOL_MIN_COVERAGE, values_coverage
 from .citation_handles import TOKEN_PATTERN, CitationHandles
 
 # What a caller may ask for. Below the floor a search row is a title and nothing else;
@@ -1781,7 +1782,7 @@ def file_target(
     })
 
     def load() -> tuple[bytes | None, str | None]:
-        from .main import _ensure_law_version_cached
+        from .corpus.files import _ensure_law_version_cached
 
         path, error = _ensure_law_version_cached(db, chosen)
         if path is None:
@@ -1830,7 +1831,7 @@ def _attachment_file(db: Session, attachment, note: str | None) -> FileTarget:
     metadata["mime_type"] = "application/pdf" if file_type == "pdf" else "application/octet-stream"
 
     def load() -> tuple[bytes | None, str | None]:
-        from .main import _ensure_document_cached
+        from .corpus.files import _ensure_document_cached
 
         refreshed, path = _ensure_document_cached(db, attachment)
         if path is None:

@@ -1,6 +1,7 @@
 """Single-process circular job coordination, durable claims, and crash recovery."""
 
 from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
+from functools import lru_cache
 import json
 import threading
 import time
@@ -12,6 +13,7 @@ from .circular_identity import circular_identity
 from .mirror import now, dumps, reconcile, crawl_listing, publish_audit
 from .mirror_models import MirrorAudit, MirrorGap, MirrorAttempt
 from .models import Circular, SyncStatus
+from .sbp_urls import normalize_sbp_url
 from .scraper.http import RequestPacer, http_job
 
 CIRCULAR_JOB_LOCK = threading.Lock()
@@ -55,8 +57,59 @@ def create_backfill(session, request):
     return job_id, len(selection)
 
 
-def _presence(session, descriptor, variants):
-    report = reconcile(variants or [descriptor], [dict(id=row.id, reference=row.reference, url=row.url, new_url=row.new_url, old_url=row.old_url) for row in session.query(Circular).all()])
+@lru_cache(maxsize=32768)
+def _local_url(url):
+    """Only cache pure normalization. A worker can commit new aliases at any time."""
+    if url:
+        try:
+            return normalize_sbp_url(url)
+        except ValueError:
+            return None
+    return None
+
+
+_IDENTITY_COLUMNS = (Circular.id, Circular.reference, Circular.url, Circular.new_url, Circular.old_url)
+
+
+class _PresenceSnapshot:
+    """A reusable lookup for recovery, where the corpus is held still."""
+
+    def __init__(self, session):
+        self.by_id = {}
+        self.by_url = {}
+        for row in session.query(*_IDENTITY_COLUMNS):
+            self.by_id[row.id] = row
+            for alias in row[2:]:
+                url = _local_url(alias)
+                if url:
+                    self.by_url.setdefault(url, set()).add(row.id)
+
+    def candidates(self, ids, urls):
+        matches = ids.intersection(self.by_id)
+        for url in urls:
+            matches.update(self.by_url.get(url, ()))
+        return [dict(self.by_id[key]._mapping) for key in matches]
+
+
+def _presence(session, descriptor, variants, *, snapshot=None):
+    entries = variants or [descriptor]
+    urls, ids = set(), set()
+    for item in entries:
+        url = normalize_sbp_url(item["url"])
+        urls.add(url)
+        ids.add(circular_identity(item.get("reference"), url))
+
+    if snapshot is not None:
+        candidates = snapshot.candidates(ids, urls)
+    else:
+        # Live workers can change aliases and insert rows between checks. Project
+        # fresh identities without hydrating the corpus or reconciling unrelated rows.
+        candidates = [
+            dict(row._mapping)
+            for row in session.query(*_IDENTITY_COLUMNS)
+            if row.id in ids or any(_local_url(url) in urls for url in row[2:])
+        ]
+    report = reconcile(entries, candidates)
     finding = next(item for item in report["items"] if item["bucket"] != "unlisted_local")
     return finding["matched_id"], finding["bucket"] == "ambiguous"
 
@@ -233,7 +286,9 @@ def run_audit(audit_id, request, session_factory):
     try:
         capture = crawl_listing(request, fetch, progress=progress, baseline=baseline)
         with session_factory() as session:
-            rows = [dict(id=row.id, reference=row.reference, title=row.title, url=row.url, new_url=row.new_url, old_url=row.old_url, department=row.department, date=row.date) for row in session.query(Circular).all()]
+            rows = [dict(row._mapping) for row in session.query(
+                *_IDENTITY_COLUMNS, Circular.title, Circular.department, Circular.date
+            )]
         report = reconcile(capture["entries"], rows)
         report["local_observed_at"] = now()
         with session_factory() as session:
@@ -247,11 +302,13 @@ def run_audit(audit_id, request, session_factory):
 
 def recover_jobs(session):
     """Startup/explicit CLI only. Presence wins even when the outcome commit was lost."""
-    for attempt in session.query(MirrorAttempt).filter_by(outcome="running").all():
+    attempts = session.query(MirrorAttempt).filter_by(outcome="running").all()
+    snapshot = _PresenceSnapshot(session) if attempts else None
+    for attempt in attempts:
         gap = session.get(MirrorGap, attempt.gap_id) if attempt.gap_id else None
         stored = json.loads(attempt.descriptor)
         descriptor = stored.get("descriptor", stored)
-        present, ambiguous = _presence(session, descriptor, stored.get("variants", []))
+        present, ambiguous = _presence(session, descriptor, stored.get("variants", []), snapshot=snapshot)
         if gap is None and not present and not ambiguous and attempt.origin == "ordinary_sync":
             gap = session.get(MirrorGap, attempt.circular_identity)
             if gap is None:

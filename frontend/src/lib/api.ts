@@ -1841,34 +1841,41 @@ export async function downloadChecklistExcel(id: string, reference?: string | nu
   URL.revokeObjectURL(downloadUrl)
 }
 
-export async function downloadBatchZip(circularIds: string[]): Promise<void> {
-  const formData = new FormData()
-  for (const id of circularIds) {
-    formData.append('circular_ids', id)
+interface ExportStatus {
+  state: 'running' | 'ready' | 'failed'
+  completed: number
+  total: number
+  missing: number
+  error?: string
+}
+
+export async function downloadBatchZip(
+  circularIds: string[],
+  progress: (done: number, total: number) => void,
+): Promise<number> {
+  const form = new FormData()
+  for (const id of circularIds) form.append('circular_ids', id)
+  const job = await requestJson<{ job_id: string, total: number }>(
+    '/circulars/batch_download?background=true', { method: 'POST', body: form },
+  )
+  const path = `/exports/${encodeURIComponent(job.job_id)}`
+  progress(0, job.total)
+  while (true) {
+    const status = await requestJson<ExportStatus>(`${path}/status`, { cache: 'no-store' })
+    progress(status.completed, status.total)
+    if (status.state === 'failed') throw new Error(status.error || 'ZIP generation failed.')
+    if (status.state === 'ready') {
+      // Stream directly through the browser download manager, without a second Blob.
+      const anchor = document.createElement('a')
+      anchor.href = `${API_BASE}${path}/download`
+      anchor.download = 'circulars_batch.zip'
+      document.body.appendChild(anchor)
+      anchor.click()
+      anchor.remove()
+      return status.missing
+    }
+    await new Promise(resolve => window.setTimeout(resolve, 1200))
   }
-
-  const response = await fetch(`${API_BASE}/circulars/batch_download`, {
-    method: 'POST',
-    body: formData,
-  })
-
-  if (!response.ok) {
-    const payload = await readErrorPayload(response)
-    throw Object.assign(new Error(payload?.error || `Batch download failed with ${response.status}`), {
-      status: response.status,
-      payload,
-    }) as ApiError
-  }
-
-  const blob = await response.blob()
-  const downloadUrl = URL.createObjectURL(blob)
-  const anchor = document.createElement('a')
-  anchor.href = downloadUrl
-  anchor.download = 'circulars_batch.zip'
-  document.body.appendChild(anchor)
-  anchor.click()
-  anchor.remove()
-  URL.revokeObjectURL(downloadUrl)
 }
 
 // --- Laws & regulations ---

@@ -326,11 +326,7 @@ def _mixed_chunks(law_count: int, circular_count: int) -> dict:
 def test_the_circular_vector_arm_excludes_law_chunks(monkeypatch):
     """Law chunks share the Chroma collection and must never enter circular candidates.
 
-    Asserted on the candidates rather than on the `where=` argument, because the filtering
-    moved out of Chroma and into Python for speed (`_query_chunks`, and P3 in
-    docs/PERFORMANCE_PLAN.md). The invariant is the same one; this states it in terms of
-    what comes out, which also catches the Python filter being wrong — the argument check
-    could not.
+    Simulate a backend returning mixed results even with a metadata filter.
     """
     db, _ = make_session()
 
@@ -352,46 +348,29 @@ def test_the_circular_vector_arm_excludes_law_chunks(monkeypatch):
     assert all(key.startswith("circ-") for key in evidence), evidence
 
 
-def test_the_circular_vector_arm_falls_back_when_overfetch_is_starved(monkeypatch):
-    """A neighbourhood with too few circular chunks must not yield a thinner arm.
-
-    The over-fetch is a majority argument, not a guarantee (`_query_chunks`). When it does
-    not pay off the arm re-queries with the metadata filter rather than handing back fewer
-    candidates than every other arm was sized for.
-    """
-    db, _ = make_session()
+def test_the_circular_vector_arm_scopes_the_first_query(monkeypatch):
+    """The shared collection must exclude laws before the candidate limit."""
     calls = []
 
     class FakeCollection:
         def query(self, **kwargs):
             calls.append(kwargs)
-            if "where" in kwargs:
-                return _mixed_chunks(law_count=0, circular_count=50)
-            # Over-fetch comes back full, but almost entirely laws.
-            asked = kwargs["n_results"]
-            return _mixed_chunks(law_count=asked - 5, circular_count=5)
+            return _mixed_chunks(law_count=0, circular_count=50)
 
     monkeypatch.setattr("sbpeye.search.collection", FakeCollection())
     monkeypatch.setattr(
         "sbpeye.search.embedding_backend.embed_queries", lambda queries: [[0.0]]
     )
-
     ranks, _ = search_engine._vector_ranks("SME financing")
-
-    assert len(calls) == 2, "expected the filtered fallback to run"
-    assert "where" not in calls[0]
-    assert calls[1]["where"] == {"doc_type": {"$in": ["circular", "attachment"]}}
+    assert len(calls) == 1
+    assert calls[0]["where"] == {"doc_type": {"$in": ["circular", "attachment"]}}
+    assert calls[0]["n_results"] == search_engine.CANDIDATE_COUNT
     assert len(ranks) == 50
     assert all(key.startswith("circ-") for key in ranks)
 
 
 def test_the_circular_vector_arm_does_not_fall_back_on_a_small_store(monkeypatch):
-    """A store smaller than the over-fetch is not a starved neighbourhood.
-
-    Without this distinction a fresh or lightly indexed deployment would pay the slow
-    filtered query on every single search, having already been handed everything there is.
-    """
-    db, _ = make_session()
+    """A small store can return all available matches with a single query."""
     calls = []
 
     class FakeCollection:

@@ -797,7 +797,7 @@ def test_attachment_vectorize_by_id_reindexes_only_selected(monkeypatch):
     monkeypatch.setattr(
         scraper,
         "vectorize_attachment",
-        lambda db, attachment, verbose=False: vectorized.append(attachment.id) or True,
+        lambda db, attachment, verbose=False, **kwargs: vectorized.append(attachment.id) or True,
     )
 
     indexed = _run_attachment_vectorize(db, attachment_id="selected")

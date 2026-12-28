@@ -468,7 +468,7 @@ def cli_db(monkeypatch, store):
     """The CLI's session factory pointed at one in-memory database."""
     from sqlalchemy.orm import sessionmaker
 
-    import sbpeye.cli.commands as cli_module
+    import sbpeye.cli.laws_cmd as cli_module
 
     db = make_session()
     monkeypatch.setattr(

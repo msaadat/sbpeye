@@ -272,7 +272,7 @@ def perform(db, identity, action, features):
         if source["state"] not in {"missing", "stale"}:
             continue
         ok = (_index_circular(circular, db=db) if source["id"] == circular.id else
-              vectorize_attachment(db, next(a for a in circular.attachments if a.id == source["id"])))
+              vectorize_attachment(db, next(a for a in circular.attachments if a.id == source["id"]), refresh_fts=False))
         if not ok:
             raise RuntimeError(f"Index repair failed: {source['label']}")
     checked = assess(db, ids=[identity], verify=True)[0]

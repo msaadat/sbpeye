@@ -7,6 +7,7 @@ import InputNumber from 'primevue/inputnumber'
 import Select from 'primevue/select'
 import Checkbox from 'primevue/checkbox'
 import Message from 'primevue/message'
+import Paginator from 'primevue/paginator'
 import ProgressSpinner from 'primevue/progressspinner'
 import PageHeader from '@/components/PageHeader.vue'
 import {
@@ -80,11 +81,14 @@ function displayValue(entity: CircularEntity): string {
   return entity.value_numeric != null ? `${prefix}${entity.value_numeric}` : '—'
 }
 
-async function runQuery() {
-  loading.value = true
-  errorMessage.value = ''
-  hasSearched.value = true
-  const params: EntityQueryParams = {
+const pageSize = 50
+const page = ref(1)
+let submitted: EntityQueryParams = {}
+
+function runQuery() {
+  if (loading.value) return
+  // Keep paging through the submitted results while filters are being edited.
+  submitted = {
     metric: metric.value.trim() || undefined,
     subject: subject.value.trim() || undefined,
     department: department.value.trim() || undefined,
@@ -95,10 +99,19 @@ async function runQuery() {
     max_value: maxValue.value ?? undefined,
     current_only: currentOnly.value || undefined,
     source: sourceFilter.value,
-    per_page: 100,
+    per_page: pageSize,
   }
+  void loadPage(1)
+}
+
+async function loadPage(nextPage: number) {
+  if (loading.value) return
+  loading.value = true
+  errorMessage.value = ''
+  hasSearched.value = true
   try {
-    const response = await queryCircularEntities(params)
+    const response = await queryCircularEntities({ ...submitted, page: nextPage })
+    page.value = response.page
     results.value = response.results
     total.value = response.total
   } catch (error) {
@@ -111,6 +124,10 @@ async function runQuery() {
 }
 
 function resetFilters() {
+  results.value = []
+  total.value = 0
+  hasSearched.value = false
+  errorMessage.value = ''
   metric.value = ''
   subject.value = ''
   department.value = ''
@@ -208,7 +225,7 @@ function sourceFlag(entity: CircularEntity): string {
       </div>
       <div class="filter-actions">
         <Button type="submit" label="Search" icon="pi pi-search" :loading="loading" />
-        <Button type="button" label="Reset" icon="pi pi-times" severity="secondary" text @click="resetFilters" />
+        <Button type="button" label="Reset" :disabled="loading" icon="pi pi-times" severity="secondary" text @click="resetFilters" />
       </div>
     </form>
 
@@ -254,6 +271,13 @@ function sourceFlag(entity: CircularEntity): string {
       <Message v-else severity="info" :closable="false">
         No values matched. Try broadening the filters, or generate "Regulatory Values" on more circulars and regulations.
       </Message>
+      <Paginator
+        v-if="total > pageSize"
+        :first="(page - 1) * pageSize"
+        :rows="pageSize"
+        :total-records="total"
+        @page="loadPage($event.page + 1)"
+      />
     </template>
 
     <Message v-else severity="info" :closable="false">

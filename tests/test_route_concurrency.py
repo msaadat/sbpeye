@@ -17,7 +17,7 @@ from pathlib import Path
 
 
 SOURCE_ROOT = Path(__file__).resolve().parent.parent / "src" / "sbpeye"
-ROUTE_FILES = ["main.py", "api/admin.py", "api/debug.py", "api/mirror_migration.py", "auth_routes.py"]
+ROUTE_FILES = ["main.py", "auth_routes.py", *sorted((SOURCE_ROOT / "api").glob("*.py"))]
 ROUTE_METHODS = {"get", "post", "put", "delete", "patch", "head", "options"}
 
 # Anything that means a database session is in play. A handler holding one is blocking by
@@ -84,13 +84,13 @@ def test_the_check_can_actually_find_something():
     different FastAPI idiom — the test above goes green by finding no routes at all rather
     than by the routes being correct.
     """
-    source = (SOURCE_ROOT / "main.py").read_text(encoding="utf-8")
+    source = "\n".join((SOURCE_ROOT / path).read_text(encoding="utf-8") for path in ROUTE_FILES)
     routes = [
         node
         for node in ast.walk(ast.parse(source))
         if isinstance(node, (ast.AsyncFunctionDef, ast.FunctionDef)) and _is_route(node)
     ]
-    assert len(routes) > 50, f"only found {len(routes)} routes in main.py — parser drift?"
+    assert len(routes) > 50, f"only found {len(routes)} routes across API modules — parser drift?"
 
     # And that the session sniffer still recognises the idiom the routes actually use.
     with_session = [
@@ -107,7 +107,9 @@ def test_the_check_can_actually_find_something():
 def test_targeted_blocking_routes_are_synchronous_handlers():
     """BACKEND_REVIEW.md §3.2: routes doing sync AI, hashing, or file I/O must be `def`."""
     expected_sync = {
-        "main.py": {"chat_message", "chat_message_stream", "upload_law", "list_settings_models"},
+        "main.py": {"upload_law"},
+        "api/chat.py": {"chat_message", "chat_message_stream"},
+        "api/settings.py": {"list_settings_models"},
         "auth_routes.py": {"login", "add_user", "set_my_ai_settings"},
     }
     for filename, names in expected_sync.items():
@@ -161,7 +163,8 @@ def _wal_file_db(tmp_path, monkeypatch, filename="concurrency.db"):
         finally:
             s.close()
 
-    monkeypatch.setattr(main_module, "AppSessionLocal", file_factory)
+    monkeypatch.setattr("sbpeye.api.chat.AppSessionLocal", file_factory)
+    monkeypatch.setattr("sbpeye.api.chat.SessionLocal", file_factory)
     monkeypatch.setattr(main_module, "SessionLocal", file_factory)
     monkeypatch.setattr(auth_routes_module, "AppSessionLocal", file_factory)
     main_module.app.dependency_overrides[get_db] = _override_db
@@ -191,7 +194,7 @@ def test_four_concurrent_slow_chat_calls_do_not_stall_event_loop(client, tmp_pat
         def verify_answer(self, *args, **kwargs):
             return []
 
-    monkeypatch.setattr(main_module, "get_ai_client_for_user", lambda _user: _SlowClient())
+    monkeypatch.setattr("sbpeye.api.chat.get_ai_client_for_user", lambda _user: _SlowClient())
 
     async def run():
         transport = httpx.ASGITransport(app=main_module.app)
@@ -266,7 +269,7 @@ def test_slow_stream_setup_settings_models_and_login_keep_event_loop_responsive(
         def verify_answer(self, *args, **kwargs):
             return []
 
-    monkeypatch.setattr(main_module, "get_ai_client_for_user", lambda _user: _SlowStreamClient())
+    monkeypatch.setattr("sbpeye.api.chat.get_ai_client_for_user", lambda _user: _SlowStreamClient())
 
     async def run():
         transport = httpx.ASGITransport(app=main_module.app)

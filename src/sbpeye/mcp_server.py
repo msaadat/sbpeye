@@ -43,7 +43,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from . import corpus_tools
-from .ai import _LIST_DOCUMENTS_TOOL, _QUERY_VALUES_TOOL, _SEARCH_CORPUS_DESCRIPTION
+from .intelligence.prompts import _LIST_DOCUMENTS_TOOL, _QUERY_VALUES_TOOL, _SEARCH_CORPUS_DESCRIPTION
 from .corpus_tools import (
     ANALYSIS_PARTS,
     FACET_KINDS,

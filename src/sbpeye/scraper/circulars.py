@@ -911,34 +911,39 @@ def process_circular(
     db.commit()
 
     outcome["body"] = "ready"
-    index_circular_fts(db, circular)
-    outcome["fts"] = "ready"
     indexed = _index_circular(circular, verbose=verbose, db=db)
     outcome["vector"] = "failed" if indexed is False else "ready"
 
     if verbose:
         print(f"  [DB] Saved ({len(content_text)} chars, dept={department})")
 
-    if include_attachments:
-        detected = detect_attachments(soup, url)
-        if verbose:
-            print(f"  [ATT] Detected {len(detected)} attachment(s)")
-        for info in detected:
-            process_attachment(
-                db,
-                circular,
-                info,
-                force_download=force_download,
-                verbose=verbose,
-            )
-        circular.attachments_scanned_at = datetime.utcnow()
-        db.commit()
+    # The FTS row aggregates the letter and all annexures. Publish it once,
+    # including any successful extractions if a later download fails.
+    try:
+        if include_attachments:
+            detected = detect_attachments(soup, url)
+            if verbose:
+                print(f"  [ATT] Detected {len(detected)} attachment(s)")
+            for info in detected:
+                process_attachment(
+                    db,
+                    circular,
+                    info,
+                    force_download=force_download,
+                    verbose=verbose,
+                )
+            circular.attachments_scanned_at = datetime.utcnow()
+            db.commit()
+    finally:
+        if db.is_active:
+            db.expire(circular, ["attachments"])
+            index_circular_fts(db, circular)
+            outcome["fts"] = "ready"
 
     if include_attachments:
         outcome["attachments"] = "warning" if any(a.extraction_status == "error" for a in circular.attachments) else "ready"
     if index_attachments:
         vectorize_attachments(db, circular, verbose=verbose)
-    index_circular_fts(db, circular)
     linked = _link_circular_to_laws(db, circular, verbose=verbose)
     outcome["law_links"] = "warning" if linked is False else "ready"
     if index_attachments:
@@ -1188,9 +1193,9 @@ def _index_circular(
 
 
 def vectorize_attachment(
-    db: Session, attachment: Attachment, verbose: bool = False
+    db: Session, attachment: Attachment, verbose: bool = False, *, refresh_fts: bool = True
 ) -> bool:
-    """Replace the vector chunks for one extracted attachment."""
+    """Replace one attachment. Batch callers publish the parent FTS row once."""
     if not attachment.content_text or not attachment.content_text.strip():
         return False
 
@@ -1202,8 +1207,8 @@ def vectorize_attachment(
         )
         attachment.is_vectorized = 1
         db.commit()
-        # Attachment text feeds the circular's aggregated FTS body — refresh it.
-        index_circular_fts(db, attachment.circular)
+        if refresh_fts:
+            index_circular_fts(db, attachment.circular)
         _record_ledger(
             db, "attachment", attachment.id, "circular", attachment.circular_id,
             attachment.content_text or "", count,
@@ -1232,7 +1237,7 @@ def vectorize_attachments(
     for attachment in circular.attachments:
         if attachment.is_vectorized:
             continue
-        if vectorize_attachment(db, attachment, verbose=verbose):
+        if vectorize_attachment(db, attachment, verbose=verbose, refresh_fts=False):
             indexed += 1
     return indexed
 
@@ -1295,6 +1300,8 @@ def reextract_circular_from_cache(
         circular.checklist_generated_at = None
     db.commit()
 
+    if changed or reindex:
+        index_circular_fts(db, circular)
     if reindex:
         _index_circular(circular, verbose=verbose, db=db)
         for attachment in circular.attachments:
@@ -1303,8 +1310,7 @@ def reextract_circular_from_cache(
                 and attachment.extraction_status == "extracted"
                 and attachment.content_text
             ):
-                indexed += int(vectorize_attachment(db, attachment, verbose=verbose))
-        index_circular_fts(db, circular)
+                indexed += int(vectorize_attachment(db, attachment, verbose=verbose, refresh_fts=False))
 
     return {"changed": changed, "errors": errors, "indexed": indexed}
 

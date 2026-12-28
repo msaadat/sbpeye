@@ -145,39 +145,49 @@ SBPEye/
 │   │   ├── main.ts
 │   │   ├── router/
 │   │   ├── stores/
+│   │   ├── lib/                     # API client, law grouping, chat rendering
 │   │   ├── views/
 │   │   ├── components/
 │   │   └── assets/
 │   └── public/
 └── src/sbpeye/
     ├── __init__.py
-    ├── main.py
+    ├── main.py                      # App, middleware, router order, sync and uploads
+    ├── api/                         # HTTP routes and serializers
     ├── models.py
     ├── database.py
-    ├── search.py
-    ├── ai.py
+    ├── search.py                    # Search orchestration and result assembly
+    ├── retrieval/                   # Terms, lexical and vector retrieval, ranking, evidence
+    ├── ai.py                        # Model calls, tool rounds and answer verification
+    ├── intelligence/                # Providers, generation, prompts and input budgets
+    ├── corpus/                      # Shared readers, regulatory values, files and ZIPs
+    ├── corpus_tools.py              # MCP sessions, budgets and analysis tools
+    ├── mcp_server.py
     ├── scraper/
-    │   ├── circulars.py
-    │   ├── ecodata.py
-    │   ├── ecodata_index.py
-    │   ├── llm.py
-    │   └── pdf_summarizer.py
-    └── cli/
-        └── commands.py
+    └── cli/                         # Command registration and command groups
 ```
 
-## Notes
+## Code paths
 
-- `uv.lock` is the committed lockfile for dependency reproducibility when using `uv`.
-- `.python-version` is optional and only required if using `pyenv` or similar local version managers.
-- Scraping is driven by the CLI; the web UI is for browsing, searching, and AI analysis.
-- Frontend typecheck: `cd frontend && npm run typecheck`
+- Register routers in `main.py`. Put literal paths before parameterized routes such as `/api/laws/{document_id}`. Use synchronous handlers for synchronous ORM work. The CLI and admin console can both initiate sync.
+- Chat and MCP share `corpus/readers.py`. Keep provider configuration in `intelligence/providers.py`. Chat estimates the serialized request size at four characters per token, trims older exchanges and falls back to a tool-free answer when another round would overflow.
+- The browser, chat and MCP share `corpus/values.py`. For current values, filter eligible editions first, rank within each metric and subject, then page the results.
+- A sync batch publishes the combined keyword row after attachment processing. Standalone attachment changes also need to publish the parent row. Preserve the per-attachment vector updates.
+
+## Batch downloads
+
+The browser posts circular IDs to `/api/circulars/batch_download?background=true`, polls `/api/exports/{job_id}/status` and downloads the ZIP once from `/api/exports/{job_id}/download`. Omitting the query option returns the archive directly. Only the signed-in owner can check status or claim a download.
+
+The server holds up to four jobs, including active downloads. Each archive allows up to 100 circulars, 1,000 source files and 256 MiB of source data, with a ten-minute build deadline. Partial archives include `missing-files.txt`. An export fails if no files are available.
+
+Jobs live in one server process and use temporary files. An unclaimed archive expires ten minutes after completion. Restarting the process discards pending exports. A multi-worker deployment would need shared job storage or routing to the worker that owns each job.
 
 ## Development Commands
 
 | Task | Command |
 |------|---------|
 | Backend server | `python run.py` |
+| Full backend suite including checklist extraction | `uv run --locked --extra checklist pytest tests` |
 | Frontend dev server | `cd frontend && npm run dev` |
 | Frontend build | `cd frontend && npm run build` |
 | Frontend typecheck | `cd frontend && npm run typecheck` |

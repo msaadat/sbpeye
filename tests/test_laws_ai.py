@@ -1209,7 +1209,7 @@ def test_the_cli_skips_already_generated_documents_unless_forced(monkeypatch):
     from click.testing import CliRunner
     from sqlalchemy.orm import sessionmaker
 
-    import sbpeye.cli.commands as cli_module
+    import sbpeye.cli.laws_cmd as cli_module
     from sbpeye.cli.commands import cli
     from sbpeye.models import RegDocument
     from test_laws_search import add_law, make_session
@@ -1241,7 +1241,7 @@ def test_the_cli_reports_why_each_document_was_skipped(monkeypatch):
     from click.testing import CliRunner
     from sqlalchemy.orm import sessionmaker
 
-    import sbpeye.cli.commands as cli_module
+    import sbpeye.cli.laws_cmd as cli_module
     from sbpeye.cli.commands import cli
     from test_laws_search import add_law, make_session
 
@@ -1325,7 +1325,7 @@ def test_the_cli_summarises_parts_before_rolling_up_their_container(monkeypatch)
     from click.testing import CliRunner
     from sqlalchemy.orm import sessionmaker
 
-    import sbpeye.cli.commands as cli_module
+    import sbpeye.cli.laws_cmd as cli_module
     from sbpeye.cli.commands import cli
     from sbpeye.models import RegDocument
     from test_laws_search import add_law, make_session

@@ -32,6 +32,8 @@ from sqlalchemy.pool import StaticPool
 
 from sbpeye.database import AppBase, Base, DebugBase, get_app_db, get_db, get_debug_db
 from sbpeye.models import Circular, User
+from sbpeye.api import chat, settings
+from sbpeye.corpus import files as corpus_files
 import sbpeye.ai as ai_module
 import sbpeye.auth_routes as auth_routes_module
 import sbpeye.llm_debug as llm_debug_module
@@ -196,8 +198,8 @@ def use_tmp_data_root(monkeypatch, tmp_path):
     for name, value in roots.items():
         monkeypatch.setattr(env_module, name, value)
     for name in ("CIRCULAR_FILES_DIR", "LAWS_ARCHIVE_DIR"):
-        monkeypatch.setattr(main_module, name, roots[name])
-    for module in (main_module, database_module):
+        monkeypatch.setattr(corpus_files, name, roots[name])
+    for module in (main_module, database_module, corpus_files):
         monkeypatch.setattr(module, "PROJECT_ROOT", tmp_path)
     return tmp_path
 
@@ -263,7 +265,8 @@ def client(db_factory, monkeypatch):
     # `/api/chat/stream` opens its own application session for the generator, for the
     # same reason it opens its own corpus one: the request's are closed by the time it
     # runs. Unpatched, the streamed messages would land in the real sbpeye_app.db.
-    monkeypatch.setattr(main_module, "AppSessionLocal", db_factory)
+    monkeypatch.setattr(chat, "AppSessionLocal", db_factory)
+    monkeypatch.setattr(chat, "SessionLocal", db_factory)
     # The trace recorder opens its own sessions rather than joining the request's.
     # Left unpatched it resolves to the real sbpeye.db, so every chat-route test
     # wrote live rows into the user's debug log — five per run of this module.
@@ -274,11 +277,12 @@ def client(db_factory, monkeypatch):
     # `resolve_request_user` opens its own application session per request, for the same
     # reason the stream and the trace recorder do: the request's is not available to it.
     monkeypatch.setattr(auth_routes_module, "AppSessionLocal", db_factory)
-    monkeypatch.setattr(main_module, "get_ai_client", lambda db=None: FakeAIClient())
+    monkeypatch.setattr(settings, "get_ai_client", lambda db=None: FakeAIClient())
     # Chat resolves the *requesting user's* credentials now, so the stub has to cover
     # this too or every chat test asks a real provider for a key it does not have.
     monkeypatch.setattr(main_module, "get_ai_client_for_user", lambda user: FakeAIClient())
-    monkeypatch.setattr(main_module, "_build_chat_circulars_context", lambda *a, **k: "")
+    monkeypatch.setattr(chat, "get_ai_client_for_user", lambda user: FakeAIClient())
+    monkeypatch.setattr(chat, "_build_chat_circulars_context", lambda *a, **k: "")
 
     def override_get_db():
         db = db_factory()

@@ -61,6 +61,7 @@ const workspaceSaving = ref(false)
 const optionsLoading = ref(false)
 const exportLoading = ref(false)
 const zipLoading = ref(false)
+const zipProgress = ref('')
 const errorMessage = ref('')
 const totalRecords = ref(0)
 // False until the first search answers, so the footer doesn't announce "0 results ·
@@ -535,9 +536,17 @@ async function exportCsv() {
 async function downloadSelectedZip() {
   if (!selectedIds.value.length) return
   zipLoading.value = true
-  try { await downloadBatchZip(selectedIds.value) }
+  try {
+    const missing = await downloadBatchZip(selectedIds.value, (done, total) => {
+      zipProgress.value = `${done}/${total}`
+    })
+    if (missing) toast.add({
+      severity: 'warn', summary: 'Partial ZIP download',
+      detail: `${missing} file(s) unavailable. See missing-files.txt in the archive.`, life: 8000,
+    })
+  }
   catch (error) { toast.add({ severity: 'error', summary: 'ZIP download failed', detail: error instanceof Error ? error.message : 'Unable to download circulars.', life: 6000 }) }
-  finally { zipLoading.value = false }
+  finally { zipLoading.value = false; zipProgress.value = '' }
 }
 
 function handoffToChat() {
@@ -779,7 +788,7 @@ onBeforeUnmount(() => {
         <!-- Both act on the ticked set, so they appear with one rather than sitting
              greyed out. `selectedIds` is emptied when selection mode closes, so its
              length is the only condition needed. -->
-        <Button v-if="selectedIds.length" label="ZIP" icon="pi pi-file-zip" size="small" text title="Download selected as ZIP" :loading="zipLoading" @click="downloadSelectedZip" />
+        <Button v-if="selectedIds.length" :label="zipProgress || 'ZIP'" icon="pi pi-file-zip" size="small" text title="Download selected as ZIP" :loading="zipLoading" @click="downloadSelectedZip" />
         <Button v-if="selectedIds.length" label="Chat" icon="pi pi-comments" size="small" text title="Open selected in Chat" @click="handoffToChat" />
       </div>
     </section>

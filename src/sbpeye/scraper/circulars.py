@@ -248,6 +248,34 @@ def _content_matches_file_type(chunk: bytes, file_type: str | None) -> bool:
     return any(chunk.startswith(magic) for magic in magics)
 
 
+def _attachment_candidates(att_info: dict) -> list[str]:
+    """Every address an attachment may be served from, in the order to try them.
+
+    SBP's circular pages link annexures at addresses that do not work, and correct them
+    in the browser (`convertUrl` in the site's `circular-inner.js`): `/assets/document/`
+    and `/assets/circulars/` become `/assets/documents/circulars/`, and a pre-redesign
+    path is appended to it. We never run that script, so the same rules live here. They
+    are applied at download rather than in `detect_attachments` because a row's id is
+    derived from the link as published: correcting it there would orphan every stored
+    row, and a retry starts from the stored address and never sees the page at all.
+    """
+    url = att_info["url"]
+    parsed = urlparse(url)
+    candidates = [url]
+    if parsed.hostname in {"www.sbp.org.pk", "sbp.org.pk"}:
+        moved = re.match(r"/assets/(?:document|circulars)/(.+)", parsed.path, re.IGNORECASE)
+        if moved:
+            # First: the published address answers 200 with the site's home page, so
+            # asking it is a wasted round trip to Karachi.
+            candidates.insert(0, f"{ASSET_BASE_URL}{moved[1]}")
+        elif not parsed.path.lower().startswith("/assets/"):
+            candidates.append(f"{ASSET_BASE_URL}{parsed.path.lstrip('/')}")
+            candidates.append(f"{ARCHIVE_BASE_URL}{parsed.path}")
+    if att_info.get("fallback_url"):
+        candidates.append(att_info["fallback_url"])
+    return list(dict.fromkeys(candidates))
+
+
 def download_attachment(
     circular_id: str,
     att_info: dict,
@@ -255,10 +283,8 @@ def download_attachment(
 ) -> tuple[Path | None, bool, str | None, str | None]:
     """Stream an attachment into the local cache and atomically publish it.
 
-    Tries `att_info["url"]` first and, if its content doesn't match the expected
-    file type (see `_content_matches_file_type`), falls back to
-    `att_info["fallback_url"]` when present — see `detect_attachments` for why a
-    circular's attachment can resolve to two different candidate locations.
+    Tries each address from `_attachment_candidates` until one serves content of the
+    expected file type (see `_content_matches_file_type`).
     Returns the URL that actually served valid content alongside the usual
     (path, downloaded, error) tuple.
     """
@@ -271,13 +297,9 @@ def download_attachment(
     if destination.exists() and not force:
         return destination, False, None, att_info["url"]
 
-    candidates = [att_info["url"]]
-    if att_info.get("fallback_url"):
-        candidates.append(att_info["fallback_url"])
-
     temp_path = destination.with_name(f"{destination.name}.part")
     last_error: str | None = None
-    for candidate_url in candidates:
+    for candidate_url in _attachment_candidates(att_info):
         def consume(response, deadline):
             import time
             total = 0

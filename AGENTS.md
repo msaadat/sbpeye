@@ -423,3 +423,10 @@ point of display and leave the stored value alone.
    so search, identity and export see SBP's text. Every user-facing title goes through
    `displayTitle()`; the admin console shows the raw title, since operators reconcile against
    sbp.org.pk. A title SBP itself mis-cased in mixed case ("(Ifrs 9)") is left alone.
+3. **Annexure links that only work with JavaScript** — circular pages publish links such as
+   `/assets/document/X.pdf`, which answer 200 with SBP's home page, and `circular-inner.js`
+   rewrites them to `/assets/documents/circulars/X.pdf` in the reader's browser.
+   `_attachment_candidates` (`scraper/circulars.py`) applies the same rules at download, then
+   tries `archive.sbp.org.pk` for pre-redesign paths. `detect_attachments` still returns the link
+   as published, because attachment ids are derived from it. Rows that failed are retried from
+   Admin → Workbench → Attachments.

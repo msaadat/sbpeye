@@ -4,6 +4,7 @@ import json
 import re
 import uuid
 
+import pytest
 from bs4 import BeautifulSoup
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
@@ -319,6 +320,69 @@ def test_download_attachment_reports_error_when_no_candidate_is_valid(monkeypatc
     assert downloaded is False
     assert error is not None
     assert not list(tmp_path.rglob("*.part"))
+
+
+@pytest.mark.parametrize("published, served", [
+    # The three rules SBP's own page script applies to a link before a reader clicks it.
+    ("/assets/document/FD-2026-CL2-Annex-A.pdf", "/assets/documents/circulars/FD-2026-CL2-Annex-A.pdf"),
+    ("/assets/circulars/A.pdf", "/assets/documents/circulars/A.pdf"),
+    ("/smefd/circulars/2009/C-17.pdf", "/assets/documents/circulars/smefd/circulars/2009/C-17.pdf"),
+])
+def test_download_attachment_follows_sbps_link_correction(monkeypatch, tmp_path, published, served):
+    site = "https://www.sbp.org.pk"
+    monkeypatch.setattr(scraper, "ATTACHMENTS_DIR", tmp_path)
+    monkeypatch.setattr(scraper, "_get_sbp", lambda url, **kwargs: _http_stub(
+        FakeResponse(b"%PDF annexure" if url == site + served else b"<html>home page</html>"), kwargs))
+
+    path, _, error, resolved_url = scraper.download_attachment(
+        "circ", {"url": site + published, "filename": "a.pdf", "file_type": "pdf"})
+
+    assert error is None
+    assert resolved_url == site + served
+    # Named for the link as published, so a retry finds the same file and the same row.
+    assert path.stem == scraper.attachment_id("circ", site + published)
+
+
+def test_attachment_candidates_try_the_archive_last_and_leave_working_links_alone():
+    site = "https://www.sbp.org.pk"
+    assert scraper._attachment_candidates({"url": f"{site}/dmmd/2018/A.pdf"}) == [
+        f"{site}/dmmd/2018/A.pdf",
+        f"{site}/assets/documents/circulars/dmmd/2018/A.pdf",
+        "https://archive.sbp.org.pk/dmmd/2018/A.pdf",
+    ]
+    for url in (f"{site}/assets/documents/circulars/A.pdf", "https://archive.sbp.org.pk/dmmd/2018/A.pdf"):
+        assert scraper._attachment_candidates({"url": url}) == [url]
+
+
+def test_retrying_a_failed_annexure_repairs_its_row_without_duplicating_it(monkeypatch, tmp_path):
+    """The admin batch: rows that failed at the published address, retried in place."""
+    db = make_session()
+    circular = make_circular()
+    circular.url = "https://www.sbp.org.pk/circulars/fd-circular-letter-no02-of-2026"
+    db.add(circular)
+    published = "https://www.sbp.org.pk/assets/document/Annex-A.pdf"
+    served = "https://www.sbp.org.pk/assets/documents/circulars/Annex-A.pdf"
+    att_id = scraper.attachment_id(circular.id, published)
+    db.add(Attachment(
+        id=att_id, circular_id=circular.id, filename="Annex-A.pdf", original_url=published,
+        file_type="pdf", extraction_status="error", extraction_error="did not return a valid pdf file.",
+    ))
+    db.commit()
+    monkeypatch.setattr(scraper, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(scraper, "ATTACHMENTS_DIR", tmp_path / "files")
+    monkeypatch.setattr(scraper, "fetch_page_cached",
+                        lambda *a, **k: f'<a href="{published}">Annexure A</a>'.encode())
+    monkeypatch.setattr(scraper, "_get_sbp", lambda url, **kwargs: _http_stub(
+        FakeResponse(b"%PDF annexure" if url == served else b"<html>home page</html>"), kwargs))
+    monkeypatch.setattr(scraper, "extract_pdf_text", lambda path: ("Annexure text", "extracted", None))
+
+    # Twice: once repaired, the row's stored address differs from the page's link.
+    scraper.fetch_attachments_for_circular(db, circular)
+    scraper.fetch_attachments_for_circular(db, circular)
+
+    row = db.query(Attachment).one()
+    assert (row.id, row.extraction_status, row.extraction_error) == (att_id, "extracted", None)
+    assert row.original_url == served
 
 
 def test_process_attachment_retries_error_and_sets_extracted(monkeypatch, tmp_path):

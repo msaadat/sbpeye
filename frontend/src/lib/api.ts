@@ -1192,6 +1192,8 @@ export interface AdminEnvironment {
     vector_store: string
     vector_store_chunks: number | null
     ecodata_refresh_seconds?: string | null
+    /** Daily circular sync, `HH:MM` Pakistan time. Null when switched off. */
+    circular_sync_time?: string | null
   }
   embedding: { provider: string; model: string; fingerprint: string; chunker_version: string }
 }

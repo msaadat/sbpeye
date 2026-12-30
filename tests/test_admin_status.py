@@ -344,6 +344,8 @@ def test_environment_reports_paths_and_capabilities(client, monkeypatch, tmp_pat
     assert trees["laws archive"]["deletable"] is False
 
     assert isinstance(body["capabilities"]["checklist_generation"], bool)
+    # Null is "switched off", which is how the suite runs.
+    assert body["capabilities"]["circular_sync_time"] is None
     assert body["embedding"]["fingerprint"].startswith("sha256:")
 
 

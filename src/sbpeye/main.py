@@ -162,6 +162,7 @@ from .scraper.ecodata_index import scrape_ecodata_index
 from .scraper.news import scrape_sbp_news
 from .scraper.pdf_summarizer import is_summarizable, summarize_pdf
 from .search import backfill_fts, backfill_laws_fts
+from .sync_schedule import PAKISTAN_TIME, circular_sync_time, next_circular_sync
 
 
 def _lazy_index_circular(circular_id: str) -> None:
@@ -267,6 +268,7 @@ async def _serving_lifespan(_app: FastAPI):
     # sbp.org.pk, and doing it inside the lifespan would hold the container short of
     # ready for as long as SBP takes to answer.
     _ecodata_stop.clear()
+    _circular_schedule_stop.clear()
     # The MCP session manager's task group lives exactly as long as the app.
     mcp_context = mcp_lifespan()
     await mcp_context.__aenter__()
@@ -274,13 +276,19 @@ async def _serving_lifespan(_app: FastAPI):
         target=_ecodata_refresh_loop, name="ecodata-refresh", daemon=True
     )
     ecodata_thread.start()
+    circular_schedule_thread = threading.Thread(
+        target=_circular_schedule_loop, name="circular-sync-schedule", daemon=True
+    )
+    circular_schedule_thread.start()
     try:
         yield
     finally:
         # Signalled rather than left to the daemon flag, so a reload in development does
         # not leave a scraper running against a database the next process owns.
         _ecodata_stop.set()
+        _circular_schedule_stop.set()
         ecodata_thread.join(timeout=5)
+        circular_schedule_thread.join(timeout=5)
         await mcp_context.__aexit__(None, None, None)
         if migration_console.console.worker and migration_console.console.worker.is_alive():
             # Keep the process lease until a clean shutdown finishes migration. A
@@ -792,6 +800,108 @@ def _run_circular_sync(job_id: str, options: dict) -> None:
         _CIRCULAR_SYNC_LOCK.release()
 
 
+class CircularSyncBusy(Exception):
+    """Another job holds the process-wide circular lock."""
+
+
+class CircularSyncNotQueued(Exception):
+    """The run could not be recorded, so it was never started."""
+
+
+def _launch_circular_sync(db: Session, options: dict, *, trigger: str | None = None) -> dict:
+    """Record a circular sync and start it on its own thread. Returns its status payload.
+
+    The one way a sync starts in this process, shared by the route and the daily
+    schedule so the two cannot drift into different jobs. `trigger` is only written to
+    the run's stored parameters, where the Jobs tab can tell an unattended run from a pressed
+    button; it never reaches the scraper.
+    """
+    if not _CIRCULAR_SYNC_LOCK.acquire(blocking=False):
+        raise CircularSyncBusy()
+
+    job = SyncStatus(
+        job_id=str(uuid.uuid4()),
+        kind="circulars",
+        status="queued",
+        started_at=datetime.utcnow(),
+        parameters=json.dumps({**options, "trigger": trigger} if trigger else options),
+    )
+    try:
+        mirror_jobs.preflight(db)
+        db.add(job)
+        db.commit()
+        db.refresh(job)
+        job_id = job.job_id
+        payload = _sync_status_payload(job, _latest_successful_sync(db))
+        db.close()
+    except Exception as exc:
+        db.rollback()
+        _CIRCULAR_SYNC_LOCK.release()
+        raise CircularSyncNotQueued(str(exc)) from exc
+
+    try:
+        threading.Thread(target=_run_circular_sync, args=(job_id, options), daemon=True).start()
+    except Exception as exc:
+        try:
+            with SessionLocal() as session:
+                failed = session.query(SyncStatus).filter_by(job_id=job_id).one()
+                failed.status, failed.error, failed.completed_at = "failed", str(exc), datetime.utcnow()
+                session.commit()
+        finally:
+            _CIRCULAR_SYNC_LOCK.release()
+        raise
+    return payload
+
+
+# How often the schedule looks at the clock. Polled rather than slept through in one
+# wait, because a wait does not advance while the host is suspended or its clock is set.
+CIRCULAR_SCHEDULE_POLL_SECONDS = 60
+# When another corpus job is in the way, how long before the day's sync is tried again.
+CIRCULAR_SCHEDULE_RETRY_SECONDS = 600
+
+_circular_schedule_stop = threading.Event()
+
+
+def _start_scheduled_circular_sync() -> bool:
+    """Start the day's sync with the sidebar button's options: everything but the LLM.
+
+    Returns whether it started; `False` means maintenance or another corpus job is in the
+    way and it is worth trying again shortly.
+    """
+    with maintenance.background() as allowed:
+        if not allowed:
+            return False
+        with SessionLocal() as db:
+            try:
+                _launch_circular_sync(db, _sync_options_from_payload({}), trigger="schedule")
+            except CircularSyncBusy:
+                return False
+    return True
+
+
+def _circular_schedule_loop() -> None:
+    """The daily circular sync. A day missed while the server was down is not made up:
+    the next run is incremental and picks up whatever was published meanwhile."""
+    at = circular_sync_time()
+    if at is None:
+        logging.info("Scheduled circular sync is disabled.")
+        return
+
+    due = next_circular_sync(at)
+    while not _circular_schedule_stop.wait(CIRCULAR_SCHEDULE_POLL_SECONDS):
+        if datetime.now(PAKISTAN_TIME) < due:
+            continue
+        try:
+            while not _start_scheduled_circular_sync():
+                logging.info("Scheduled circular sync is waiting for another corpus job.")
+                if _circular_schedule_stop.wait(CIRCULAR_SCHEDULE_RETRY_SECONDS):
+                    return
+        except Exception:
+            # One bad day must not kill the scheduler.
+            logging.exception("Scheduled circular sync could not start")
+        due = next_circular_sync(at)
+
+
 def spa_index_response() -> FileResponse:
     # `no-cache` is "revalidate every time", not "don't store": a reload costs one 304
     # against the etag. Sent with no Cache-Control at all, browsers cached this file
@@ -1115,7 +1225,9 @@ def start_circular_sync(data: dict | None = Body(default=None), db: Session = De
     except ValueError as exc:
         return JSONResponse({"error": str(exc)}, status_code=400)
 
-    if not _CIRCULAR_SYNC_LOCK.acquire(blocking=False):
+    try:
+        response_payload = _launch_circular_sync(db, options)
+    except CircularSyncBusy:
         active = _latest_sync_status(db)
         return JSONResponse(
             {
@@ -1124,38 +1236,8 @@ def start_circular_sync(data: dict | None = Body(default=None), db: Session = De
             },
             status_code=409,
         )
-
-    job = SyncStatus(
-        job_id=str(uuid.uuid4()),
-        kind="circulars",
-        status="queued",
-        started_at=datetime.utcnow(),
-        parameters=json.dumps(options),
-    )
-    try:
-        mirror_jobs.preflight(db)
-        db.add(job)
-        db.commit()
-        db.refresh(job)
-        job_id = job.job_id
-        response_payload = _sync_status_payload(job, _latest_successful_sync(db))
-        db.close()
-    except Exception as exc:
-        db.rollback()
-        _CIRCULAR_SYNC_LOCK.release()
+    except CircularSyncNotQueued as exc:
         return JSONResponse({"error": str(exc)}, status_code=500)
-
-    try:
-        threading.Thread(target=_run_circular_sync, args=(job_id, options), daemon=True).start()
-    except Exception as exc:
-        try:
-            with SessionLocal() as session:
-                failed = session.query(SyncStatus).filter_by(job_id=job_id).one()
-                failed.status, failed.error, failed.completed_at = "failed", str(exc), datetime.utcnow()
-                session.commit()
-        finally:
-            _CIRCULAR_SYNC_LOCK.release()
-        raise
     return JSONResponse(
         response_payload,
         status_code=202,

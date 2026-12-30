@@ -120,6 +120,12 @@ const schedulerLabel = computed(() => {
   return `Every ${seconds}s`
 })
 
+const circularScheduleLabel = computed(() => {
+  if (!environment.value) return ABSENT
+  const at = environment.value.capabilities.circular_sync_time
+  return at ? `Daily at ${at} Pakistan time, without AI analysis` : 'Disabled'
+})
+
 let pollTimer: ReturnType<typeof setInterval> | null = null
 
 function stopPolling() {
@@ -366,6 +372,8 @@ onUnmounted(stopPolling)
         <template #title>Circular sync</template>
         <template #content>
           <dl class="kv-list">
+            <dt>Scheduled sync</dt>
+            <dd>{{ circularScheduleLabel }}</dd>
             <dt>State</dt>
             <dd><AdminStatusChip :status="sync?.status || 'idle'" /></dd>
             <dt>Started</dt>

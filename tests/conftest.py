@@ -17,6 +17,10 @@ from datetime import datetime
 # cookie minted in one request is still valid in the next.
 os.environ.setdefault("SBPEYE_SECRET_KEY", "test-secret-key-not-used-anywhere-real-0123")
 
+# Every TestClient starts the lifespan, and with it the daily sync schedule. Off, or a
+# suite run at nine in the morning would scrape sbp.org.pk.
+os.environ["SBPEYE_CIRCULAR_SYNC_TIME"] = "off"
+
 # Isolate storage before collection imports database.py. Per-test fixtures run too
 # late to protect against PersistentClient and database initialization at import.
 _test_storage = tempfile.TemporaryDirectory(prefix="sbpeye-tests-", ignore_cleanup_errors=True)

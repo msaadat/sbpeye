@@ -49,6 +49,7 @@ from ..env import (
 from ..inventory.fingerprint import CHUNKER_VERSION, embedding_fingerprint
 from ..llm_debug import debug_allowed
 from ..sbp_reachability import ARMS, TARGETS, run_probe
+from ..sync_schedule import circular_sync_time
 from ..models import (
     AIGenerationJob,
     Attachment,
@@ -726,6 +727,7 @@ def environment(db: Session = Depends(get_db)) -> dict:
     something is unavailable instead of offering a control that always fails.
     """
     chunk_total, store_state = _vector_store_state()
+    sync_time = circular_sync_time()
     return {
         "generated_at": datetime.utcnow().isoformat(),
         "data_root": str(DATA_ROOT),
@@ -760,6 +762,8 @@ def environment(db: Session = Depends(get_db)) -> dict:
             "vector_store": store_state,
             "vector_store_chunks": chunk_total,
             "ecodata_refresh_seconds": os.getenv("SBPEYE_ECODATA_REFRESH_SECONDS"),
+            # Pakistan time, `HH:MM`; null when the daily sync is switched off.
+            "circular_sync_time": sync_time.strftime("%H:%M") if sync_time else None,
         },
         "embedding": _embedding_section(),
     }

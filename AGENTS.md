@@ -47,6 +47,7 @@ SBPEye/
 │   ├── ai.py                       # AI client module (LM Studio, OpenAI, Google Gemini); CorpusTools base class
 │   ├── corpus_tools.py             # Provider-free corpus reads for MCP: CorpusSession, analysis, relationships, files
 │   ├── mcp_server.py               # MCP server mounted at /mcp (read-only tools, audit, rate limits)
+│   ├── sync_schedule.py            # When the daily circular sync runs (Pakistan time)
 │   ├── api_tokens.py               # Bearer tokens for /mcp and the file routes it links to
 │   ├── api/
 │   │   ├── __init__.py
@@ -384,8 +385,14 @@ cd frontend && npm run typecheck  # TypeScript type checking
 - PDF links automatically get preview buttons injected by the SPA
 - Navigational content from SBP pages is stripped via `clean_sbp_html()` helper in main.py
 - AI config: Settings DB takes priority over env vars. Env vars: `AI_PROVIDER`, `AI_BASE_URL`, `AI_API_KEY`, `AI_MODEL`, `AI_CHAT_MODEL`
-- Circular scraping runs from the CLI (`sbpeye circulars sync`) or from the admin console's
-  Sync tab, which posts to `/api/circulars/sync` in `main.py`
+- Circular scraping runs from the CLI (`sbpeye circulars sync`), from the sidebar button or the
+  admin console's Sync tab, which post to `/api/circulars/sync` in `main.py`, and **daily at
+  09:00 Pakistan time** from `_circular_schedule_loop` in the web process. The schedule is the
+  sidebar button's job (attachments and indexing, no LLM): both go through
+  `_launch_circular_sync`, and a scheduled run is marked `"trigger": "schedule"` in its
+  parameters. `SBPEYE_CIRCULAR_SYNC_TIME` takes another `HH:MM` or `off` (`sync_schedule.py`).
+  If another corpus job is running it retries every 10 minutes; a day missed while the server
+  was down is not made up. Pinned by `tests/test_circular_schedule.py`
 - Circular sync indexes extracted attachments by default alongside circular bodies. Already
   vectorized attachments are skipped; the full pipeline's explicit `--no-attachment-vectorize`
   opt-out is preserved.

@@ -241,6 +241,7 @@ nothing may re-fetch (invariant 3.7), so it is copied to the server by hand
 | `SBPEYE_SECRET_KEY` | Cookie signing and key encryption. The container refuses to start without it; 32 characters minimum |
 | `SBPEYE_ADMIN_EMAIL` / `SBPEYE_ADMIN_PASSWORD` | First-admin seeding. Only consulted when no admin exists, so leaving them set does not resurrect a deleted account |
 | `SBPEYE_ECODATA_REFRESH_SECONDS` | Default 3600. **Currently unset in production**, so the scheduler runs hourly — see §2.8 for what that writes |
+| `SBPEYE_CIRCULAR_SYNC_TIME` | Daily circular sync, `HH:MM` **Pakistan time** whatever the container's clock says. Default `09:00`; `off` disables it (§2.8) |
 | `AI_PROVIDER`, `AI_BASE_URL`, `AI_MODEL`, `AI_CHAT_MODEL` | Deployment-level config for admin corpus generation. Defaults to `mistral`, so a missing value is a provider error rather than a localhost connection error. Testers' chat uses their own keys (§3.5) |
 | Provider key (`OPENAI_API_KEY`, `GROQ_API_KEY`, …) | Per chosen provider |
 | `EMBEDDING_PROVIDER` | Leave at `fastembed`. It must match the model the uploaded Chroma index was built with (`BAAI/bge-base-en-v1.5`) or search returns nonsense rather than an error |
@@ -424,7 +425,15 @@ It is a `DELETE` of `ecodata_entries` followed by a re-insert of whatever parsed
 against a partial page leaves a partial index until the next good one. The scheduler runs this
 too, hourly, and `SBPEYE_ECODATA_REFRESH_SECONDS` is unset in production (§2.2) — meaning the
 deployment already rewrites that table on its own, unattended. Set the variable to `0` if that
-is not wanted; it is the only unattended corpus writer.
+is not wanted.
+
+**The daily circular sync** is the other unattended corpus writer. At 09:00 Pakistan time the web
+process starts the same run as the sidebar button: new circulars, their attachments and the
+indexes, no LLM analysis. It shows in the job history as `Trigger: schedule`. If another corpus
+job is running it retries every 10 minutes until it can start. A day missed because the server was
+down at 09:00 is not made up; the next run is incremental and covers it. Every running instance
+does this, a local checkout included, so set `SBPEYE_CIRCULAR_SYNC_TIME=off` where that is not
+wanted.
 
 **What did not move.** `api/admin.py` is still read-only, all of it. The writes stayed on
 `/circulars/sync` and `/ecodata/refresh` in `main.py`, where they already held the process-wide

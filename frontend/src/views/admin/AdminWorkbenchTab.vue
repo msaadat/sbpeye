@@ -60,8 +60,8 @@ const SCOPES: Array<{ value: Scope; label: string; verb: string; note: string }>
   {
     value: 'attachments',
     label: 'Attachments',
-    verb: 'Fetch and index missing attachments',
-    note: 'Attachment discovery must run before “no attachments” is known. Categories overlap; unsupported files and unreadable scans stay visible as limitations.',
+    verb: 'Re-fetch circular pages, then download and index missing attachments',
+    note: 'Each circular’s page is re-fetched from SBP first, and attachments it no longer links are removed. Attachment discovery must run before “no attachments” is known. Categories overlap; unsupported files and unreadable scans stay visible as limitations.',
   },
   {
     value: 'body',

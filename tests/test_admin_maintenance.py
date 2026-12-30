@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 from sbpeye import admin_maintenance as service
 from sbpeye.models import Circular, Attachment, SyncStatus
 
@@ -179,7 +181,8 @@ def test_attachment_followup_adds_text_to_fts_and_vectors(db_factory, monkeypatc
     from sbpeye.scraper import circulars
     monkeypatch.setattr(circulars, "embedding_backend", SimpleNamespace(embed_documents=lambda texts: [[1.0, 0.0] for _ in texts]))
     monkeypatch.setattr(service, "file_present", lambda path: bool(path))
-    def fetch(db, c):
+    monkeypatch.setattr(circulars, "fetch_page_cached", lambda url, force=False: b"<p>page</p>")
+    def fetch(db, c, **kwargs):
         db.add(Attachment(id="annexure", circular_id=c.id, filename="annexure.pdf", original_url="https://www.sbp.org.pk/a.pdf", local_path="a.pdf", file_type="pdf", content_text="Important annexure obligations", extraction_status="extracted"))
         c.attachments_scanned_at = datetime.now()
         db.commit()
@@ -190,3 +193,45 @@ def test_attachment_followup_adds_text_to_fts_and_vectors(db_factory, monkeypatc
         assert "annexure" in db.execute(text("SELECT body FROM circulars_fts WHERE circular_id='one'")).scalar()
         assert db.get(Attachment, "annexure").is_vectorized
         assert service.assess(db)[0]["attachments"] == "ready"
+
+
+@pytest.mark.parametrize("reachable", [True, False])
+def test_attachment_batch_works_from_a_refetched_page(db_factory, monkeypatch, tmp_path, reachable):
+    """An annexure SBP renamed: the saved page still links the name that no longer exists."""
+    from types import SimpleNamespace
+    from sbpeye.scraper import circulars
+    link = '<a href="/assets/documents/circulars/{}">Annexure-A</a>'
+    pages = {"saved": link.format("Annex_1.pdf"), "live": link.format("Annex.pdf")}
+
+    def fetch_page(url, force=False):
+        if force:
+            if not reachable:
+                raise ConnectionError("SBP unavailable")
+            pages["saved"] = pages["live"]
+        return pages["saved"].encode()
+
+    def download(circular_id, info, force=False):
+        if info["filename"] != "Annex.pdf":
+            return None, False, "did not return a valid pdf file.", info["url"]
+        path = circulars.PROJECT_ROOT / "Annex.pdf"
+        return path, True, None, info["url"]
+
+    monkeypatch.setattr(circulars, "fetch_page_cached", fetch_page)
+    monkeypatch.setattr(circulars, "download_attachment", download)
+    monkeypatch.setattr(circulars, "extract_document_text", lambda path, kind: ("Current wording", "extracted", None))
+    monkeypatch.setattr(circulars, "embedding_backend", SimpleNamespace(embed_documents=lambda texts: [[1.0, 0.0] for _ in texts]))
+    monkeypatch.setattr(service, "file_present", lambda path: bool(path))
+    with db_factory() as db:
+        c = add_circular(db, "one", url="https://www.sbp.org.pk/circulars/one")
+        old = circulars.attachment_id("one", "https://www.sbp.org.pk/assets/documents/circulars/Annex_1.pdf")
+        db.add(Attachment(id=old, circular_id=c.id, filename="Annex_1.pdf", file_type="pdf", extraction_status="error",
+                          original_url="https://www.sbp.org.pk/assets/documents/circulars/Annex_1.pdf"))
+        db.commit()
+        if reachable:
+            service.perform(db, "one", "attachments", [])
+            assert [a.filename for a in db.query(Attachment)] == ["Annex.pdf"]
+            assert service.assess(db)[0]["attachments"] == "ready"
+        else:
+            with pytest.raises(RuntimeError, match="could not be downloaded"):
+                service.perform(db, "one", "attachments", [])
+            assert [a.filename for a in db.query(Attachment)] == ["Annex_1.pdf"]

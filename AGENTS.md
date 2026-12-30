@@ -396,6 +396,12 @@ cd frontend && npm run typecheck  # TypeScript type checking
 - Circular sync indexes extracted attachments by default alongside circular bodies. Already
   vectorized attachments are skipped; the full pipeline's explicit `--no-attachment-vectorize`
   opt-out is preserved.
+- The per-circular refresh (`POST /api/circulars/{id}/refresh`) and the Workbench's Attachments
+  batch re-fetch the circular's page, retry failed annexures, and are the **only** paths that remove
+  annexures the page no longer links (`_prune_unlinked_attachments`; the file stays on disk, and
+  nothing is removed against a saved page). The refresh has no listing row, so the date comes
+  from the page's own `.pdf-date` (`page_date`), then the stored date; the first date in the text is
+  usually a cited circular's and is used only when there is no other
 - AI batch operations can run via CLI or the admin Sync tab's `llm_features` checkboxes.
   Sync generates only selected missing analyses for successfully fetched circulars, through
   `circular_ai.run_sync_generation` and durable generation jobs; all checkboxes default off.

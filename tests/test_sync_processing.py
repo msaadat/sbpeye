@@ -237,3 +237,120 @@ def test_sync_worker_generates_only_for_this_runs_processed_ids(db_factory, monk
         assert job.error_count == (1 if features else 0)
         assert (payload["generation"] is not None) == bool(features)
     assert not main._CIRCULAR_SYNC_LOCK.locked()
+
+
+_REFERS_BACK = "Please refer to Circular No. 3 of 2020 dated September 11, 2020."
+
+
+@pytest.mark.parametrize("stored, page, listing, expected", [
+    # The admin refresh: no listing row, so the page's own date, never the cited one.
+    (datetime(2026, 3, 26), "March 26, 2026", "", datetime(2026, 3, 26)),
+    # ...which also puts right a date an earlier refresh got wrong.
+    (datetime(2020, 9, 11), "March 26, 2026", "", datetime(2026, 3, 26)),
+    # Some older pages leave the field empty: keep what is stored.
+    (datetime(2026, 3, 26), "", "", datetime(2026, 3, 26)),
+    (datetime(2026, 3, 26), None, "", datetime(2026, 3, 26)),
+    # A listing row still wins.
+    (datetime(2020, 9, 11), "March 26, 2026", "March 27, 2026", datetime(2026, 3, 27)),
+    # Nothing else to go on: a date from the text beats none.
+    (None, None, "", datetime(2020, 9, 11)),
+])
+def test_a_circular_is_never_redated_from_the_circulars_it_cites(
+    db_factory, monkeypatch, stored, page, listing, expected,
+):
+    field = "" if page is None else f'<p class="date pdf-date">{page}</p>'
+    monkeypatch.setattr(scraper, "fetch_page_cached",
+                        lambda *a, **kw: f"{field}<p>{_REFERS_BACK}</p>".encode())
+    monkeypatch.setattr(scraper, "extract_sbp_text", lambda raw: _REFERS_BACK)
+    monkeypatch.setattr(scraper, "_link_circular_to_laws", lambda *a, **kw: None)
+    monkeypatch.setattr(scraper, "_index_circular", lambda *a, **kw: True)
+    reference, url = "FD Circular Letter No.03 of 2026", "https://www.sbp.org.pk/circulars/fd-3"
+    with db_factory() as db:
+        if stored:
+            db.add(Circular(id=scraper.circular_identity(reference, url), title="SOPs", url=url,
+                            reference=reference, date=stored))
+            db.commit()
+        circular = scraper.process_circular(
+            db, "SOPs", url, reference=reference, listing_date=listing, include_attachments=False)
+        assert circular.date == expected
+
+
+def _refresh_fixture(db_factory, monkeypatch, page):
+    """A circular holding a renamed annexure's old copy, whose page now reads `page`."""
+    from sbpeye.models import SemanticIndexSource
+
+    monkeypatch.setattr(main, "SessionLocal", db_factory)
+    for module in (main, scraper):
+        monkeypatch.setattr(module, "fetch_page_cached", lambda *a, **kw: page.encode())
+        monkeypatch.setattr(module, "extract_sbp_text", lambda raw: "Revised rates apply.")
+    monkeypatch.setattr(scraper, "_link_circular_to_laws", lambda *a, **kw: None)
+    monkeypatch.setattr(scraper, "embedding_backend", SimpleNamespace(
+        embed_documents=lambda chunks: [[1.0, 0.0] for _ in chunks]))
+
+    def download(circular_id, info, force=False):
+        if "dead" in info["url"]:
+            return None, False, "did not return a valid pdf file.", info["url"]
+        return scraper.PROJECT_ROOT / info["filename"], True, None, info["url"]
+
+    monkeypatch.setattr(scraper, "download_attachment", download)
+    monkeypatch.setattr(scraper, "extract_document_text",
+                        lambda path, kind: ("Current annexure wording.", "extracted", None))
+    reference, url = "FD Circular Letter No.03 of 2026", "https://www.sbp.org.pk/circulars/fd-3"
+    circular_id = scraper.circular_identity(reference, url)
+    with db_factory() as db:
+        db.add(Circular(id=circular_id, title="SOPs", url=url, reference=reference,
+                        date=datetime(2026, 3, 26), content_text="Rates apply."))
+        db.add(Attachment(id="old", circular_id=circular_id, filename="Annex_1.pdf",
+                          original_url="https://www.sbp.org.pk/assets/documents/circulars/Annex_1.pdf",
+                          local_path="old.pdf", file_type="pdf", extraction_status="extracted",
+                          content_text="Obsolete annexure wording.", is_vectorized=0))
+        db.commit()
+        assert scraper.vectorize_attachment(db, db.get(Attachment, "old"))
+        assert db.query(SemanticIndexSource).filter_by(source_id="old").count() == 1
+    return circular_id
+
+
+def _fts_hits(db, word):
+    return db.execute(text(
+        "SELECT circular_id FROM circulars_fts WHERE circulars_fts MATCH :w"), {"w": word}).all()
+
+
+def test_refresh_drops_an_annexure_sbp_no_longer_links(client, monkeypatch, isolated_vector_store):
+    from sbpeye.models import SemanticIndexSource
+
+    test_client, db_factory = client
+    circular_id = _refresh_fixture(
+        db_factory, monkeypatch, '<a href="/assets/documents/circulars/Annex.pdf">Annexure-A</a>')
+
+    assert test_client.post(f"/api/circulars/{circular_id}/refresh").status_code == 200
+
+    with db_factory() as db:
+        assert [row.filename for row in db.query(Attachment)] == ["Annex.pdf"]
+        assert not any(key.startswith("old__") for key in isolated_vector_store.records)
+        assert db.query(SemanticIndexSource).filter_by(source_id="old").count() == 0
+        assert not _fts_hits(db, "obsolete")
+        assert _fts_hits(db, "wording")
+
+
+@pytest.mark.parametrize("page", [
+    "<p>No annexures here.</p>",
+    '<a href="/assets/documents/circulars/dead.pdf">Annexure-A</a>',
+    # Still linked, under the other address SBP uses for the same file.
+    '<a href="/assets/documents/circulars/Annex.pdf">A</a><a href="/assets/document/Annex_1.pdf">B</a>',
+])
+def test_refresh_keeps_annexures_it_cannot_be_sure_about(client, monkeypatch, page):
+    test_client, db_factory = client
+    circular_id = _refresh_fixture(db_factory, monkeypatch, page)
+    assert test_client.post(f"/api/circulars/{circular_id}/refresh").status_code == 200
+    with db_factory() as db:
+        assert "Annex_1.pdf" in [row.filename for row in db.query(Attachment)]
+        assert _fts_hits(db, "obsolete")
+
+
+def test_only_the_refresh_button_removes_annexures(db_factory, monkeypatch):
+    circular_id = _refresh_fixture(
+        db_factory, monkeypatch, '<a href="/assets/documents/circulars/Annex.pdf">Annexure-A</a>')
+    with db_factory() as db:
+        row = db.get(Circular, circular_id)
+        scraper.process_circular(db, row.title, row.url, reference=row.reference, force_fetch=True)
+        assert {a.filename for a in db.query(Attachment)} == {"Annex.pdf", "Annex_1.pdf"}

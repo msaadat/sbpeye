@@ -150,9 +150,11 @@ from .models import (
 )
 from .scraper.circulars import (
     CIRCULARS_LISTING_URL_FIRST,
+    _extract_date,
     circular_identity,
     fetch_page,
     fetch_page_cached,
+    page_date,
     parse_circular_listing,
     process_circular,
     scrape_circulars,
@@ -165,7 +167,7 @@ from .search import backfill_fts, backfill_laws_fts
 from .sync_schedule import PAKISTAN_TIME, circular_sync_time, next_circular_sync
 
 
-def _lazy_index_circular(circular_id: str) -> None:
+def _lazy_index_circular(circular_id: str, *, prune_attachments: bool = False) -> None:
     db = SessionLocal()
     try:
         circular = db.query(Circular).filter(Circular.id == circular_id).first()
@@ -178,6 +180,7 @@ def _lazy_index_circular(circular_id: str) -> None:
             department=circular.department or "Discovered from link",
             reference=circular.reference or "",
             include_attachments=True,
+            prune_attachments=prune_attachments,
         )
     finally:
         db.close()
@@ -1448,7 +1451,7 @@ def open_circular_by_url(
             id=str(uuid.uuid5(uuid.NAMESPACE_URL, url)),
             title=_re.sub(r"\s+", " ", title)[:500],
             department="Discovered from link",
-            date=datetime.now(),
+            date=page_date(soup) or _extract_date(content_text) or datetime.now(),
             indexed_at=datetime.utcnow(),
             url=url,
             content_text=content_text,
@@ -1551,7 +1554,8 @@ def refresh_circular(
         return JSONResponse(
             {"error": str(exc), "original_url": circular.url}, status_code=502
         )
-    background_tasks.add_task(_lazy_index_circular, circular.id)
+    # The page was fetched just above, so what it links is what SBP publishes now.
+    background_tasks.add_task(_lazy_index_circular, circular.id, prune_attachments=True)
     return _circular_summary(circular)
 
 

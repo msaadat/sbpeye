@@ -4,6 +4,7 @@ Jobs use SyncStatus for their frozen selection and per-item outcomes. They run i
 the web process under the circular writer lock; no second Chroma process is used.
 """
 import json
+import logging
 import uuid
 import threading
 from collections import Counter, defaultdict
@@ -243,9 +244,21 @@ def perform(db, identity, action, features):
             raise RuntimeError("; ".join(result["error_details"]))
         return
     if action == "attachments":
-        from .scraper.circulars import process_attachment
+        from .scraper.circulars import fetch_page_cached, process_attachment
+        from .scraper.http import Cancelled
+        # The saved page may predate SBP renaming an annexure, and retrying its links
+        # can then only fail. Without a fresh page there is still the saved one to work
+        # from, but not to remove anything by.
         try:
-            fetch_attachments_for_circular(db, circular)
+            fetch_page_cached(circular.url, force=True)
+            fresh = True
+        except Cancelled:
+            raise
+        except Exception:
+            logging.warning("Using the saved page for %s: it could not be re-fetched", circular.url, exc_info=True)
+            fresh = False
+        try:
+            fetch_attachments_for_circular(db, circular, prune_attachments=fresh)
             db.expire(circular, ["attachments"])
             for attachment in circular.attachments:
                 if (not file_present(attachment.local_path) or

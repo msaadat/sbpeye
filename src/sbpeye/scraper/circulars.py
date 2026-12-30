@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
 from sqlalchemy.orm import Session
-from ..models import Attachment, Circular, CircularRelationship
+from ..models import Attachment, Circular, CircularRelationship, SemanticIndexSource
 from ..database import PROJECT_ROOT, collection, embedding_backend
 from ..env import CIRCULAR_FILES_DIR, HTML_CACHE_DIR
 from ..checklist import PAGE_MARKER_RE, prepare_index_chunks, prepare_reference_chunks
@@ -521,7 +521,9 @@ def fetch_attachments_for_circular(
     force_fetch: bool = False,
     force_download: bool = False,
     verbose: bool = False,
+    prune_attachments: bool = False,
 ) -> list[Attachment]:
+    """Fetch every annexure the page links. `prune_attachments`: see `process_circular`."""
     raw_html = fetch_page_cached(circular.url, force=force_fetch)
     soup = BeautifulSoup(raw_html, "html.parser")
     detected = detect_attachments(soup, circular.url)
@@ -540,6 +542,8 @@ def fetch_attachments_for_circular(
     ]
     circular.attachments_scanned_at = datetime.utcnow()
     db.commit()
+    if prune_attachments:
+        _prune_unlinked_attachments(db, circular, soup, detected)
     return processed
 
 
@@ -883,8 +887,13 @@ def process_circular(
     old_url: str | None = None,
     index_attachments: bool = True,
     outcome: dict | None = None,
+    prune_attachments: bool = False,
 ):
-    """Download and idempotently store a circular and its attachments."""
+    """Download and idempotently store a circular and its attachments.
+
+    `prune_attachments` also drops annexures the page no longer links. Only pass it for
+    a page fetched just now: against a stale cached copy it would undo SBP's own update.
+    """
     if verbose:
         print(f"  Fetching: {url}")
 
@@ -904,9 +913,13 @@ def process_circular(
     circular_date = None
     if listing_date:
         circular_date = _parse_listing_date(listing_date, year)
-
+        if circular_date is None:
+            print(f"  [WARN] Could not parse listing date: '{listing_date}' with year '{year}' for circular {url}")
     if circular_date is None:
-        print(f"  [WARN] Could not parse listing date: '{listing_date}' with year '{year}' for circular {url}")
+        circular_date = page_date(soup)
+    if circular_date is None and (existing is None or existing.date is None):
+        # Last resort, and never over a stored date: the first date in a circular's text
+        # is usually that of the older circular it refers to.
         circular_date = _extract_date(content_text)
         print(f"  [WARN] Alternate listing date: '{circular_date}'  for circular {url}")
 
@@ -956,6 +969,8 @@ def process_circular(
                 )
             circular.attachments_scanned_at = datetime.utcnow()
             db.commit()
+            if prune_attachments:
+                _prune_unlinked_attachments(db, circular, soup, detected)
     finally:
         if db.is_active:
             db.expire(circular, ["attachments"])
@@ -982,6 +997,42 @@ def process_circular(
     if indexed is False:
         raise RuntimeError("Circular saved, but body vector indexing failed")
     return circular
+
+
+def _prune_unlinked_attachments(
+    db: Session, circular: Circular, soup: BeautifulSoup, detected: list[dict]
+) -> int:
+    """Drop annexures the circular's page no longer links. The caller refreshes FTS.
+
+    SBP renames annexures, and the scrape only ever adds, so the old name stayed listed
+    beside the new one. Two guards keep a bad page from emptying a circular: at least one
+    annexure it does link must be held, and a row survives if any link on the page still
+    names its file, including links `detect_attachments` skips (Urdu copies). The file
+    itself stays on disk, since SBP may no longer have it.
+    """
+    detected_ids = {attachment_id(circular.id, info["url"]) for info in detected}
+    linked_names = {
+        unquote(Path(urlparse(anchor["href"].strip()).path).name).casefold()
+        for anchor in soup.find_all("a", href=True)
+    }
+    db.expire(circular, ["attachments"])
+    linked, stale = [], []
+    for row in circular.attachments:
+        keep = row.id in detected_ids or row.filename.casefold() in linked_names
+        (linked if keep else stale).append(row)
+    if not any(row.local_path and row.extraction_status != "error" for row in linked):
+        return 0
+
+    for row in stale:
+        logging.info("Removing annexure %s: no longer linked by %s", row.filename, circular.url)
+        with _CHROMA_WRITE_LOCK:
+            _delete_document_chunks(attachment_id_value=row.id)
+        db.query(SemanticIndexSource).filter_by(
+            source_kind="attachment", source_id=row.id
+        ).delete()
+        db.delete(row)
+    db.commit()
+    return len(stale)
 
 
 def _link_circular_to_laws(db: Session, circular: Circular, verbose: bool = False) -> None:
@@ -1335,6 +1386,12 @@ def reextract_circular_from_cache(
                 indexed += int(vectorize_attachment(db, attachment, verbose=verbose, refresh_fts=False))
 
     return {"changed": changed, "errors": errors, "indexed": indexed}
+
+
+def page_date(soup: BeautifulSoup) -> datetime | None:
+    """The issue date a circular's own page states, for callers with no listing row."""
+    element = soup.select_one(".pdf-date")
+    return _parse_listing_date(element.get_text(" ", strip=True)) if element else None
 
 
 def _extract_date(text: str) -> datetime | None:

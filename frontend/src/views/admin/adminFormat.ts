@@ -14,10 +14,51 @@ export function formatCount(value: number | null | undefined): string {
   return typeof value === 'number' ? value.toLocaleString() : ABSENT
 }
 
+/**
+ * A server timestamp as a Date. The server writes UTC without saying so, and a browser
+ * reads a bare `2026-01-01T04:00:00` as local time: five hours out in Pakistan.
+ */
+function parseServerTime(value: string): Date {
+  const hasZone = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(value)
+  return new Date(hasZone || !value.includes('T') ? value : `${value}Z`)
+}
+
 export function formatDate(value?: string | null): string {
   if (!value) return ABSENT
-  const parsed = new Date(value)
+  const parsed = parseServerTime(value)
   return Number.isNaN(parsed.getTime()) ? ABSENT : parsed.toLocaleString()
+}
+
+/** `today at 09:00`, `tomorrow at 09:00`, `28 Dec at 11:05`: when something was or will be. */
+export function formatWhen(value?: string | null): string {
+  if (!value) return ABSENT
+  const date = parseServerTime(value)
+  if (Number.isNaN(date.getTime())) return ABSENT
+  const midnight = (day: Date) => new Date(day.getFullYear(), day.getMonth(), day.getDate()).getTime()
+  const days = Math.round((midnight(date) - midnight(new Date())) / 86_400_000)
+  const named = { '-1': 'yesterday', '0': 'today', '1': 'tomorrow' }[String(days)]
+  const sameYear = date.getFullYear() === new Date().getFullYear()
+  const day = named ?? date.toLocaleDateString(undefined, {
+    day: 'numeric', month: 'short', year: sameYear ? undefined : 'numeric',
+  })
+  return `${day} at ${date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`
+}
+
+/** A calendar date with no time in it, such as a circular's own. Never shifted by zone. */
+export function formatDay(value?: string | null): string {
+  if (!value) return ABSENT
+  const [year, month, day] = value.slice(0, 10).split('-').map(Number)
+  const date = new Date(year, month - 1, day)
+  return Number.isNaN(date.getTime()) ? ABSENT
+    : date.toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })
+}
+
+export function plural(count: number, noun: string, many = `${noun}s`): string {
+  return `${count.toLocaleString()} ${count === 1 ? noun : many}`
+}
+
+export function capitalize(value: string): string {
+  return value ? value[0].toUpperCase() + value.slice(1) : value
 }
 
 export function formatBytes(value: number | null | undefined): string {
@@ -67,63 +108,3 @@ export function humanize(value: string): string {
   return spaced ? spaced[0].toUpperCase() + spaced.slice(1) : value
 }
 
-/**
- * A tone name for a run, source, or reachability status.
- *
- * The vocabulary is shared across four tabs and three backends (`SyncStatus.status`,
- * `AIGenerationJob.status`, `SemanticIndexSource.status` and the verdicts from
- * `sbp_reachability`), which overlap but are not identical — hence one mapping rather
- * than a ternary per table cell.
- *
- * The reachability verdicts are here rather than local to the Sync tab because falling
- * through to `neutral` is not a harmless default for them: it renders `blocked` and
- * `reachable` as the same grey dot, on the one control that decides whether pressing
- * Start can do anything.
- */
-export function statusTone(status: string): 'ok' | 'warn' | 'error' | 'busy' | 'neutral' {
-  switch (status) {
-    case 'success':
-    case 'succeeded':
-    case 'indexed':
-    case 'reachable':
-    // The maintenance assessment's vocabulary for "this stage is done": a keyword or
-    // vector entry is `recorded`, a body or attachment set is `ready`, a generated
-    // feature is `completed`. Without these the workbench rendered a healthy corpus as
-    // a wall of grey dots, which is the one thing the chip exists to prevent.
-    case 'recorded':
-    case 'ready':
-    case 'completed':
-    case 'present':
-    case 'resolved':
-    case 'matched':
-      return 'ok'
-    case 'failed':
-    case 'index_error':
-    case 'extraction_error':
-    case 'extraction_failed':
-    case 'missing_file':
-    case 'blocked':
-    case 'no-outbound-http':
-      return 'error'
-    case 'stale':
-    case 'empty':
-    case 'unsupported':
-    case 'completed_with_gaps':
-    case 'intermittent':
-    case 'intermittent-client-dependent':
-    case 'missing':
-    case 'unscanned':
-    case 'needs_files':
-    case 'limited':
-    case 'pending':
-    case 'drifted':
-    case 'ambiguous':
-    case 'unlisted_local':
-      return 'warn'
-    case 'running':
-    case 'queued':
-      return 'busy'
-    default:
-      return 'neutral'
-  }
-}

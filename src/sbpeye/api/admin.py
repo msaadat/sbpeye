@@ -7,14 +7,13 @@ is searchable and what has run is exactly the thing you want from wherever you a
 
 **Every route in this module is read-only.** No route writes to the corpus, the vector
 store or the ledger — `/index/audit` runs the reconciler with `write=False` precisely so
-that looking at the index cannot change it. Anything that repairs, re-indexes or
-generates stays on the CLI for now.
+that looking at the index cannot change it. Repairs and
+analysis are jobs, started by a POST in `main.py`.
 
 That is a contract, not a description of what happens to be here. The deployment *can*
 now write the corpus — it reaches SBP again (deployment plan 2.1) and the admin console
-grew a Sync tab — but those writes stayed on `/circulars/sync` and `/ecodata/refresh` in
-`main.py`, where they already held the process-wide lock and already wrote their
-`SyncStatus` rows. The console calls across to them. Nothing was relaxed here, so a
+starts downloads and repairs — but those writes are in `main.py`, which holds the
+process-wide lock and writes their `SyncStatus` rows. The console calls across to them. Nothing was relaxed here, so a
 reader can still take the paragraph above at its word.
 
 Sessions are corpus sessions throughout (invariant 3.1): every table read here —
@@ -30,16 +29,18 @@ import os
 import threading
 from datetime import datetime
 from pathlib import Path
+from typing import Literal
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import JSONResponse
 from sqlalchemy import func, or_, text
 from sqlalchemy.orm import Session
 
+from .. import admin_console
 from .. import database as database_module
 from .. import version as app_version
 from ..auth_routes import require_admin
-from ..database import get_db
+from ..database import get_app_db, get_db
 from ..env import (
     CIRCULAR_FILES_DIR,
     DATA_ROOT,
@@ -49,7 +50,7 @@ from ..env import (
 from ..inventory.fingerprint import CHUNKER_VERSION, embedding_fingerprint
 from ..llm_debug import debug_allowed
 from ..sbp_reachability import ARMS, TARGETS, run_probe
-from ..sync_schedule import circular_sync_time
+from ..sync_schedule import load_schedule
 from ..models import (
     AIGenerationJob,
     Attachment,
@@ -718,7 +719,7 @@ def running_version() -> dict:
 
 
 @router.get("/environment")
-def environment(db: Session = Depends(get_db)) -> dict:
+def environment(db: Session = Depends(get_db), app_db: Session = Depends(get_app_db)) -> dict:
     """Where this deployment keeps its data, and what it is able to do.
 
     The capability flags exist because the same build behaves differently in two places:
@@ -727,7 +728,7 @@ def environment(db: Session = Depends(get_db)) -> dict:
     something is unavailable instead of offering a control that always fails.
     """
     chunk_total, store_state = _vector_store_state()
-    sync_time = circular_sync_time()
+    sync_time = load_schedule(app_db).at
     return {
         "generated_at": datetime.utcnow().isoformat(),
         "data_root": str(DATA_ROOT),
@@ -807,6 +808,57 @@ def sbp_reachability(
         _REACHABILITY_LOCK.release()
 
 
+# ------------------------------------------------------------------------- console
+#
+# The four console screens. `admin_console` does the counting; nothing here writes.
+
+
+@router.get("/summary")
+def console_summary(db: Session = Depends(get_db), app_db: Session = Depends(get_app_db)) -> dict:
+    """Home: what is new on SBP, what is wrong with the collection, and the schedule."""
+    # The remote check and its cache live with the sync in `main`, which imports this module.
+    from ..main import _new_on_sbp
+
+    return {**admin_console.summary(db, app_db), "sbp": _new_on_sbp(db)}
+
+
+@router.get("/circulars")
+def console_circulars(show: Literal["all", "attachments", "search", "body", "no_summary"] = "all",
+                      q: str = Query("", max_length=200), department: str = Query("", max_length=200),
+                      page: int = Query(1, ge=1), per_page: int = Query(25, ge=1, le=100),
+                      db: Session = Depends(get_db)) -> dict:
+    return admin_console.circular_list(db, show=show, q=q, department=department, page=page, per_page=per_page)
+
+
+@router.get("/activity")
+def console_activity(limit: int = Query(25, ge=1, le=200), db: Session = Depends(get_db)) -> dict:
+    return admin_console.activity(db, limit)
+
+
+@router.get("/activity/running")
+def console_running(db: Session = Depends(get_db)) -> dict:
+    """The job in progress. Small, because the console asks for it every few seconds."""
+    return {"job": admin_console.running(db)}
+
+
+@router.get("/activity/{job_id}/failures")
+def console_failures(job_id: str, db: Session = Depends(get_db)) -> dict:
+    failures = admin_console.activity_failures(db, job_id)
+    if failures is None:
+        raise HTTPException(404, "Unknown job")
+    return {"items": failures}
+
+
+@router.get("/failed-downloads")
+def console_failed_downloads(db: Session = Depends(get_db)) -> dict:
+    return {"items": admin_console.failed_downloads(db)}
+
+
+@router.get("/schedule")
+def console_schedule(app_db: Session = Depends(get_app_db)) -> dict:
+    return admin_console.schedule_payload(app_db)
+
+
 # Mirror reads never crawl, recover jobs, or change queue eligibility.
 @router.get("/maintenance/documents")
 def maintenance_documents(source_job_id: str | None = None, verify: bool = False,
@@ -842,8 +894,6 @@ def maintenance_job(job_id: str, db: Session = Depends(get_db)):
     return payload(row)
 
 
-from typing import Literal
-from fastapi import HTTPException
 from fastapi.responses import Response
 from .. import mirror_reads
 from ..mirror_models import MirrorAudit, MirrorAuditItem, MirrorGap, MirrorAttempt

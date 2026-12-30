@@ -4,7 +4,7 @@ How to move the `files/` tree between a checkout and the data volume on the Cont
 
 Most of it never needs to be moved. SBP is reachable from the deployment
 (`DEPLOYMENT_PLAN.md` §2.1), so `circulars` and `cache` are cheaper for the app to fetch itself
-from the admin console's Sync tab (§2.8). Copy files by hand for:
+from the admin console's Home page (§2.8). Copy files by hand for:
 
 - **`files/laws`, always.** The archive cannot be re-fetched: SBP replaces law PDFs in place and
   keeps no history, and two superseded editions exist nowhere else (invariant 3.7).

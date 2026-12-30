@@ -1315,7 +1315,7 @@ onBeforeUnmount(() => {
               <RouterLink
                 v-if="isAdmin"
                 class="sbp-ghost-button"
-                :to="{ path: '/admin/documents/library', query: { document_id: detail.id } }"
+                :to="{ path: '/admin/content/laws', query: { document_id: detail.id } }"
               >
                 Add its text
               </RouterLink>

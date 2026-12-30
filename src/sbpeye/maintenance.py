@@ -75,9 +75,9 @@ def console_path(path):
     # downloads and detail handlers can populate caches or schedule index writes.
     return (path == "/api/circulars/mirror/identity" or path.startswith("/api/circulars/mirror/identity/")
             or path in {"/healthz", "/login", "/api/auth/login", "/api/auth/logout", "/api/auth/me", "/admin"}
-            # The identity-migration panel lives on the Ingest section, which is where an
-            # operator has to be able to land while the migration holds everything else.
-            or path == "/admin/ingest" or path.startswith("/admin/ingest/")
+            # The console's own pages: static HTML that reads nothing. The identity-migration
+            # panel is in Settings, and the other sections say where to find it.
+            or path.startswith("/admin/")
             or path.startswith(("/spa/assets/", "/static/", "/assets/")))
 
 

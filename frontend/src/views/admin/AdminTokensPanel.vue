@@ -7,7 +7,6 @@
 import { computed, onMounted, ref } from 'vue'
 import { useToast } from 'primevue/usetoast'
 import Button from 'primevue/button'
-import Card from 'primevue/card'
 import Column from 'primevue/column'
 import DataTable from 'primevue/datatable'
 import InputText from 'primevue/inputtext'
@@ -127,14 +126,11 @@ onMounted(load)
 </script>
 
 <template>
-  <Card class="glass-panel">
-    <template #title>API tokens (MCP)</template>
-    <template #content>
-      <p class="field-hint">
-        Another project's agent reads the corpus through the MCP server at
+  <div class="panel">
+      <p class="adm-note">
+        Lets another program read the collection through the MCP server at
         <code>{{ mcpUrl }}</code>, sending <code>Authorization: Bearer &lt;token&gt;</code>. A token
-        acts as its user but reaches only the MCP server and the original files it links to —
-        never settings, sync or this console. Every call is logged below.
+        can only read, and every call is logged below.
       </p>
       <Message v-if="loadError" severity="error" :closable="false">{{ loadError }}</Message>
 
@@ -168,7 +164,7 @@ onMounted(load)
         <Button type="submit" label="Issue token" icon="pi pi-key" :loading="creating" :disabled="!newName" />
       </form>
 
-      <DataTable :value="visibleTokens" :loading="loading" size="small" class="facet-table">
+      <DataTable :value="visibleTokens" :loading="loading" size="small">
         <Column field="name" header="Name" />
         <Column header="Token">
           <template #body="{ data }"><code>{{ data.prefix }}…</code></template>
@@ -200,13 +196,9 @@ onMounted(load)
       <label class="show-revoked">
         <input v-model="showRevoked" type="checkbox" /> Show revoked tokens
       </label>
-    </template>
-  </Card>
 
-  <Card class="glass-panel">
-    <template #title>Recent MCP calls</template>
-    <template #content>
-      <DataTable :value="calls" :loading="loading" size="small" class="facet-table">
+    <h3>Recent calls</h3>
+      <DataTable :value="calls" :loading="loading" size="small">
         <Column header="When">
           <template #body="{ data }">{{ formatDate(data.created_at) }}</template>
         </Column>
@@ -231,11 +223,21 @@ onMounted(load)
         <template #empty>No MCP calls yet.</template>
       </DataTable>
       <Button text size="small" icon="pi pi-refresh" label="Refresh" :loading="loading" @click="load" />
-    </template>
-  </Card>
+  </div>
 </template>
 
 <style scoped>
+.panel {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1rem;
+}
+
+h3 {
+  margin: 0.5rem 0 0;
+  font-size: var(--sbp-fs-body);
+}
+
 .add-token-form {
   display: flex;
   flex-wrap: wrap;

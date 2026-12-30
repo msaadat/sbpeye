@@ -1,55 +1,68 @@
-# Admin maintenance console
+# The admin console
 
-The circular maintenance workflow is available at `/admin`: Overview, Mirror,
-Documents, AI analysis, Search index, and Jobs. Existing corpus statistics (including
-laws), index diagnostics, sync/EcoData controls, and full run history retain their
-original routes. Users and deployment settings remain separate administration tools.
+`/admin` has four sections. Only one corpus job can run at a time, so the running one is shown
+above all of them, with its progress and a Cancel button.
 
-## Recovering attachments after a mirror batch
+| Section | What it is for |
+|---|---|
+| Home | New circulars on SBP, what needs attention, the last few jobs |
+| Content | Every circular and law, with what is wrong with each, and repairs for a selection |
+| Activity | Every job that ran, its result, why items failed, and Retry |
+| Settings | Schedule, AI provider, users, API tokens. Diagnostics are under Advanced |
 
-Open the completed batch's **Audit this batch and fetch missing attachments** link,
-or select that job in Documents → Source batch. This uses saved circular IDs across
-departments and years. Choose **Fetch and index missing attachments**, preview the
-selection, and start. A scan discovers links, retries known missing/error files,
-refreshes keyword search, and indexes extracted attachments. A previously scanned
-circular with no attachments is complete; one never scanned is not.
+## New circulars
 
-Unsupported formats and files yielding no text are visible limitations, not endlessly
-retryable work. Missing body text has its own recovery action. Re-fetching files cannot
-recover an upstream file that SBP no longer provides.
+**Check for new** reads SBP's newest page. **Download** fetches what is new, plus anything the
+last full check found missing and anything that failed before. **Full check** compares SBP's
+whole list with what is held; it downloads nothing. The count on Home joins the two sources by
+identity, so a circular known to both is counted once.
 
-## Analysis and indexing
+The daily download is set in Settings → Schedule. A saved value replaces
+`SBPEYE_CIRCULAR_SYNC_TIME`, and takes effect without a restart.
 
-AI feature counts open eligible-document lists. Generation accepts existing legacy
-values as complete, as the existing generation service does. A valid empty result is
-complete. Features are explicit, and jobs execute feature-first across the selection;
-relationships precede consolidation. Consolidation eligibility belongs to existing
-chain bases, with oversized chains blocked. Run another assessment after relationships
-create new chains. Generation timestamps do not prove freshness after source changes;
-source-versioned AI invalidation is not implemented by this console.
+## Repairs
 
-Recorded index status compares the ledger's text hash, embedding fingerprint, and
-chunker version to current text/configuration. **Verify search indexes** additionally
-compares FTS content and vector chunk IDs/passages with expected contents. Verification
-does not write the ledger. It does not validate numeric embedding quality. Repairs use
-stored text, touch affected sources, and verify their result. Configuration-wide vector
-mismatch blocks targeted repairs: use the existing controlled rebuild procedure.
+Home counts and Content filters use the same rule (`FILTERS` in `admin_console.py`), so a count
+always matches the list behind it.
 
-## Batch contract
+- **No text**: fetches the circular's page again.
+- **Missing attachments**: scans the page for links, fetches missing and failed files, and
+  indexes them. An annexure the page no longer links is removed from the list; its file stays on
+  disk. A circular that was scanned and has no attachments is complete; one never scanned is not.
+- **Outdated search entries**: rebuilds entries from stored text. If the index was built with
+  another embedding model, targeted repairs are refused and `sbpeye reindex` is needed.
+- **Fix problems** (Content) runs whichever of these each selected circular needs.
 
-Read endpoints are `/api/admin/maintenance/documents` and `/jobs[/id]`. Writes are
-explicit POSTs at `/api/circulars/maintenance/jobs` and `/jobs/{id}/cancel` in `main.py`.
-Every route requires admin access. Admin GET routes remain read-only.
+Unsupported formats, and files with no readable text, are not offered as repairs: trying again
+would not help. Neither can a repair recover a file SBP no longer publishes.
 
-The server rechecks eligibility, freezes IDs in `SyncStatus.selection`, and persists
-per-item outcomes in `progress`. AI items additionally name the feature. Batch size
-groups progress; the selected list is finite even for “process all”. A single worker
-runs inside the application under its circular writer lock and maintenance gate.
-Request spacing is shared by attachment requests. Closing the browser does not cancel
-work. Cancel finishes the active item; retry selects unfinished/failed IDs and rechecks
-eligibility. Restart marks unfinished jobs interrupted and preserves completed items.
+Whether search entries exist comes from the ledger: text hash, embedding fingerprint and chunker
+version against the current ones, and the ledger's total against the store's. Settings →
+Advanced → Search index compares every entry and changes nothing.
 
-The new workbenches operate on circulars and their attachments. Law-specific batch
-maintenance, automatic end-to-end scheduled pipelines, explicit AI regeneration with
-source fingerprints, and a UI for global vector rebuilds remain outside this delivery.
-Existing law operations and diagnostics remain available through their existing paths.
+## AI analysis
+
+Started from Home (newest 50, newest 500, or all that need it) or from a selection in Content.
+Only missing or failed analyses are generated; existing results are kept, including results that
+are empty but valid. Links between circulars run before merged requirements, which depend on them.
+An analysis is not marked out of date when its circular's text changes.
+
+## Jobs
+
+`POST /api/circulars/maintenance/jobs` takes `ids`, or `newest` and lets the server choose. The
+server rechecks what each circular needs, freezes the ids in `SyncStatus.selection`, and saves
+each outcome in `progress`. A worker thread inside the web process does the work under the
+corpus lock, so closing the browser stops nothing. Cancel finishes the current item, and the job
+is recorded as cancelled rather than failed. Retry takes the unfinished and failed ids and
+rechecks them. A restart marks running jobs as interrupted and keeps what they had finished.
+
+Batch size, request spacing and stop-after-failures are still accepted by the API and have no
+control on screen. The same is true of skipping a circular that can never be downloaded
+(the `/api/circulars/mirror` routes).
+
+## Old circular IDs
+
+Some databases hold circulars saved under an older kind of ID, and no circular job can start
+while they do. Home says so. Settings → Advanced → Old circular IDs backs them up and removes
+them; a full check and a download then bring back fresh copies. The rest of SBPEye is paused
+meanwhile, apart from the console's own pages and sign-in.

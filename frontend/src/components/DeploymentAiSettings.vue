@@ -377,9 +377,8 @@ onMounted(() => {
   <section class="deployment-ai">
     <div class="deployment-header">
       <p class="heading-note">
-        The credentials admin-triggered work runs on — summaries, tags, checklists and law
-        generation, all of which write the shared corpus. Nobody's chat uses these; each
-        account brings its own key for that, under Settings.
+        Used for summaries, tags, checklists and law analysis. Chat uses each person’s own
+        provider, from their own Settings.
       </p>
       <div class="button-row">
         <Button

@@ -47,7 +47,10 @@ SBPEye/
 │   ├── ai.py                       # AI client module (LM Studio, OpenAI, Google Gemini); CorpusTools base class
 │   ├── corpus_tools.py             # Provider-free corpus reads for MCP: CorpusSession, analysis, relationships, files
 │   ├── mcp_server.py               # MCP server mounted at /mcp (read-only tools, audit, rate limits)
-│   ├── sync_schedule.py            # When the daily circular sync runs (Pakistan time)
+│   ├── sync_schedule.py            # When the daily circular sync runs (Pakistan time), saved or from env
+│   ├── admin_console.py            # What the admin console shows: counts, lists and activity (reads only)
+│   ├── admin_maintenance.py        # Per-circular repair and AI batches, and what each circular needs
+│   ├── laws_jobs.py                # Laws sync as a job, shared by the CLI and the console
 │   ├── api_tokens.py               # Bearer tokens for /mcp and the file routes it links to
 │   ├── api/
 │   │   ├── __init__.py
@@ -319,16 +322,25 @@ sbpeye dry-run --dept bprd --year 2025  # Preview what would be scraped
 ### Admin console (`api/admin.py`)
 
 Admin-gated at the router, and **read-only by design** — every route in this module is a GET
-that changes nothing, and that is a contract rather than a description. The deployment *can*
-now write the corpus (`DEPLOYMENT_PLAN.md` §2.1), and the console's Sync tab drives it, but the
-writes stayed on `/api/circulars/sync` and `/api/ecodata/refresh` in `main.py` where they
-already hold the process-wide lock and write their own `SyncStatus` rows. Nothing here syncs;
-re-indexing and generation remain CLI commands. The UI is `/admin`, whose tabs are child routes
-(`/admin/corpus`, `/admin/index`, `/admin/sync`, `/admin/runs`, `/admin/users`,
-`/admin/deployment`) served by the `/admin/{path:path}` SPA fallback.
+that changes nothing, and that is a contract rather than a description. What the console can
+start is posted to `main.py`, where the process-wide lock and the `SyncStatus` rows are.
+
+The UI is `/admin`, four sections as child routes: **Home** (`/admin/home`: new on SBP, what
+needs attention, recent activity), **Content** (`/admin/content` and `/admin/content/laws`),
+**Activity** (`/admin/activity`) and **Settings** (`/admin/settings?open=<section>`, with the
+diagnostics folded under Advanced). Every earlier console path redirects
+(`OLD_ADMIN_PATHS` in `router/index.ts`). One corpus job runs at a time, so the running one is
+shown above all four, from `useAdminJobs.ts`. How it works: `docs/ADMIN_MAINTENANCE.md`.
 
 | Method | Path | Description |
 |--------|------|-------------|
+| GET | `/api/admin/summary` | Home: circulars needing each repair, missing AI analyses, what is new on SBP, the schedule, and why jobs are blocked if they are |
+| GET | `/api/admin/circulars` | One page of circulars with their problems. Query: `show` (all/attachments/search/body/no_summary), `q`, `department`, `page`, `per_page` |
+| GET | `/api/admin/activity` | Every job from both corpora, one row each, with its result in words. Query: `limit` |
+| GET | `/api/admin/activity/running` | The job running now, or null. Cheap; the console polls it |
+| GET | `/api/admin/activity/{job_id}/failures` | Which items failed in a job, and why |
+| GET | `/api/admin/failed-downloads` | Circulars SBP lists that could not be fetched |
+| GET | `/api/admin/schedule` | The daily download's time, whether it runs AI analysis, and the next run |
 | GET | `/api/admin/corpus` | Corpus composition and AI coverage — what `sbpeye stats` and `laws status` print, structured |
 | GET | `/api/admin/index` | Index health as *recorded* by the ledger, plus FTS sizes and embedding-fingerprint drift |
 | GET | `/api/admin/index/audit` | Live `reconcile(write=False)` against the vector store — a measurement, never a repair |
@@ -337,6 +349,19 @@ re-indexing and generation remain CLI commands. The UI is `/admin`, whose tabs a
 | GET | `/api/admin/environment` | Data root, database and file-tree sizes, and capability flags (docling, vector store, tracing) |
 | GET | `/api/admin/users` | User management (in `auth_routes.py`; shares the prefix) |
 | GET | `/api/admin/mcp/calls` | Recent MCP tool calls from the audit log. Query: `limit`, `token_id` |
+
+The writes behind the console's buttons (admin only, in `main.py`):
+
+| Method | Path | Description |
+|--------|------|-------------|
+| POST | `/api/circulars/sync` | Download new circulars. `include_gaps: true` also fetches what the last full check found missing |
+| POST | `/api/circulars/sync/check` | Look at SBP's newest page now |
+| POST | `/api/circulars/sync/schedule` | Save the daily download. Body `{time_of_day: "HH:MM"\|"off", run_ai}` |
+| POST | `/api/circulars/mirror/audit` | Full check: compare SBP's whole list with what is held. Downloads nothing |
+| POST | `/api/circulars/maintenance/jobs` | Repair or analyse. Body `{action, ids}` or `{action, newest}` (0 for all that need it); actions `repair`, `body`, `attachments`, `index`, `ai` |
+| POST | `/api/circulars/maintenance/jobs/{id}/retry` | Run a job's failures again |
+| POST | `/api/circulars/jobs/{id}/cancel` | Stop any running job after its current item |
+| POST | `/api/laws/sync` | Check SBP's laws listing for new editions |
 
 ## Running the Project
 
@@ -385,28 +410,33 @@ cd frontend && npm run typecheck  # TypeScript type checking
 - PDF links automatically get preview buttons injected by the SPA
 - Navigational content from SBP pages is stripped via `clean_sbp_html()` helper in main.py
 - AI config: Settings DB takes priority over env vars. Env vars: `AI_PROVIDER`, `AI_BASE_URL`, `AI_API_KEY`, `AI_MODEL`, `AI_CHAT_MODEL`
-- Circular scraping runs from the CLI (`sbpeye circulars sync`), from the sidebar button or the
-  admin console's Sync tab, which post to `/api/circulars/sync` in `main.py`, and **daily at
-  09:00 Pakistan time** from `_circular_schedule_loop` in the web process. The schedule is the
-  sidebar button's job (attachments and indexing, no LLM): both go through
-  `_launch_circular_sync`, and a scheduled run is marked `"trigger": "schedule"` in its
-  parameters. `SBPEYE_CIRCULAR_SYNC_TIME` takes another `HH:MM` or `off` (`sync_schedule.py`).
+- Circular scraping runs from the CLI (`sbpeye circulars sync`), from the sidebar button, from
+  Admin → Home, and **daily at 09:00 Pakistan time** from `_circular_schedule_loop` in the web
+  process. All but the CLI go through `/api/circulars/sync` or `_launch_circular_sync`; a scheduled
+  run is marked `"trigger": "schedule"` in its parameters. Admin → Settings → Schedule changes the
+  time, turns it off, or adds AI analysis of the new circulars; that is stored in the app
+  settings and re-read at each poll, so it needs no restart. `SBPEYE_CIRCULAR_SYNC_TIME`
+  (`HH:MM` or `off`) applies only until something has been saved (`sync_schedule.py`).
   If another corpus job is running it retries every 10 minutes; a day missed while the server
   was down is not made up. Pinned by `tests/test_circular_schedule.py`
+- A row in the semantic index ledger is a claim, not proof: the database can be restored without
+  its Chroma directory. `admin_maintenance.assess` compares the ledger's total with the store's
+  and, when the store holds less, reads which sources are really there. Pinned by
+  `tests/test_admin_console.py`
 - Circular sync indexes extracted attachments by default alongside circular bodies. Already
   vectorized attachments are skipped; the full pipeline's explicit `--no-attachment-vectorize`
   opt-out is preserved.
-- The per-circular refresh (`POST /api/circulars/{id}/refresh`) and the Workbench's Attachments
-  batch re-fetch the circular's page, retry failed annexures, and are the **only** paths that remove
+- The per-circular refresh (`POST /api/circulars/{id}/refresh`) and the console's attachment
+  repairs re-fetch the circular's page, retry failed annexures, and are the **only** paths that remove
   annexures the page no longer links (`_prune_unlinked_attachments`; the file stays on disk, and
   nothing is removed against a saved page). The refresh has no listing row, so the date comes
   from the page's own `.pdf-date` (`page_date`), then the stored date; the first date in the text is
   usually a cited circular's and is used only when there is no other
-- AI batch operations can run via CLI or the admin Sync tab's `llm_features` checkboxes.
-  Sync generates only selected missing analyses for successfully fetched circulars, through
-  `circular_ai.run_sync_generation` and durable generation jobs; all checkboxes default off.
+- AI batch operations run from the CLI or Admin → Home and Content ("Run AI analysis").
+  A sync given `llm_features` generates only selected missing analyses for successfully fetched circulars, through
+  `circular_ai.run_sync_generation` and durable generation jobs; none are selected by default.
   Relationships run before chain consolidation. Results and failures are stored in DB.
-- `api/admin.py` **reports** and writes nothing. Reading corpus or index state must never mutate either — the audit route calls `reconcile(write=False)` for exactly that reason, and `tests/test_admin_status.py` asserts it. A new admin route that writes belongs behind a POST and an explicit operator action, not on a page that reloads; the sync controls live in `main.py` and the console calls across to them, which is what keeps this module's guarantee literally true
+- `api/admin.py` **reports** and writes nothing. Reading corpus or index state must never mutate either — the audit route calls `reconcile(write=False)` for exactly that reason, and `tests/test_admin_status.py` asserts it. A new admin route that writes belongs behind a POST and an explicit operator action, not on a page that reloads; the job controls live in `main.py` and the console calls across to them, which is what keeps this module's guarantee literally true
 - A route handler that touches the database is a plain **`def`**, never `async def`. FastAPI runs `async def` *on the event loop* and `def` in a threadpool, and this application's ORM is synchronous — so `async def` around a query does not make it concurrent, it stops every other request in the process until the query returns. Measured through this app: five concurrent 300 ms requests took 1.50 s and served 1 other request as `async def`, against 0.30 s and 39 as `def`. `async def` is right only when the body genuinely `await`s (`/api/chat/stream`, anything reading `await request.json()`). This was the default for all 34 routes in the initial commit and took until P6 to undo; `tests/test_route_concurrency.py` now fails the build rather than letting it drift back. Middleware cannot drop its `async`, so blocking work there goes through `run_in_threadpool` — see `require_authentication`
 - The databases run in **WAL** (`database.py`), so `sbpeye.db` alone is not the whole database — recent commits sit in `sbpeye.db-wal` until checkpointed. Anything that *copies* the corpus (the volume upload, `scripts/sync_volume.py`, `git add sbpeye.db`) must checkpoint first; `checkpoint_sqlite()` runs on clean shutdown, a killed process leaves the sidecar full
 
@@ -435,4 +465,4 @@ point of display and leave the stored value alone.
    `_attachment_candidates` (`scraper/circulars.py`) applies the same rules at download, then
    tries `archive.sbp.org.pk` for pre-redesign paths. `detect_attachments` still returns the link
    as published, because attachment ids are derived from it. Rows that failed are retried from
-   Admin → Workbench → Attachments.
+   Admin → Home (missing attachments).

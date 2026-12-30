@@ -1,5 +1,33 @@
-import { createRouter, createWebHistory } from 'vue-router'
+import { createRouter, createWebHistory, type LocationQuery } from 'vue-router'
 import { trackNavigation } from '@/lib/navigation'
+
+const setting = (open: string) => ({ path: '/admin/settings', query: { open } })
+const OLD_ADMIN_PATHS: Record<string, { path: string; query?: Record<string, string> }> = {
+  overview: { path: '/admin/home' },
+  ingest: { path: '/admin/home' },
+  'ingest/audit': { path: '/admin/home' },
+  'ingest/gaps': { path: '/admin/home' },
+  'ingest/backfill': { path: '/admin/home' },
+  'ingest/source': setting('connection'),
+  mirror: { path: '/admin/home' },
+  sync: { path: '/admin/home' },
+  documents: { path: '/admin/content' },
+  'documents/workbench': { path: '/admin/content' },
+  'documents/corpus': { path: '/admin/content' },
+  'documents/library': { path: '/admin/content/laws' },
+  corpus: { path: '/admin/content' },
+  analysis: { path: '/admin/content', query: { show: 'no_summary' } },
+  'search-index': { path: '/admin/content', query: { show: 'search' } },
+  jobs: { path: '/admin/activity' },
+  runs: { path: '/admin/activity' },
+  system: { path: '/admin/settings' },
+  'system/search-index': setting('search'),
+  index: setting('search'),
+  'system/storage': setting('storage'),
+  deployment: setting('storage'),
+  'system/users': setting('users'),
+  users: setting('users'),
+}
 
 const router = createRouter({
   history: createWebHistory('/'),
@@ -75,82 +103,19 @@ const router = createRouter({
       path: '/admin',
       component: () => import('@/views/AdminView.vue'),
       children: [
-        { path: '', redirect: '/admin/overview' },
-        { path: 'overview', name: 'admin-overview', component: () => import('@/views/admin/AdminOverviewTab.vue') },
+        { path: '', redirect: '/admin/home' },
+        { path: 'home', name: 'admin-home', component: () => import('@/views/admin/AdminHomeTab.vue') },
+        // One component for both kinds, so the counts on its two chips survive the switch.
+        { path: 'content', name: 'admin-content', component: () => import('@/views/admin/AdminContentTab.vue') },
+        { path: 'content/laws', name: 'admin-laws', component: () => import('@/views/admin/AdminContentTab.vue') },
+        { path: 'activity', name: 'admin-activity', component: () => import('@/views/admin/AdminActivityTab.vue') },
+        { path: 'settings', name: 'admin-settings', component: () => import('@/views/admin/AdminSettingsTab.vue') },
 
-        // Ingest — everything between SBP's listing and a row in our database.
-        { path: 'ingest', redirect: '/admin/ingest/audit' },
-        // Three views over the same audit/queue/backfill state, so one component holds
-        // it and reads the last path segment to decide which third to show. Splitting it
-        // three ways would mean three copies of the 2-second poll and the job it follows.
-        ...['audit', 'gaps', 'backfill'].map(view => ({
-          path: `ingest/${view}`, component: () => import('@/views/admin/AdminMirrorTab.vue'),
+        // Where the earlier consoles kept these. People have them bookmarked.
+        ...Object.entries(OLD_ADMIN_PATHS).map(([path, to]) => ({
+          path, redirect: (from: { query: LocationQuery }) => ({ ...to, query: { ...from.query, ...to.query } }),
         })),
-        { path: 'ingest/source', name: 'admin-ingest-source', component: () => import('@/views/admin/AdminSyncTab.vue') },
-
-        // Documents — what we hold, measured and repaired.
-        { path: 'documents', redirect: to => ({ path: '/admin/documents/workbench', query: to.query }) },
-        {
-          path: 'documents/workbench',
-          name: 'admin-workbench',
-          component: () => import('@/views/admin/AdminWorkbenchTab.vue'),
-        },
-        {
-          path: 'documents/corpus',
-          name: 'admin-corpus',
-          component: () => import('@/views/admin/AdminCorpusTab.vue'),
-        },
-        // Admin-uploaded laws (docs/LAWS_UPLOADS_PLAN.md). The plan named this
-        // `/admin/library` when the console was a flat row of tabs; under Documents is
-        // where it belongs now that the console is sectioned, beside the other two views
-        // of what the corpus holds.
-        {
-          path: 'documents/library',
-          name: 'admin-library',
-          component: () => import('@/views/admin/AdminLibraryTab.vue'),
-        },
-
-        { path: 'jobs', name: 'admin-jobs', component: () => import('@/views/admin/AdminJobsTab.vue') },
-
-        // System — the machine rather than the corpus.
-        { path: 'system', redirect: '/admin/system/search-index' },
-        {
-          path: 'system/search-index',
-          name: 'admin-index',
-          component: () => import('@/views/admin/AdminIndexTab.vue'),
-        },
-        {
-          path: 'system/storage',
-          name: 'admin-deployment',
-          component: () => import('@/views/admin/AdminDeploymentTab.vue'),
-        },
-        {
-          path: 'system/users',
-          name: 'admin-users',
-          component: () => import('@/views/admin/AdminUsersTab.vue'),
-        },
-
-        //
-        // The pre-consolidation paths. Operators send each other links to these — a
-        // batch's follow-up link carried `?source_job_id=`, and the mirror tab was
-        // bookmarked — so they redirect rather than 404. The three that became one
-        // workbench carry their old identity through as `scope`.
-        //
-        { path: 'mirror', redirect: '/admin/ingest/audit' },
-        { path: 'sync', redirect: '/admin/ingest/source' },
-        {
-          path: 'analysis',
-          redirect: to => ({ path: '/admin/documents/workbench', query: { ...to.query, scope: 'ai' } }),
-        },
-        {
-          path: 'search-index',
-          redirect: to => ({ path: '/admin/documents/workbench', query: { ...to.query, scope: 'index' } }),
-        },
-        { path: 'corpus', redirect: '/admin/documents/corpus' },
-        { path: 'index', redirect: '/admin/system/search-index' },
-        { path: 'runs', redirect: '/admin/jobs' },
-        { path: 'users', redirect: '/admin/system/users' },
-        { path: 'deployment', redirect: '/admin/system/storage' },
+        { path: ':rest(.*)*', redirect: '/admin/home' },
       ],
     },
     {

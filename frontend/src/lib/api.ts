@@ -72,39 +72,6 @@ export const identityAction = (action: string, body: unknown = {}) => requestJso
   method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
 })
 
-export interface MirrorDescriptor { title?: string; reference?: string; url?: string; department?: string; year?: string }
-export interface MirrorAudit {
-  id: string; status: string; started_at: string | null; error: string | null; error_code: string | null;
-  raw_total: number; distinct_total: number; local_total: number;
-  counts: Record<string, number>; coverage: Record<string, Record<string, number>>;
-  diagnostics: Array<{ page: number; yield?: number; error?: string }>;
-}
-export interface MirrorGap {
-  id: string; status: string; descriptor: MirrorDescriptor; eligible: boolean;
-  eligibility_reason: string; attempts: number; last_error: string | null;
-  variants: MirrorDescriptor[]; year: number | null;
-}
-export interface MirrorFinding {
-  item_key: string; bucket: string; descriptor: MirrorDescriptor; variants: MirrorDescriptor[];
-  evidence: { diagnostics: string[]; candidate_ids?: string[]; metadata_conflict?: boolean };
-}
-export interface MirrorJob {
-  job_id: string; status: string; error: string | null; error_count: number;
-  progress: Record<string, number | string | boolean>; parameters: Record<string, unknown>;
-}
-export interface MirrorOverview {
-  audit: MirrorAudit | null; latest_complete_audit: MirrorAudit | null;
-  active_job: MirrorJob | null; queue_counts: Record<string, number>;
-}
-export interface MirrorPage<T> { items: T[]; total: number; page: number; per_page: number }
-export interface MirrorAttempt { id: string; outcome: string; descriptor: { descriptor?: MirrorDescriptor }; error: string | null; stages: Record<string, string> }
-export const getMirrorOverview = () => requestJson<MirrorOverview>('/admin/mirror')
-export const getMirrorGaps = (query: string) => requestJson<MirrorPage<MirrorGap>>(`/admin/mirror/gaps?${query}`)
-export const getMirrorFindings = (id: string, query: string) => requestJson<MirrorPage<MirrorFinding>>(`/admin/mirror/audits/${encodeURIComponent(id)}/items?${query}`)
-export const getMirrorJob = (id: string) => requestJson<MirrorJob>(`/admin/mirror/jobs/${encodeURIComponent(id)}`)
-export const getMirrorAttempts = (id: string, page = 1) => requestJson<MirrorPage<MirrorAttempt>>(`/admin/mirror/jobs/${encodeURIComponent(id)}/attempts?page=${page}`)
-export const mirrorAction = <T>(path: string, body: unknown = {}) => requestJson<T>(`/circulars/mirror/${path}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
-
 export interface ApiErrorPayload {
   error?: string
   message?: string
@@ -200,6 +167,8 @@ export interface CircularSyncRequest {
   include_attachments?: boolean
   workers?: number
   full_listing?: boolean
+  /** Also fetch what the last full check found missing. */
+  include_gaps?: boolean
   llm_features?: CircularSyncFeature[]
 }
 
@@ -1013,84 +982,140 @@ export async function listMcpCalls(limit = 50): Promise<McpToolCall[]> {
 
 /* ------------------------------------------------------------------ admin console
  *
- * Operator status, and the two corpus writes the console can trigger.
+ * The admin console: Home, Content, Activity and Settings.
  *
- * Everything under `/admin/*` is still a GET that changes nothing — that module is
- * read-only by design, down to `/index/audit` running its reconciler with `write=False`.
- * The writes live where they always have, on `/circulars/sync` and `/ecodata/refresh` in
- * `main.py`, and the console calls across to them rather than moving them: they already
- * hold the process-wide sync lock and already write the `SyncStatus` rows the Runs tab
- * reads, and a second import path for a module-level `threading.Lock` is two locks.
- *
- * Re-indexing and corpus-wide AI generation stay on the CLI.
+ * Everything under `/admin/*` is a GET that changes nothing. What the console can start —
+ * downloads, repairs, analysis, the laws check, the schedule — is posted to the corpus
+ * routes in `main.py`, which hold the one-job-at-a-time lock.
  */
 
-/** A `{label, count}` row from a group-by, ordered largest first. */
-export interface AdminFacet {
-  label: string
+/** What a circular can need. The server uses one rule for the count and for the list. */
+export type AdminProblem = 'attachments' | 'search' | 'body' | 'no_summary'
+
+export interface AdminSchedule {
+  /** `HH:MM` in Pakistan time, or `off`. */
+  time_of_day: string
+  run_ai: boolean
+  next_run: string | null
+}
+
+export interface AdminSummary {
+  circulars: number
+  laws: number
+  problems: Record<AdminProblem, number>
+  search_state: 'outdated' | 'empty' | 'different_model'
+  /** Why no circular job can start, when none can. */
+  blocked: string | null
+  ai_missing: Record<CircularSyncFeature, number>
+  last_full_check: string | null
+  failed_downloads: number
+  schedule: AdminSchedule
+  sbp: AdminNewOnSbp
+}
+
+export interface AdminNewOnSbp {
+  state: 'checking' | 'error' | 'ok'
+  checked_at: string | null
+  error: string | null
   count: number
+  /** The whole newest page was new, so there are more behind it than `count`. */
+  more: boolean
 }
 
-/** How much of the corpus carries one AI-generated output. `total` can be 0. */
-export interface AdminCoverage {
-  feature: string
-  generated: number
+export interface AdminCircularRow {
+  id: string
+  reference: string | null
+  title: string
+  department: string | null
+  date: string | null
+  url: string | null
+  problems: Array<Exclude<AdminProblem, 'no_summary'>>
+  files: Array<{ filename: string | null; state: string; error: string | null }>
+  attachments: string
+  ai: Record<CircularSyncFeature, string>
+  ai_done: number
+  ai_total: number
+}
+
+export interface AdminCircularPage {
+  items: AdminCircularRow[]
   total: number
+  page: number
+  per_page: number
+  counts: Record<AdminProblem | 'all', number>
+  departments: string[]
 }
 
-export interface AdminCorpusStatus {
-  generated_at: string
-  circulars: {
-    total: number
-    by_status: Record<string, number>
-    by_department: AdminFacet[]
-    by_year: AdminFacet[]
-    earliest_date?: string | null
-    latest_date?: string | null
-    latest?: {
-      id: string
-      reference?: string | null
-      title: string
-      department?: string | null
-      date?: string | null
-    } | null
-    indexed_today: number
-    /** Circulars touched by any analysis feature — not the same as fully analysed. */
-    analysed: number
-    coverage: AdminCoverage[]
-  }
-  attachments: {
-    total: number
-    by_extraction_status: Record<string, number>
-    by_file_type: AdminFacet[]
-    vectorized: number
-    with_text: number
-    with_error: number
-  }
-  laws: {
-    documents: number
-    containers: number
-    parts: number
-    versions: number
-    current_versions: number
-    not_yet_in_force: number
-    circular_backed: number
-    external: number
-    external_held: number
-    delisted: number
-    stubs: number
-    vectorized_versions: number
-    /** Editions in force carrying any analysis feature. */
-    analysed: number
-    by_doc_type: AdminFacet[]
-    by_extraction_status: Record<string, number>
-    circular_links: number
-    coverage: AdminCoverage[]
-  }
-  relationships: { total: number; resolved: number; by_type: Record<string, number> }
-  entities: { total: number; by_subject_kind: Record<string, number> }
-  consolidations: { total: number; stale: number }
+export interface AdminJob {
+  id: string
+  title: string
+  by: string
+  status: string
+  result: string
+  started_at: string | null
+  completed_at: string | null
+  error: string | null
+  failed: number
+  progress: { done: number; total: number } | null
+  can_cancel: boolean
+  /** Asked to stop and finishing its current item. Only on the running job. */
+  cancelling?: boolean
+  /** How to run the failures again: the same job, or another download. */
+  retry: 'job' | 'download' | null
 }
+
+export interface AdminJobFailure {
+  id: string | null
+  label: string | null
+  feature: string | null
+  error: string | null
+}
+
+export interface AdminFailedDownload {
+  id: string
+  reference: string | null
+  title: string | null
+  url: string | null
+  attempts: number
+  error: string | null
+}
+
+export interface MaintenanceRequest {
+  action: 'attachments' | 'ai' | 'index' | 'body' | 'repair'
+  ids?: string[]
+  /** Instead of ids: the newest circulars that need it, 0 for all of them. */
+  newest?: number
+  features?: CircularSyncFeature[]
+}
+
+function postJson<T>(path: string, body: unknown = {}): Promise<T> {
+  return requestJson<T>(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  })
+}
+
+export const getAdminSummary = () => requestJson<AdminSummary>('/admin/summary')
+export const getAdminCirculars = (query: {
+  show?: string; q?: string; department?: string; page?: number; per_page?: number
+}) => requestJson<AdminCircularPage>(`/admin/circulars${toQueryString(query)}`)
+export const getAdminActivity = (limit = 25) =>
+  requestJson<{ items: AdminJob[]; more: boolean }>(`/admin/activity${toQueryString({ limit })}`)
+export const getRunningJob = async () => (await requestJson<{ job: AdminJob | null }>('/admin/activity/running')).job
+export const getJobFailures = async (id: string) =>
+  (await requestJson<{ items: AdminJobFailure[] }>(`/admin/activity/${encodeURIComponent(id)}/failures`)).items
+export const getFailedDownloads = async () =>
+  (await requestJson<{ items: AdminFailedDownload[] }>('/admin/failed-downloads')).items
+export const getAdminSchedule = () => requestJson<AdminSchedule>('/admin/schedule')
+export const saveAdminSchedule = (time_of_day: string, run_ai: boolean) =>
+  postJson<AdminSchedule>('/circulars/sync/schedule', { time_of_day, run_ai })
+export const checkForNewCirculars = () => postJson<AdminNewOnSbp>('/circulars/sync/check')
+export const startFullCheck = () => postJson<unknown>('/circulars/mirror/audit')
+export const startMaintenance = (request: MaintenanceRequest) => postJson<unknown>('/circulars/maintenance/jobs', request)
+export const retryJob = (id: string) => postJson<unknown>(`/circulars/maintenance/jobs/${encodeURIComponent(id)}/retry`)
+export const cancelJob = (id: string) => postJson<unknown>(`/circulars/jobs/${encodeURIComponent(id)}/cancel`)
+export const startLawsSync = () => postJson<unknown>('/laws/sync')
 
 export interface AdminIndexStatus {
   generated_at: string
@@ -1133,44 +1158,6 @@ export interface AdminIndexAudit {
   chunker_version: string
 }
 
-export interface AdminSyncRun {
-  id: number
-  job_id?: string | null
-  kind: string
-  status: string
-  started_at?: string | null
-  completed_at?: string | null
-  duration_seconds?: number | null
-  processed_count?: number | null
-  skipped_count?: number | null
-  error_count?: number | null
-  parameters?: string | null
-  error?: string | null
-}
-
-export interface AdminAiJob {
-  id: string
-  target_kind: string
-  target_id?: string | null
-  target_label?: string | null
-  feature: string
-  status: string
-  result_status?: string | null
-  progress_completed: number
-  progress_total: number
-  created_at?: string | null
-  started_at?: string | null
-  completed_at?: string | null
-  error?: string | null
-}
-
-export interface AdminRunHistory {
-  generated_at: string
-  mirror_audits: MirrorAudit[]
-  sync_runs: AdminSyncRun[]
-  ai_jobs: AdminAiJob[]
-}
-
 export interface AdminFileTree {
   name: string
   path: string
@@ -1198,10 +1185,6 @@ export interface AdminEnvironment {
   embedding: { provider: string; model: string; fingerprint: string; chunker_version: string }
 }
 
-export async function getAdminCorpusStatus(): Promise<AdminCorpusStatus> {
-  return requestJson<AdminCorpusStatus>('/admin/corpus')
-}
-
 export async function getAdminIndexStatus(): Promise<AdminIndexStatus> {
   return requestJson<AdminIndexStatus>('/admin/index')
 }
@@ -1209,10 +1192,6 @@ export async function getAdminIndexStatus(): Promise<AdminIndexStatus> {
 /** Walks the whole vector store; slow by nature, and writes nothing. */
 export async function runAdminIndexAudit(): Promise<AdminIndexAudit> {
   return requestJson<AdminIndexAudit>('/admin/index/audit')
-}
-
-export async function getAdminRunHistory(limit = 25): Promise<AdminRunHistory> {
-  return requestJson<AdminRunHistory>(`/admin/runs${toQueryString({ limit })}`)
 }
 
 export interface AdminVersion {
@@ -1232,10 +1211,6 @@ export async function getAdminEnvironment(): Promise<AdminEnvironment> {
 
 export async function getAppStatus(): Promise<AppStatus> {
   return requestJson<AppStatus>('/app/status')
-}
-
-export async function getCircularSyncStatus(): Promise<CircularSyncStatus> {
-  return requestJson<CircularSyncStatus>('/circulars/sync/status')
 }
 
 export async function startCircularSync(payload: CircularSyncRequest): Promise<CircularSyncStatus> {
@@ -2198,10 +2173,6 @@ export async function uploadLaw(
   lawTypesCache.clear()
   mostCitedLawsCache.clear()
   return result
-}
-
-export async function getLawUploads(): Promise<LawUploadRow[]> {
-  return requestJson<LawUploadRow[]>('/laws/uploads')
 }
 
 export async function withdrawLaw(id: string): Promise<LawDetail> {

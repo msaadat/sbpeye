@@ -217,7 +217,7 @@ def test_sync_worker_generates_only_for_this_runs_processed_ids(db_factory, monk
         assert "llm_features" not in options
         return {"processed": 1, "skipped": 4, "errors": 0, "circular_ids": ["new"]}
 
-    def generate(ids, selected):
+    def generate(ids, selected, step):
         calls.append((ids, selected))
         return {"completed": 0, "skipped": 0, "errors": 1, "error_details": ["Model unavailable"]}
 

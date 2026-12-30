@@ -1301,6 +1301,7 @@ def sync_laws(
     verbose: bool = False,
     skip_subpages: bool = False,
     skip_indexing: bool = False,
+    step=None,
 ) -> dict:
     """Sync the laws & regulations listing into `reg_documents`.
 
@@ -1308,6 +1309,10 @@ def sync_laws(
     (recursively, since a part can be a container itself) and summarised by a manifest
     version. Circular-typed rows stay stubs until phase 4, and external rows are
     metadata-only by design.
+
+    `step(done, total)` is called before each row; returning False ends the pass there.
+    What was captured is still settled and indexed, but nothing is delisted, since the
+    rows after the stop were never seen.
     """
     import time
 
@@ -1363,6 +1368,9 @@ def sync_laws(
     }
 
     for index, row in enumerate(rows, start=1):
+        if step and step(index - 1, len(rows)) is False:
+            full_pass = False
+            break
         document = upsert_document(db, row, now)
         if document.id not in seen_ids:
             seen_ids.add(document.id)

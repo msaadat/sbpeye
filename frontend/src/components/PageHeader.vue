@@ -4,13 +4,13 @@
  * Admin and Debug. The eyebrow repeats the navigation label, the title says what the page
  * holds, and actions on the page as a whole go in the default slot.
  */
-defineProps<{ eyebrow: string; title: string; description?: string }>()
+defineProps<{ eyebrow?: string; title: string; description?: string }>()
 </script>
 
 <template>
   <header class="page-header">
     <div class="page-header-text">
-      <p class="page-eyebrow">{{ eyebrow }}</p>
+      <p v-if="eyebrow" class="page-eyebrow">{{ eyebrow }}</p>
       <h1>{{ title }}</h1>
       <p v-if="description" class="page-description">{{ description }}</p>
     </div>

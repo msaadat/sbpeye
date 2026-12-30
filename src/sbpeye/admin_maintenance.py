@@ -7,11 +7,12 @@ import json
 import logging
 import uuid
 import threading
+import time
 from collections import Counter, defaultdict
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import text
 from sqlalchemy.orm import selectinload
 
@@ -32,12 +33,22 @@ def cancel_job(identity):
 
 class BatchRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    action: Literal["attachments", "ai", "index", "body"]
-    ids: list[str] = Field(min_length=1, max_length=10000)
+    # "repair" does whichever of body, attachments and index each circular needs.
+    action: Literal["attachments", "ai", "index", "body", "repair"]
+    # Name the documents, or leave `ids` empty and give `newest`: the server then takes
+    # that many of the newest circulars the action applies to, and 0 takes all of them.
+    ids: list[str] = Field(default_factory=list, max_length=10000)
+    newest: int | None = Field(default=None, ge=0, le=100000)
     features: list[Literal["summary", "tags", "checklist", "relationships", "entities", "consolidation"]] = Field(default_factory=list)
     size: int = Field(default=50, ge=1, le=500)
     delay: float = Field(default=0.5, ge=0, le=10)
     source_job_id: str | None = None
+
+    @model_validator(mode="after")
+    def names_a_selection(self):
+        if bool(self.ids) == (self.newest is not None):
+            raise ValueError("Give either ids or newest")
+        return self
 
 
 def ai_done(circular, feature):
@@ -96,6 +107,25 @@ def chain_states(db):
     return states
 
 
+def _held_sources(collection, records):
+    """Which sources really have entries, or None when the ledger can be believed.
+
+    The ledger outlives the store it describes: restore a database without its Chroma
+    directory and every row still reads "indexed", including after the first repair has put
+    two circulars back. Comparing totals is cheap, so the ids are read only when the store
+    holds fewer entries than the ledger claims.
+    """
+    claimed = sum(record.indexed_chunks or 0 for record in records if record.status == "indexed")
+    total = collection.count()
+    if total >= claimed:
+        return None
+    held = set()
+    for offset in range(0, total, 20_000):
+        page = collection.get(limit=20_000, offset=offset, include=[])
+        held.update(key.rsplit("__chunk_", 1)[0] for key in page["ids"])
+    return held
+
+
 def assess(db, source_job_id=None, ids=None, verify=False):
     from .database import embedding_config, collection
     from .inventory.fingerprint import content_hash, embedding_fingerprint, CHUNKER_VERSION
@@ -115,6 +145,7 @@ def assess(db, source_job_id=None, ids=None, verify=False):
     ledger = {r.source_id: r for r in db.query(SemanticIndexSource).all()}
     fp = embedding_fingerprint(embedding_config)
     incompatible = any(r.embedding_fingerprint and r.embedding_fingerprint != fp for r in ledger.values())
+    held = None if verify else _held_sources(collection, ledger.values())
     stored = None
     if verify:
         stored = {}
@@ -161,6 +192,8 @@ def assess(db, source_job_id=None, ids=None, verify=False):
                 elif (record.content_hash != content_hash(body) or record.chunker_version != CHUNKER_VERSION
                       or record.embedding_fingerprint != fp):
                     state = "stale"
+                elif held is not None and identity not in held:
+                    state = "missing"
                 elif stored is not None:
                     from .scraper.circulars import circular_document, attachment_document
                     document = (circular_document(c) if identity == c.id else
@@ -175,6 +208,7 @@ def assess(db, source_job_id=None, ids=None, verify=False):
             keyword = "verified" if fts[c.id] == _fts_row(c) else "stale"
         result.append({"id": c.id, "reference": c.reference, "title": c.title,
                        "department": c.department, "year": c.date.year if c.date else None,
+                       "date": c.date.date().isoformat() if c.date else None, "url": c.url,
                        "body": "ready" if (c.content_text or "").strip() else "missing",
                        "attachments": attachments, "files": details, "ai": ai,
                        "keyword": keyword, "vectors": vectors,
@@ -182,7 +216,12 @@ def assess(db, source_job_id=None, ids=None, verify=False):
     return result
 
 
+REPAIRS = ("body", "attachments", "index")
+
+
 def eligible(row, action, features=()):
+    if action == "repair":
+        return any(eligible(row, step) for step in REPAIRS)
     if action == "body":
         return row["body"] == "missing"
     if action == "attachments":
@@ -198,10 +237,15 @@ def create_job(db, request):
     preflight(db)
     if request.action == "ai" and not request.features:
         raise ValueError("Select at least one AI feature")
-    if db.query(AIGenerationJob.id).filter(AIGenerationJob.circular_id.in_(request.ids),
+    ids = request.ids
+    if request.newest is not None:
+        # Assessed without `verify`, which is what the console's counts are made from.
+        ids = [r["id"] for r in assess(db) if eligible(r, request.action, request.features)]
+        ids = ids[:request.newest] if request.newest else ids
+    if db.query(AIGenerationJob.id).filter(AIGenerationJob.circular_id.in_(ids),
             AIGenerationJob.status.in_(["queued", "running"])).first():
         raise ValueError("Analysis is already running for a selected circular. Wait for it to finish.")
-    rows = assess(db, ids=request.ids, verify=request.action == "index")
+    rows = assess(db, ids=ids, verify=request.action == "index")
     if request.action != "ai" and any(r["index_blocked"] for r in rows):
         raise ValueError("Embedding configuration differs from the stored index. Resolve it before work that writes vectors.")
     selected = [r["id"] for r in rows if eligible(r, request.action, request.features)]
@@ -231,6 +275,12 @@ def perform(db, identity, action, features):
     circular = db.get(Circular, identity)
     if circular is None:
         raise ValueError("Circular no longer present")
+    if action == "repair":
+        # In this order: text and files that arrive are what the index is then checked against.
+        for step in REPAIRS:
+            if eligible(assess(db, ids=[identity])[0], step):
+                perform(db, identity, step, features)
+        return
     if action == "body":
         from .scraper.circulars import process_circular
         process_circular(db, title=circular.title, url=circular.url,
@@ -301,6 +351,21 @@ def run_job(identity, factory):
         items = json.loads(job.progress)["items"]
         job.status = "running"
         db.commit()
+    # Outcomes are rewritten as one document, so a batch of thousands saves about once a
+    # second rather than twice per item. A crash loses at most that second of bookkeeping,
+    # and what was finished in it is skipped as already done when the batch is retried.
+    last_save = 0.0
+
+    def save(batch):
+        nonlocal last_save
+        if time.monotonic() - last_save < 1:
+            return
+        with factory() as db:
+            job = db.query(SyncStatus).filter_by(job_id=identity).one()
+            job.progress = dumps({"items": items, "batch": batch, "cancel_requested": cancel.is_set()})
+            db.commit()
+        last_save = time.monotonic()
+
     pacer = RequestPacer(options["delay"])
     with _events_lock:
         cancel = _cancel_events.setdefault(identity, threading.Event())
@@ -309,27 +374,23 @@ def run_job(identity, factory):
             with factory() as db:
                 job = db.query(SyncStatus).filter_by(job_id=identity).one()
                 if cancel.is_set() or json.loads(job.progress).get("cancel_requested"):
+                    cancel.set()
                     break
-                item["status"] = "running"
-                job.progress = dumps({"items": items, "batch": offset // options["size"] + 1})
-                db.commit()
+            item["status"] = "running"
+            save(offset // options["size"] + 1)
             try:
                 with factory() as db, http_job(pacer):
                     perform(db, item["id"], options["action"], [item["feature"]] if item.get("feature") else options["features"])
                 item["status"] = "completed"
             except Exception as exc:
                 item["status"], item["error"] = "failed", str(exc)
-            with factory() as db:
-                job = db.query(SyncStatus).filter_by(job_id=identity).one()
-                progress = json.loads(job.progress)
-                job.progress = dumps({**progress, "items": items, "cancel_requested": cancel.is_set()})
-                db.commit()
     finally:
         with factory() as db:
             job = db.query(SyncStatus).filter_by(job_id=identity).one()
             progress = json.loads(job.progress)
             counts = Counter(i["status"] for i in items)
-            job.status = "success" if counts["completed"] == len(items) else "failed"
+            job.status = ("success" if counts["completed"] == len(items) else
+                          "cancelled" if cancel.is_set() else "failed")
             job.completed_at = now()
             job.processed_count, job.error_count = counts["completed"], counts["failed"]
             job.progress = dumps({**progress, "items": items, "counts": dict(counts), "cancel_requested": cancel.is_set()})

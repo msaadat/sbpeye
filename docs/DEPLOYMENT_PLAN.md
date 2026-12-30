@@ -228,7 +228,7 @@ re-upload `sbpeye.db`, `chroma_db/` (§2.4) and whatever new cache and attachmen
 produced (§2.5). Re-upload was a routine operation, and the admin console could report but
 never write.
 
-**Sync now runs on the deployment**, from the admin console's Sync tab (§2.8). Uploading is the
+**Sync now runs on the deployment**, from the admin console's Home page (§2.8). Uploading is the
 fallback, not the path. The one tree that keeps the old model is `files/laws`: it is an archive
 nothing may re-fetch (invariant 3.7), so it is copied to the server by hand
 (§2.5) and only ever that way.

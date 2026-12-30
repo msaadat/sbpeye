@@ -375,6 +375,7 @@ Where the code diverged from the plan, and why.
   top-level rows, not 19 (`Banking Companies Ordinance 1962` and `Deposit Protection
   Corporation Act 2016`), and the Ordinance carries **315** name-matched circular
   backlinks, not 314. The design is unaffected — both are still the motivating case.
+- *(Since moved to `/admin/content/laws`; the old address redirects.)*
 - **The Library tab lives at `/admin/documents/library`, not `/admin/library`.** The plan
   said "seventh tab" when the console was a flat row of them; it is now sectioned, and
   Library belongs under Documents beside Workbench and Corpus statistics.

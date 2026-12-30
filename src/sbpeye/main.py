@@ -39,7 +39,7 @@ from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from . import laws_upload, migration_console
+from . import admin_console, laws_jobs, laws_upload, migration_console
 from .ai import AIClient as AIClient, MissingUserAIConfig, get_ai_client_for_user
 from .api.admin import router as admin_router
 from .api.chat import (
@@ -115,6 +115,7 @@ from .database import (
     SessionLocal,
     checkpoint_sqlite,
     engine,
+    get_app_db,
     get_db,
     has_vector_store_data,
 )
@@ -164,7 +165,15 @@ from .scraper.ecodata_index import scrape_ecodata_index
 from .scraper.news import scrape_sbp_news
 from .scraper.pdf_summarizer import is_summarizable, summarize_pdf
 from .search import backfill_fts, backfill_laws_fts
-from .sync_schedule import PAKISTAN_TIME, circular_sync_time, next_circular_sync
+from .scraper.http import Cancelled
+from .sync_schedule import (
+    PAKISTAN_TIME,
+    Schedule,
+    load_schedule,
+    next_circular_sync,
+    parse_time,
+    save_schedule,
+)
 
 
 def _lazy_index_circular(circular_id: str, *, prune_attachments: bool = False) -> None:
@@ -212,7 +221,7 @@ def fail_interrupted_sync_jobs() -> None:
     the admin console started displaying run history and made them visible.
 
     The one case this could mislabel is a CLI laws sync in flight on the same corpus
-    while the server boots. It self-corrects: `_run_laws_sync` writes the terminal status
+    while the server boots. It self-corrects: `run_laws_sync` writes the terminal status
     from its own session when it finishes, and that UPDATE lands after this one.
     """
     db = SessionLocal()
@@ -380,7 +389,8 @@ async def http_exception_as_error(request: Request, exc: StarletteHTTPException)
         # A non-string detail is structured data — FastAPI's validation errors are the
         # usual case. It is kept intact under its own key rather than stringified, with
         # a readable sentence alongside for the client that only knows how to show one.
-        else {"error": "The request could not be completed.", "detail": detail}
+        else {"error": (detail.get("message") if isinstance(detail, dict) else None)
+              or "The request could not be completed.", "detail": detail}
     )
     return JSONResponse(payload, status_code=exc.status_code, headers=exc.headers)
 
@@ -563,6 +573,11 @@ def _remote_circular_availability_payload(db: Session) -> dict:
     newest = missing[0] if missing else None
 
     return {
+        # Underscored keys stay in the cache: the console unions these with the gap
+        # queue, so a circular known both ways is counted once.
+        "_missing_ids": [item["id"] for item in missing],
+        # A page with nothing we hold means there is more behind it.
+        "_more": bool(listing_rows) and len(missing) == len(listing_rows),
         "remote_check_status": "new_available" if missing else "fresh",
         "remote_checked_at": checked_at.isoformat(),
         "remote_new_count": len(missing),
@@ -637,6 +652,26 @@ def _remote_circular_check_status() -> dict:
         "remote_new_count": None,
         "remote_newest": None,
         "remote_error": None,
+    }
+
+
+def _new_on_sbp(db: Session) -> dict:
+    """What pressing Download would fetch: the newest listing page plus known gaps."""
+    remote = _remote_circular_check_status()
+    with _REMOTE_CIRCULAR_CHECK_LOCK:
+        cache = dict(_REMOTE_CIRCULAR_CHECK_CACHE or {})
+    known = {identity for (identity,) in mirror_jobs.open_gaps(db).with_entities(MirrorGap.id)}
+    skipped = {identity for (identity,) in db.query(MirrorGap.id).filter_by(status="skipped")}
+    listed = set(cache.get("_missing_ids", [])) - skipped
+    if listed:
+        # The check is cached, and circulars may have been stored since.
+        listed -= {identity for (identity,) in db.query(Circular.id).filter(Circular.id.in_(listed))}
+    return {
+        "state": {"checking": "checking", "error": "error"}.get(remote["remote_check_status"], "ok"),
+        "checked_at": remote["remote_checked_at"],
+        "error": remote["remote_error"],
+        "count": len(listed | known),
+        "more": bool(cache.get("_more") and listed),
     }
 
 
@@ -749,12 +784,14 @@ def _sync_options_from_payload(data: dict) -> dict:
         "workers": workers,
         "delay": delay,
         "full_listing": bool(data.get("full_listing", False)),
+        "include_gaps": bool(data.get("include_gaps", False)),
         "llm_features": [feature for feature in SYNC_GENERATION_FEATURES if feature in llm_features],
     }
 
 
 def _run_circular_sync(job_id: str, options: dict) -> None:
     db = SessionLocal()
+    cancel = mirror_jobs.cancel_event(job_id)
     try:
         job = db.query(SyncStatus).filter(SyncStatus.job_id == job_id).first()
         if not job:
@@ -768,12 +805,21 @@ def _run_circular_sync(job_id: str, options: dict) -> None:
         result = scrape_circulars(db, run_id=job_id, **scrape_options) or {}
         # End the scraper session's read transaction before generation opens its own.
         db.rollback()
-        generation = run_sync_generation(result.get("circular_ids", []), llm_features) if llm_features else None
+
+        def step(done: int, total: int) -> bool:
+            if done == 0 or time.monotonic() - reported[0] >= 1:
+                mirror_jobs.report_progress(job_id, SessionLocal, stage="ai", done=done, total=total)
+                reported[0] = time.monotonic()
+            return not cancel.is_set()
+
+        reported = [0.0]
+        generation = (run_sync_generation(result.get("circular_ids", []), llm_features, step)
+                      if llm_features and not cancel.is_set() else None)
 
         job = db.query(SyncStatus).filter(SyncStatus.job_id == job_id).first()
         if not job:
             return
-        job.status = "success"
+        job.status = "cancelled" if cancel.is_set() else "success"
         job.completed_at = datetime.utcnow()
         job.last_sync_date = job.completed_at
         job.error = (
@@ -793,13 +839,15 @@ def _run_circular_sync(job_id: str, options: dict) -> None:
         db.rollback()
         job = db.query(SyncStatus).filter(SyncStatus.job_id == job_id).first()
         if job:
-            job.status = "failed"
+            cancelled = isinstance(exc, Cancelled)
+            job.status = "cancelled" if cancelled else "failed"
             job.completed_at = datetime.utcnow()
-            job.error = str(exc)
+            job.error = None if cancelled else str(exc)
             db.commit()
         _clear_remote_circular_check_cache()
     finally:
         db.close()
+        mirror_jobs.release(job_id)
         _CIRCULAR_SYNC_LOCK.release()
 
 
@@ -866,33 +914,46 @@ _circular_schedule_stop = threading.Event()
 
 
 def _start_scheduled_circular_sync() -> bool:
-    """Start the day's sync with the sidebar button's options: everything but the LLM.
+    """Start the day's sync with the sidebar button's options.
 
-    Returns whether it started; `False` means maintenance or another corpus job is in the
+    The LLM runs only when an administrator has switched it on for the schedule. Returns whether it started; `False` means maintenance or another corpus job is in the
     way and it is worth trying again shortly.
     """
     with maintenance.background() as allowed:
         if not allowed:
             return False
+        features = list(SYNC_GENERATION_FEATURES) if _saved_schedule().run_ai else []
         with SessionLocal() as db:
             try:
-                _launch_circular_sync(db, _sync_options_from_payload({}), trigger="schedule")
+                _launch_circular_sync(
+                    db, _sync_options_from_payload({"llm_features": features}), trigger="schedule")
             except CircularSyncBusy:
                 return False
     return True
 
 
+def _saved_schedule() -> Schedule:
+    with AppSessionLocal() as app_db:
+        return load_schedule(app_db)
+
+
 def _circular_schedule_loop() -> None:
     """The daily circular sync. A day missed while the server was down is not made up:
-    the next run is incremental and picks up whatever was published meanwhile."""
-    at = circular_sync_time()
-    if at is None:
-        logging.info("Scheduled circular sync is disabled.")
-        return
+    the next run is incremental and picks up whatever was published meanwhile.
 
-    due = next_circular_sync(at)
+    The time is re-read on every look at the clock, so a change made in the console takes
+    effect without a restart; a new time counts from now, never retroactively."""
+    at = _saved_schedule().at
+    due = next_circular_sync(at) if at else None
     while not _circular_schedule_stop.wait(CIRCULAR_SCHEDULE_POLL_SECONDS):
-        if datetime.now(PAKISTAN_TIME) < due:
+        try:
+            configured = _saved_schedule().at
+        except Exception:
+            logging.exception("Could not read the sync schedule; keeping the last one")
+            configured = at
+        if configured != at:
+            at, due = configured, next_circular_sync(configured) if configured else None
+        if due is None or datetime.now(PAKISTAN_TIME) < due:
             continue
         try:
             while not _start_scheduled_circular_sync():
@@ -1247,6 +1308,24 @@ def start_circular_sync(data: dict | None = Body(default=None), db: Session = De
     )
 
 
+@app.post("/api/circulars/sync/check", dependencies=[Depends(require_admin)])
+def check_for_new_circulars(db: Session = Depends(get_db)):
+    """Look at SBP's newest listing page again now, instead of when the cache expires."""
+    _clear_remote_circular_check_cache()
+    return _new_on_sbp(db)
+
+
+@app.post("/api/circulars/sync/schedule", dependencies=[Depends(require_admin)])
+def update_sync_schedule(time_of_day: str = Body(...), run_ai: bool = Body(...),
+                         app_db: Session = Depends(get_app_db)):
+    """Set the daily sync's time (`HH:MM` Pakistan time, or `off`) and whether it runs AI."""
+    try:
+        save_schedule(app_db, Schedule(at=parse_time(time_of_day), run_ai=run_ai))
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    return admin_console.schedule_payload(app_db)
+
+
 @app.get("/api/ecodata")
 def get_ecodata(series: str = "KIBOR_6M", db: Session = Depends(get_db)):
     # Retrieve ecodata for charts
@@ -1264,9 +1343,9 @@ from .mirror_types import AuditRequest, BackfillRequest, SkipRequest
 
 def _mirror_busy():
     with SessionLocal() as session:
-        job = session.query(SyncStatus).filter(SyncStatus.status.in_(["queued", "running"]), circular_sync_only()).order_by(SyncStatus.id.desc()).first()
+        job = session.query(SyncStatus).filter(SyncStatus.status.in_(["queued", "running"])).order_by(SyncStatus.id.desc()).first()
         audit = session.query(MirrorAudit).filter(MirrorAudit.status.in_(["queued", "running"])).order_by(MirrorAudit.started_at.desc()).first()
-        detail = {"code": "circular_job_busy", "message": "A circular job is already running.",
+        detail = {"code": "circular_job_busy", "message": "Another job is already running. Try again when it ends.",
                   "job_id": job.job_id if job else None, "audit_id": audit.id if audit else None}
     return HTTPException(409, detail)
 
@@ -1403,6 +1482,76 @@ def cancel_maintenance_job(job_id: str, db: Session = Depends(get_db)):
         job.progress = mirror_dumps({**json.loads(job.progress), "cancel_requested": True})
         db.commit()
     return {"job_id": job_id, "status": job.status}
+
+
+@app.post("/api/circulars/maintenance/jobs/{job_id}/retry", dependencies=[Depends(require_admin)], status_code=202)
+def retry_maintenance_job(job_id: str, db: Session = Depends(get_db)):
+    """Start the job again for only the documents that failed in it."""
+    job = db.query(SyncStatus).filter_by(job_id=job_id).first()
+    options = json.loads(job.parameters or "{}") if job else {}
+    if options.get("operation") != "maintenance":
+        raise HTTPException(404, "Unknown maintenance job")
+    failed = list(dict.fromkeys(item["id"] for item in json.loads(job.progress or "{}").get("items", [])
+                                if item["status"] == "failed"))
+    if not failed:
+        raise HTTPException(409, "Nothing failed in this job.")
+    return start_maintenance_job(corpus_maintenance.BatchRequest(
+        action=options["action"], ids=failed, features=options.get("features", []),
+        size=options.get("size", 50), delay=options.get("delay", 0.5)), db)
+
+
+@app.post("/api/laws/sync", dependencies=[Depends(require_admin)], status_code=202)
+def start_laws_sync(db: Session = Depends(get_db)):
+    """Check SBP's laws & regulations listing for new documents and new editions."""
+    if not _CIRCULAR_SYNC_LOCK.acquire(blocking=False):
+        raise _mirror_busy()
+    job_id = None
+    try:
+        job_id = laws_jobs.create_laws_sync(db).job_id
+        cancel = mirror_jobs.cancel_event(job_id)
+
+        def worker():
+            try:
+                with SessionLocal() as session:
+                    job = session.query(SyncStatus).filter_by(job_id=job_id).one()
+                    laws_jobs.run_laws_sync(session, job, cancel)
+            except Exception:
+                logging.exception("Laws sync %s failed", job_id)
+            finally:
+                mirror_jobs.release(job_id)
+                _CIRCULAR_SYNC_LOCK.release()
+
+        if not maintenance.start_thread(worker):
+            raise ValueError("The application is in maintenance mode")
+    except Exception as exc:
+        db.rollback()
+        if job_id:
+            db.query(SyncStatus).filter_by(job_id=job_id).update(
+                {"status": "failed", "error": str(exc), "completed_at": datetime.utcnow()})
+            db.commit()
+            mirror_jobs.release(job_id)
+        _CIRCULAR_SYNC_LOCK.release()
+        raise HTTPException(409, str(exc)) from exc
+    return {"job_id": job_id, "status": "running"}
+
+
+@app.post("/api/circulars/jobs/{job_id}/cancel", dependencies=[Depends(require_admin)], status_code=202)
+def cancel_corpus_job(job_id: str, db: Session = Depends(get_db)):
+    """Ask any running corpus job to stop: sync, download, repair, analysis or full check.
+
+    Items already being worked on are finished, so the job ends shortly afterwards.
+    """
+    job = db.query(SyncStatus).filter_by(job_id=job_id).first()
+    audit = None if job else db.get(MirrorAudit, job_id)
+    if job is None and audit is None:
+        raise HTTPException(404, "Unknown job")
+    if (job or audit).status not in ACTIVE_SYNC_STATUSES:
+        return JSONResponse({"job_id": job_id, "status": (job or audit).status}, status_code=200)
+    if job and json.loads(job.parameters or "{}").get("operation") == "maintenance":
+        return cancel_maintenance_job(job_id, db)
+    if not mirror_jobs.cancel_job(job_id):
+        raise HTTPException(409, "This job cannot be cancelled from here.")
+    return {"job_id": job_id, "status": "cancelling"}
 
 
 @app.post("/api/circulars/mirror/gaps/{gap_id}/requeue", dependencies=[Depends(require_admin)])

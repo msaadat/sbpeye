@@ -1,12 +1,15 @@
 import requests
 from bs4 import BeautifulSoup
+import json
 import re
 import logging
 import threading
+import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 from sqlalchemy.orm import Session
 from ..models import Attachment, Circular, CircularRelationship, SemanticIndexSource
 from ..database import PROJECT_ROOT, collection, embedding_backend
@@ -697,7 +700,7 @@ def _matches_department(item: dict, filters: list[str]) -> bool:
 def scrape_circulars(db: Session, departments=None, years=None, limit=0, skip_llm=True,
                      verbose=False, force_fetch=False, force_download=False,
                      include_attachments=True, workers=4, full_listing=False,
-                     index_attachments=True, run_id=None, delay=0.5):
+                     index_attachments=True, run_id=None, delay=0.5, include_gaps=False):
     """Persist a CLI run even if discovery fails before any item is dispatched."""
     import json
     from ..models import SyncStatus
@@ -715,7 +718,7 @@ def scrape_circulars(db: Session, departments=None, years=None, limit=0, skip_ll
                                   skip_llm=skip_llm, verbose=verbose, force_fetch=force_fetch,
                                   force_download=force_download, include_attachments=include_attachments,
                                   workers=workers, full_listing=full_listing, index_attachments=index_attachments,
-                                  run_id=run_id, delay=delay)
+                                  run_id=run_id, delay=delay, include_gaps=include_gaps)
         if owns_run:
             job = db.query(SyncStatus).filter_by(job_id=run_id).one()
             job.status, job.completed_at = "success", datetime.utcnow()
@@ -747,6 +750,7 @@ def _scrape_circulars(
     index_attachments: bool = True,
     run_id: str | None = None,
     delay: float = 0.5,
+    include_gaps: bool = False,
 ):
     """
     Main entry point: discovers and processes circulars one by one.
@@ -758,17 +762,24 @@ def _scrape_circulars(
         limit: Max circulars to process (0 = unlimited).
         skip_llm: If True, skip LLM relationship extraction.
         verbose: If True, print progress details.
+        include_gaps: Also fetch circulars a full listing check found missing here.
+
+    A run is stopped through `circular_jobs.cancel_job(run_id)`: circulars already being
+    fetched are finished, and the rest are left for the next run.
     """
-    from ..circular_jobs import preflight, ordinary_attempt_start, ordinary_attempt_finish
+    from ..circular_jobs import (preflight, ordinary_attempt_start, ordinary_attempt_finish,
+                                 cancel_event, open_gaps, process_gap, report_progress)
+    from ..database import SessionLocal
     from ..models import SyncStatus
     from .http import RequestPacer, http_job
     from ..mirror import reconcile
     preflight(db)
+    cancel = cancel_event(run_id)
     pacer = RequestPacer(delay)
     # With filters we must scan the whole listing to find matches, so only push the
     # limit down into the crawler for the unfiltered "latest N" case.
     filtering = bool(departments or years)
-    with http_job(pacer):
+    with http_job(RequestPacer(delay, cancel)):
         discovered = discover_circulars(
             limit=0 if filtering else limit,
             verbose=verbose,
@@ -800,12 +811,21 @@ def _scrape_circulars(
         if limit > 0 and len(pending) >= limit:
             break
 
+    gaps: list[dict] = []
+    if include_gaps:
+        listed = {circular_identity(item.get("reference"), item["url"]) for item in pending}
+        gaps = [{"id": gap.id, "descriptor": json.loads(gap.descriptor), "variants": json.loads(gap.variants or "[]")}
+                for gap in open_gaps(db) if gap.id not in listed]
+
     worker_count = max(1, workers)
-    print(f"Processing {len(pending)} circular(s) with {worker_count} worker(s)")
+    print(f"Processing {len(pending) + len(gaps)} circular(s) with {worker_count} worker(s)")
 
-    def process_one(circ_info: dict) -> str | None:
-        from ..database import SessionLocal
+    report_progress(run_id, SessionLocal, stage="download", done=0, total=len(pending) + len(gaps))
+    abandoned = object()
 
+    def process_one(circ_info: dict):
+        if cancel.is_set():
+            return abandoned
         worker_db = SessionLocal()
         stages, failure = {}, None
         attempt_id = ordinary_attempt_start(worker_db, circ_info, run_id)
@@ -839,32 +859,55 @@ def _scrape_circulars(
             with SessionLocal() as outcome_db:
                 ordinary_attempt_finish(outcome_db, attempt_id, stages, failure)
 
-    errors = 0
+    def process_one_gap(selected: dict):
+        # The backfill's own path: it tries every address SBP has listed the circular
+        # under, and refetches one whose saved page belongs to a removed identity.
+        if cancel.is_set():
+            return abandoned
+        outcome = process_gap(SessionLocal, selected, run_id, gap_options, pacer)
+        if outcome.get("required_errors"):
+            raise RuntimeError("the circular could not be downloaded or indexed completely")
+        return outcome.get("circular_id")
+
+    gap_options = SimpleNamespace(include_attachments=include_attachments)
+    errors = unstarted = 0
     processed_ids: list[str] = []
+    last_report = time.monotonic()
     with ThreadPoolExecutor(max_workers=worker_count) as executor:
         futures = {
             executor.submit(process_one, item): (index, item)
             for index, item in enumerate(pending, start=1)
         }
-        for future in as_completed(futures):
+        futures.update({
+            executor.submit(process_one_gap, item): (index, item["descriptor"])
+            for index, item in enumerate(gaps, start=len(pending) + 1)
+        })
+        for done, future in enumerate(as_completed(futures), start=1):
             index, item = futures[future]
+            if time.monotonic() - last_report >= 1:
+                report_progress(run_id, SessionLocal, done=done)
+                last_report = time.monotonic()
             try:
                 circular_id = future.result()
+                if circular_id is abandoned:
+                    unstarted += 1
+                    continue
                 if circular_id is not None:
                     processed_ids.append(circular_id)
-                print(f"[{index}/{len(pending)}] {item['title']}")
+                print(f"[{index}/{len(futures)}] {item['title']}")
             except Exception as exc:
                 errors += 1
                 print(f"  [ERROR] {item['url']}: {exc}")
 
     print(
-        f"\nScrape complete. Processed: {len(pending) - errors}, "
+        f"\nScrape complete. Processed: {len(futures) - errors - unstarted}, "
         f"errors: {errors}, skipped (existing): {skipped}"
     )
     return {
         "discovered": len(discovered),
-        "pending": len(pending),
-        "processed": len(pending) - errors,
+        "pending": len(futures),
+        "processed": len(futures) - errors - unstarted,
+        "unstarted": unstarted,
         "errors": errors,
         "skipped": skipped,
         "circular_ids": sorted(set(processed_ids)),

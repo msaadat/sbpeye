@@ -287,22 +287,25 @@ def generation_job_payload(job: AIGenerationJob) -> dict:
     }
 
 
-def run_sync_generation(circular_ids: list[str], features: list[str]) -> dict:
+def run_sync_generation(circular_ids: list[str], features: list[str], step=None) -> dict:
     """Generate selected missing analyses, sequentially, after the sync has stored its rows.
 
     Feature-first ordering resolves relationships across the whole batch before chain
     consolidation. Each analysis uses the same durable jobs/traces as the detail page.
     No provider is contacted for unchecked or already-generated features.
+
+    `step(done, total)` is called before each analysis; returning False ends the batch.
     """
     invalid = set(features) - set(SYNC_GENERATION_FEATURES)
     if invalid:
         raise ValueError(f"Unknown sync analysis: {', '.join(sorted(invalid))}")
     result = {"completed": 0, "skipped": 0, "errors": 0, "error_details": []}
     ids = list(dict.fromkeys(circular_ids))
-    for feature in SYNC_GENERATION_FEATURES:
-        if feature not in features:
-            continue
-        for circular_id in ids:
+    wanted = [feature for feature in SYNC_GENERATION_FEATURES if feature in features]
+    for position, feature in enumerate(wanted):
+        for offset, circular_id in enumerate(ids):
+            if step and step(position * len(ids) + offset, len(wanted) * len(ids)) is False:
+                return result
             db = SessionLocal()
             try:
                 circular = db.get(Circular, circular_id)

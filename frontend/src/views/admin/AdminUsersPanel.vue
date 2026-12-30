@@ -6,7 +6,6 @@
 import { computed, onMounted, ref } from 'vue'
 import { useToast } from 'primevue/usetoast'
 import Button from 'primevue/button'
-import Card from 'primevue/card'
 import Column from 'primevue/column'
 import DataTable from 'primevue/datatable'
 import InputText from 'primevue/inputtext'
@@ -17,7 +16,6 @@ import ToggleSwitch from 'primevue/toggleswitch'
 import { createUser, deleteUser, listUsers, type AdminUser } from '@/lib/api'
 import { useCurrentUser } from '@/lib/useCurrentUser'
 import { formatDate } from './adminFormat'
-import AdminTokensPanel from './AdminTokensPanel.vue'
 
 const toast = useToast()
 const { user: currentUser } = useCurrentUser()
@@ -101,13 +99,10 @@ onMounted(loadUsers)
 </script>
 
 <template>
-  <div class="admin-tab-body">
-    <Card class="glass-panel">
-      <template #title>Users</template>
-      <template #content>
+  <div class="panel">
         <Message v-if="usersError" severity="error" :closable="false">{{ usersError }}</Message>
 
-        <DataTable :value="users" :loading="usersLoading" size="small" class="facet-table">
+        <DataTable :value="users" :loading="usersLoading" size="small">
           <Column field="email" header="Email" />
           <Column header="Role">
             <template #body="{ data }">
@@ -144,15 +139,10 @@ onMounted(loadUsers)
           </Column>
           <template #empty>No users yet.</template>
         </DataTable>
-      </template>
-    </Card>
 
-    <Card class="glass-panel">
-      <template #title>Add a user</template>
-      <template #content>
-        <p class="field-hint">
-          There is no self-registration on this deployment: chat runs on each account's own
-          provider key, and accounts are created here so the list stays short and known.
+    <h3>Add a user</h3>
+        <p class="adm-note">
+          People cannot sign up by themselves. Each person adds their own AI provider key for chat.
         </p>
         <form class="add-user-form" @submit.prevent="addUser">
           <label>
@@ -182,14 +172,22 @@ onMounted(loadUsers)
             :disabled="!newEmail || !newPassword"
           />
         </form>
-      </template>
-    </Card>
 
-    <AdminTokensPanel />
   </div>
 </template>
 
 <style scoped>
+.panel {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1rem;
+}
+
+h3 {
+  margin: 0.5rem 0 0;
+  font-size: var(--sbp-fs-body);
+}
+
 .add-user-form {
   display: flex;
   flex-wrap: wrap;

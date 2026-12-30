@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import Button from 'primevue/button'
-import Card from 'primevue/card'
 import Checkbox from 'primevue/checkbox'
 import Message from 'primevue/message'
 import { getIdentityMaintenance, identityAction, type IdentityMaintenance } from '@/lib/api'
@@ -14,7 +13,7 @@ const resume = computed(() => state.value?.apply_started && !state.value?.busy)
 const statusLabel = computed(() => ({
   idle: 'Ready', preparing: 'Finding affected circulars', review: 'Affected list ready',
   removing: 'Backing up and removing circulars', applying: 'Finishing identity migration',
-  reviewing: 'Checking saved review', failed: 'Needs attention', interrupted: 'Interrupted — ready to resume',
+  reviewing: 'Checking saved review', failed: 'Needs attention', interrupted: 'Interrupted, ready to resume',
   complete: 'Complete', cancelled: 'Maintenance ended',
 })[state.value?.status || 'idle'] || state.value?.status)
 function accept(value: IdentityMaintenance) {
@@ -48,14 +47,14 @@ onUnmounted(() => { disposed = true; ++requestVersion; clearTimeout(timer) })
 </script>
 
 <template>
-  <Card class="identity-panel"><template #title>Remove legacy circulars for mirror rebuild</template><template #content>
-    <p>Clear the older circular IDs that block the mirror. This backs up and removes only the affected circulars so you can download fresh copies through the mirror.</p>
+  <div class="identity-panel">
+    <p>Some circulars were saved under an older kind of ID, and no job can run while they remain. This backs them up and removes them, so you can download fresh copies.</p>
     <Message v-if="error" severity="error" :closable="false">{{ error }}</Message>
-    <Message v-if="state?.maintenance" severity="warn" :closable="false">Maintenance is active. Other app requests are paused; this console and sign-in remain available.</Message>
+    <Message v-if="state?.maintenance" severity="warn" :closable="false">Maintenance is active. The rest of SBPEye is paused until you finish or leave it.</Message>
     <Message v-if="state?.status === 'complete' && state.operation === 'remove_legacy'" severity="success" :closable="false">
-      Removed {{ state.removed_count }} legacy circulars and their search entries. Normal access is restored. Run the full audit below, then start backfill to download the missing circulars.
+      Removed {{ state.removed_count }} circulars and their search entries. Normal access is restored. Now open Home, run a full check, then press Download.
     </Message>
-    <Message v-else-if="state?.status === 'complete'" severity="success" :closable="false">Identity migration completed. You can now run the full mirror audit.</Message>
+    <Message v-else-if="state?.status === 'complete'" severity="success" :closable="false">Identity migration completed. You can now run a full check from Home.</Message>
     <p v-if="state" role="status">{{ statusLabel }}<span v-if="state.busy">. Working in the background; you can reload this page.</span></p>
     <Message v-if="state?.error" severity="error" :closable="false">{{ state.error }}</Message>
     <div class="actions">
@@ -68,20 +67,20 @@ onUnmounted(() => { disposed = true; ++requestVersion; clearTimeout(timer) })
     <template v-if="state?.maintenance && !state.apply_started && state.status === 'review'">
       <p v-if="!state.removal_hash">Click <strong>Refresh affected list</strong> to prepare removal. No source-evidence review is needed.</p>
       <template v-else-if="state.removal_count">
-        <p><strong>{{ state.removal_count }} circulars</strong> and {{ state.removal_attachment_count }} attachment records will be removed from the live corpus, together with their saved AI analyses and search entries. Archived files, research notes and chat history are kept.</p>
-        <p>Saved circular links will resolve again after their replacements are downloaded. In backfill, enable <strong>Fetch attachments</strong> to restore attachments and select any AI analyses you want regenerated.</p>
+        <p><strong>{{ state.removal_count }} circulars</strong> and {{ state.removal_attachment_count }} attachment records will be removed, together with their saved AI analyses and search entries. Archived files, research notes and chat history are kept.</p>
+        <p>Saved circular links will resolve again after their replacements are downloaded. Download brings their attachments back too. AI analyses have to be run again.</p>
         <details><summary>Show affected circulars ({{ state.removal_count }})</summary><ul><li v-for="row in state.mappings" :key="row.old_id">{{ row.reference }}</li></ul></details>
         <Message v-if="state.removal_conflicts?.length" severity="error" :closable="false">Removal is blocked by structural conflicts:<ul><li v-for="item in state.removal_conflicts" :key="item.old_id">{{ state.mappings.find(row => row.old_id === item.old_id)?.reference }}: {{ item.reasons.join('; ') }}</li></ul></Message>
         <template v-if="state.can_remove">
-          <label class="confirmation"><Checkbox v-model="confirmed" binary /> I understand these {{ state.removal_count }} circulars will be backed up and removed, and I will restore them through mirror backfill.</label>
+          <label class="confirmation"><Checkbox v-model="confirmed" binary /> I understand these {{ state.removal_count }} circulars will be backed up and removed, and that I need to download them again afterwards.</label>
           <Button :label="`Back up and remove ${state.removal_count} circulars`" severity="danger" :disabled="busy || !confirmed" @click="act('remove', { removal_hash: state.removal_hash })" />
         </template>
       </template>
-      <p v-else>No legacy circular IDs need removal. Leave maintenance and run the mirror audit.</p>
+      <p v-else>No legacy circular IDs need removal. Leave maintenance to carry on.</p>
     </template>
     <p v-if="state?.backup_directory">Backup location: {{ state.backup_directory }}</p>
     <p v-if="resume">The operation has started. Resume it to finish cleanup and restore normal access.</p>
-  </template></Card>
+  </div>
 </template>
 
 <style scoped>

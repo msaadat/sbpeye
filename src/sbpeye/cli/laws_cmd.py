@@ -9,6 +9,7 @@ import click
 
 from sbpeye.ai import get_ai_client
 from sbpeye.database import SessionLocal
+from sbpeye.laws_jobs import run_laws_sync
 from sbpeye.llm_debug import emit_event, trace_operation
 
 
@@ -16,61 +17,6 @@ from sbpeye.llm_debug import emit_event, trace_operation
 def laws():
     """Manage SBP laws & regulations — sync the /laws-regulations listing."""
     pass
-
-
-def _run_laws_sync(
-    db, doc_types, limit, force, delay, verbose, skip_subpages=False, skip_indexing=False
-) -> dict:
-    """Run a laws sync, recording it in SyncStatus so runs are auditable.
-
-    The row is tagged `kind="laws"` — the circular sync UI filters on that, so a laws
-    run never shows up as the circular sync's status (see models.circular_sync_only).
-    """
-    from sbpeye.models import SyncStatus
-    from sbpeye.scraper.laws import sync_laws
-
-    job = SyncStatus(
-        job_id=str(uuid.uuid4()),
-        kind="laws",
-        status="running",
-        started_at=datetime.utcnow(),
-        parameters=json.dumps({
-            "kind": "laws",
-            "doc_types": list(doc_types),
-            "limit": limit,
-            "force": force,
-            "skip_subpages": skip_subpages,
-        }),
-    )
-    db.add(job)
-    db.commit()
-
-    try:
-        counts = sync_laws(
-            db,
-            doc_types=list(doc_types) or None,
-            limit=limit,
-            force=force,
-            delay=delay,
-            verbose=verbose,
-            skip_subpages=skip_subpages,
-            skip_indexing=skip_indexing,
-        )
-    except Exception as exc:
-        job.status = "failed"
-        job.error = str(exc)
-        job.completed_at = datetime.utcnow()
-        db.commit()
-        raise
-
-    job.status = "success"
-    job.completed_at = datetime.utcnow()
-    job.last_sync_date = job.completed_at
-    job.processed_count = counts["new_versions"]
-    job.skipped_count = counts["unchanged"] + counts["stubs"] + counts["external"]
-    job.error_count = counts["errors"]
-    db.commit()
-    return counts
 
 
 @laws.command("sync")
@@ -89,8 +35,9 @@ def laws_sync(doc_types, limit, force, delay, skip_subpages, skip_indexing, verb
     """Scrape SBP's laws & regulations listing, versioning by content hash."""
     db = SessionLocal()
     try:
-        _run_laws_sync(
-            db, doc_types, limit, force, delay, verbose, skip_subpages, skip_indexing
+        run_laws_sync(
+            db, doc_types=list(doc_types), limit=limit, force=force, delay=delay,
+            verbose=verbose, skip_subpages=skip_subpages, skip_indexing=skip_indexing,
         )
     finally:
         db.close()

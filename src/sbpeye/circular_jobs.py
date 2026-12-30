@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 from functools import lru_cache
 import json
+import logging
 import threading
 import time
 import uuid
@@ -14,7 +15,7 @@ from .mirror import now, dumps, reconcile, crawl_listing, publish_audit
 from .mirror_models import MirrorAudit, MirrorGap, MirrorAttempt
 from .models import Circular, SyncStatus
 from .sbp_urls import normalize_sbp_url
-from .scraper.http import RequestPacer, http_job
+from .scraper.http import Cancelled, RequestPacer, http_job
 
 CIRCULAR_JOB_LOCK = threading.Lock()
 _cancellations = {}
@@ -40,6 +41,12 @@ def select_candidates(session, request):
     if not request.repeat_until_done:
         query = query.limit(request.size)
     return [{"id": row.id, "descriptor": json.loads(row.descriptor), "variants": json.loads(row.variants)} for row in query.all()]
+
+
+def open_gaps(session):
+    """Circulars SBP lists that are known to be missing here, leaving out skipped ones."""
+    return session.query(MirrorGap).filter(MirrorGap.eligible.is_(True), MirrorGap.active_attempt_id.is_(None),
+                                           MirrorGap.status.in_(["pending", "failed"]))
 
 
 def create_backfill(session, request):
@@ -245,12 +252,41 @@ def run_backfill(job_id, request, session_factory, progress=lambda value: None):
             job = session.query(SyncStatus).filter_by(job_id=job_id).one()
             payload = {**json.loads(job.progress or "{}"), **counts, "terminal_reason": terminal, "cancel_requested": cancel.is_set(),
                        "selected_total": len(selection), "remaining": len(selection) - counts["attempted"] - counts["already_present"] - counts["held"], "elapsed": time.monotonic() - started}
-            job.progress, job.status = dumps(payload), "success" if terminal == "exhausted" else "failed"
+            job.progress, job.status = dumps(payload), {"exhausted": "success", "cancelled": "cancelled"}.get(terminal, "failed")
             job.error, job.completed_at = failure, now()
             job.processed_count, job.skipped_count, job.error_count = counts["resolved_new"], counts["already_present"], counts["required_errors"]
             session.commit()
-        with _state_lock:
-            _cancellations.pop(job_id, None)
+        release(job_id)
+
+
+def cancel_event(job_id):
+    """The job's stop signal, created on first use so either side may ask for it first."""
+    with _state_lock:
+        return _cancellations.setdefault(job_id, threading.Event())
+
+
+def is_cancelling(job_id):
+    """Asked to stop, and still finishing what it was on."""
+    with _state_lock:
+        event = _cancellations.get(job_id)
+        return bool(event and event.is_set())
+
+
+def release(job_id):
+    with _state_lock:
+        _cancellations.pop(job_id, None)
+
+
+def report_progress(job_id, session_factory, **values):
+    """Merge values into a run's stored progress. Reporting must never fail the run."""
+    try:
+        with session_factory() as session:
+            job = session.query(SyncStatus).filter_by(job_id=job_id).first()
+            if job is not None:
+                job.progress = dumps({**json.loads(job.progress or "{}"), **values})
+                session.commit()
+    except Exception:
+        logging.warning("Could not record progress for job %s", job_id, exc_info=True)
 
 
 def cancel_job(job_id):
@@ -263,7 +299,8 @@ def cancel_job(job_id):
 
 def run_audit(audit_id, request, session_factory):
     from .scraper.circulars import fetch_page
-    pacer = RequestPacer(request.delay)
+    cancel = cancel_event(audit_id)
+    pacer = RequestPacer(request.delay, cancel)
     last_write = 0.0
     def progress(value):
         nonlocal last_write
@@ -285,6 +322,9 @@ def run_audit(audit_id, request, session_factory):
         session.commit()
     try:
         capture = crawl_listing(request, fetch, progress=progress, baseline=baseline)
+        if cancel.is_set():
+            # The pages not read look like failed ones; nothing about them is a finding.
+            raise Cancelled("Cancellation requested")
         with session_factory() as session:
             rows = [dict(row._mapping) for row in session.query(
                 *_IDENTITY_COLUMNS, Circular.title, Circular.department, Circular.date
@@ -294,10 +334,14 @@ def run_audit(audit_id, request, session_factory):
         with session_factory() as session:
             publish_audit(session, audit_id, report, capture)
     except Exception as exc:
+        cancelled = isinstance(exc, Cancelled)
         with session_factory() as session:
             audit = session.get(MirrorAudit, audit_id)
-            audit.status, audit.error, audit.completed_at = "failed", str(exc), now()
+            audit.status, audit.completed_at = "cancelled" if cancelled else "failed", now()
+            audit.error = None if cancelled else str(exc)
             session.commit()
+    finally:
+        release(audit_id)
 
 
 def recover_jobs(session):

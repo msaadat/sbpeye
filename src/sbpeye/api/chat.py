@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 from ..ai import friendly_chat_error, get_ai_client_for_user
 from ..auth_routes import current_user
 from ..chat_export import render_session_markdown, session_filename
+from ..chat_memory import MAX_EARLIER_ANSWERS
 from ..chat_steps import STEP_SCHEMA_VERSION
 from ..database import AppSessionLocal, SessionLocal, get_app_db, get_db
 from ..identity_aliases import resolve_ids as resolve_identity_ids
@@ -290,6 +291,24 @@ def _generation_history(app_db: Session, session_id: str) -> list[dict]:
     ).order_by(ChatMessage.created_at, ChatMessage.id).all()
     app_db.rollback()
     return [{"role": row.role, "content": row.content} for row in rows]
+
+
+def _earlier_steps(app_db: Session, session_id: str) -> list[list[dict]]:
+    """The research steps behind the latest answers, oldest first, for `chat_memory`.
+
+    Beside `_generation_history` rather than in it: those rows go to the provider as they
+    are. An edited question has already had the answers after it deleted, so their reading
+    is not remembered either.
+    """
+    rows = app_db.query(ChatMessage.steps_json).filter(
+        ChatMessage.session_id == session_id,
+        ChatMessage.role == "assistant",
+        ChatMessage.steps_json.isnot(None),
+    ).order_by(
+        ChatMessage.created_at.desc(), ChatMessage.id.desc()
+    ).limit(MAX_EARLIER_ANSWERS).all()
+    app_db.rollback()
+    return [_safe_json_list(row.steps_json) for row in reversed(rows)]
 
 
 def _truncate_chat_messages(
@@ -591,6 +610,7 @@ def chat_message(
                 "selected_circular_ids": turn_circular_ids,
             }, stage="chat.context")
             chat_messages = _generation_history(app_db, session_id)
+            earlier_steps = _earlier_steps(app_db, session_id)
             db.rollback()  # Selection and reference resolution are read-only.
             client = get_ai_client_for_user(user)
             circulars_context = _build_chat_circulars_context(
@@ -601,6 +621,7 @@ def chat_message(
             response_text = client.chat(
                 chat_messages, db, circulars_context=circulars_context,
                 selected_circular_ids=turn_circular_ids,
+                earlier_steps=earlier_steps,
             )
             emit_event("normalized_result", {"response": response_text}, stage="chat.result")
             verification = _verify_turn(client, response_text, db, turn_circular_ids)
@@ -769,6 +790,7 @@ def chat_message_stream(
                 yield sse("meta", {"session_id": session_id})
 
                 chat_messages = _generation_history(stream_app_db, session_id)
+                earlier_steps = _earlier_steps(stream_app_db, session_id)
                 client = get_ai_client_for_user(user)
                 circulars_context = _build_chat_circulars_context(
                     stream_db, turn_circular_ids, message,
@@ -781,6 +803,7 @@ def chat_message_stream(
                     chat_messages, stream_db,
                     circulars_context=circulars_context,
                     selected_circular_ids=turn_circular_ids,
+                    earlier_steps=earlier_steps,
                 ):
                     if isinstance(chunk, dict):
                         if chunk.get("phase") == "tools":

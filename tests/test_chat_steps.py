@@ -237,6 +237,7 @@ def _tool_client() -> AIClient:
     client._context_budget = None
     client._sent_text_keys = {}
     client._turn_steps = []
+    client._turn_round = 0
     return client
 
 

@@ -12,6 +12,7 @@ from openai import APIError, OpenAI
 from sqlalchemy.orm import Session
 
 from .answer_checks import LISTING_TOOLS, check_answer
+from .chat_memory import MAX_NOTE_CHARS, research_note
 from .chat_steps import build_step, failed_step
 from .citation_handles import TOKEN_PATTERN, CitationHandles, StreamExpander
 from .corpus.readers import (
@@ -37,6 +38,7 @@ from .env import load_app_env
 from .intelligence.budget import (
     InputTooLarge,
     TurnBudget,
+    encoded_size,
     fair_shares,
     recent_history,
     request_size,
@@ -299,6 +301,8 @@ class AIClient(GenerationMixin, CorpusTools):
         # the route to persist beside the answer. Turn-scoped for the same reason as
         # the ledger above.
         self._turn_steps: list[dict] = []
+        # The tool round in progress, from 1; 0 before the first. See `_record_step`.
+        self._turn_round = 0
 
     @property
     def turn_steps(self) -> list[dict]:
@@ -1139,7 +1143,19 @@ class AIClient(GenerationMixin, CorpusTools):
     def _begin_round(self) -> frozenset:
         """Start a tool round: clear its failure flag, return the evidence state before it."""
         self._round_failed = False
+        self._turn_round += 1
         return self._evidence_state()
+
+    def _record_step(self, step: dict) -> None:
+        """Keep a step with the message, marked with the round it ran in.
+
+        A round can hold several calls, so the number of steps does not say how many rounds
+        a turn took. A step in round `_MAX_TOOL_ITERATIONS` means the turn used them all,
+        which is otherwise known only from a trace, and tracing is usually off.
+        """
+        if self._turn_round:
+            step["round"] = self._turn_round
+        self._turn_steps.append(step)
 
     def _apply_tool_calls(
         self,
@@ -1191,7 +1207,7 @@ class AIClient(GenerationMixin, CorpusTools):
                 # Digested from the payload as the tools built it, before the rewrite
                 # below: the step is read by a person, and a person needs the real
                 # citation tokens the UI resolves, not the model's handles.
-                self._turn_steps.append(build_step(
+                self._record_step(build_step(
                     tc["function"]["name"], args, result,
                     label=tool_activity_label(tc["function"]["name"]),
                     elapsed_ms=round((time.monotonic() - tool_started) * 1000),
@@ -1212,7 +1228,7 @@ class AIClient(GenerationMixin, CorpusTools):
                 }, stage="chat.tools", elapsed_ms=round((time.monotonic() - tool_started) * 1000))
                 # A turn that dies here still persists what it managed to answer, so
                 # the step that killed it belongs in the record beside the rest.
-                self._turn_steps.append(failed_step(
+                self._record_step(failed_step(
                     tc["function"]["name"], args,
                     label=tool_activity_label(tc["function"]["name"]),
                     error=str(exc) or exc.__class__.__name__,
@@ -1231,13 +1247,14 @@ class AIClient(GenerationMixin, CorpusTools):
         db: Session,
         circulars_context: str | None = None,
         selected_circular_ids: list[str] | None = None,
+        earlier_steps: list[list[dict]] | None = None,
     ) -> str:
         with trace_operation(
             "chat.turn", "implicit", provider=self.config.provider,
             model=self.config.effective_chat_model,
         ):
             return self._chat_impl(
-                messages, db, circulars_context, selected_circular_ids
+                messages, db, circulars_context, selected_circular_ids, earlier_steps
             )
 
     @staticmethod
@@ -1247,7 +1264,33 @@ class AIClient(GenerationMixin, CorpusTools):
         if isinstance(db, Session) and db.info.get("chat_read_only"):
             db.rollback()
 
-    def _start_chat_turn(self, messages, db, circulars_context, selected_circular_ids):
+    def _add_research_note(self, full_messages, turn_tools, handles, earlier_steps) -> None:
+        """Tell a follow-up question where the earlier answers read (`chat_memory`).
+
+        In the system prompt rather than the transcript: inside an earlier answer the model
+        would copy its format into the next one, and beside the question it would become
+        part of the query the tools fall back to. It takes at most a quarter of what the
+        question leaves free, so on a small model it gives way before the history does.
+        Its handles are minted last, so it never changes one the transcript already uses.
+        """
+        if not earlier_steps:
+            return
+        free = (
+            self.resolve_context_budget() * 4
+            - request_size(full_messages[:1], turn_tools)
+            - encoded_size(full_messages[-1])
+        )
+        note = research_note(earlier_steps, min(MAX_NOTE_CHARS, free // 4))
+        if not note:
+            return
+        full_messages[0] = {
+            **full_messages[0],
+            "content": f"{full_messages[0]['content']}\n\n{handles.to_handles(note)}",
+        }
+        emit_event("earlier_research", {"note": note}, stage="chat.context")
+
+    def _start_chat_turn(self, messages, db, circulars_context, selected_circular_ids,
+                         earlier_steps=None):
         handles = CitationHandles()
         # One turn, one ledger. `AIClient` is built per request so this is already empty,
         # but the reset states the scope rather than relying on the caller's lifecycle.
@@ -1257,6 +1300,7 @@ class AIClient(GenerationMixin, CorpusTools):
         self._result_documents = set()
         self._listed_documents = set()
         self._turn_steps = []
+        self._turn_round = 0
         # Once per turn: the values gate is a query, and the offer must not change mid-turn.
         turn_tools = tools_for_turn(selected_circular_ids, db)
         self._release_chat_reads(db)
@@ -1266,6 +1310,7 @@ class AIClient(GenerationMixin, CorpusTools):
                 tool["function"]["name"] == "get_economic_data" for tool in turn_tools),
         )
 
+        self._add_research_note(full_messages, turn_tools, handles, earlier_steps)
         budget = TurnBudget(full_messages, turn_tools, self.resolve_context_budget() * 4)
         if len(full_messages) - 1 < len(messages):
             emit_event("history_trimmed", {"omitted": len(messages) + 1 - len(full_messages)}, stage="chat")
@@ -1277,9 +1322,10 @@ class AIClient(GenerationMixin, CorpusTools):
         db: Session,
         circulars_context: str | None = None,
         selected_circular_ids: list[str] | None = None,
+        earlier_steps: list[list[dict]] | None = None,
     ) -> str:
         handles, turn_tools, full_messages, budget = self._start_chat_turn(
-            messages, db, circulars_context, selected_circular_ids
+            messages, db, circulars_context, selected_circular_ids, earlier_steps
         )
 
         for iteration in range(_MAX_TOOL_ITERATIONS):
@@ -1361,13 +1407,14 @@ class AIClient(GenerationMixin, CorpusTools):
         db: Session,
         circulars_context: str | None = None,
         selected_circular_ids: list[str] | None = None,
+        earlier_steps: list[list[dict]] | None = None,
     ):
         # Pinned to one context so the trace opened below — and any trace the
         # caller already opened around this loop — stays current across every
         # resumption of the stream, whichever thread drives it.
         yield from bind_context(
             self._stream_chat_traced(
-                messages, db, circulars_context, selected_circular_ids
+                messages, db, circulars_context, selected_circular_ids, earlier_steps
             )
         )
 
@@ -1377,13 +1424,14 @@ class AIClient(GenerationMixin, CorpusTools):
         db: Session,
         circulars_context: str | None = None,
         selected_circular_ids: list[str] | None = None,
+        earlier_steps: list[list[dict]] | None = None,
     ):
         with trace_operation(
             "chat.turn", "implicit", provider=self.config.provider,
             model=self.config.effective_chat_model,
         ):
             yield from self._stream_chat_impl(
-                messages, db, circulars_context, selected_circular_ids
+                messages, db, circulars_context, selected_circular_ids, earlier_steps
             )
 
     def _stream_chat_impl(
@@ -1392,9 +1440,10 @@ class AIClient(GenerationMixin, CorpusTools):
         db: Session,
         circulars_context: str | None = None,
         selected_circular_ids: list[str] | None = None,
+        earlier_steps: list[list[dict]] | None = None,
     ):
         handles, turn_tools, full_messages, budget = self._start_chat_turn(
-            messages, db, circulars_context, selected_circular_ids
+            messages, db, circulars_context, selected_circular_ids, earlier_steps
         )
 
         for iteration in range(_MAX_TOOL_ITERATIONS):

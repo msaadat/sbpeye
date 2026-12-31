@@ -331,7 +331,7 @@ def search_corpus(
         "passages from inside it. `page` returns that page whole; `section` finds a "
         "numbered paragraph ('4.11', 'Part 2'); `query` matches by meaning and keyword.\n"
         "- a law: passages from the edition in force matched to `query`, or the "
-        "provision numbered `section` ('9D', 'R-6').\n"
+        "provision numbered `section` ('9D', 'R-6'), or a `page` whole.\n"
         "Matches come with the passage either side. A `resolution_note` means what came "
         "back is not exactly what you named; say so rather than answer from it as if it "
         "were. Passages this session already received are not repeated (`provided_earlier`)."
@@ -341,7 +341,7 @@ def open_document(
     document: Annotated[str, Field(description="Document id, circular reference, or law title")],
     query: Annotated[str | None, Field(default=None, description="What you need from inside it")] = None,
     section: Annotated[str | None, Field(default=None, description="A paragraph, section or provision number, e.g. '4.11', '9D'")] = None,
-    page: Annotated[int | None, Field(default=None, ge=1, description="A page of an attachment to return whole")] = None,
+    page: Annotated[int | None, Field(default=None, ge=1, description="A page of an attachment or law to return whole")] = None,
     attachment: Annotated[str | None, Field(default=None, description="Which attachment of a circular: its id or filename. Optional when it has one.")] = None,
     limit: Annotated[int, Field(default=5, ge=1, le=10, description="Matched passages before neighbour expansion")] = 5,
     max_chars: MaxChars = None,

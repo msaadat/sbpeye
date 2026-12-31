@@ -191,7 +191,7 @@ _OPEN_DOCUMENT_TOOL = {
             "`query` matches by meaning and keyword. Name the `attachment` when the "
             "circular has more than one.\n"
             "- a law: passages from the edition in force matched to `query`, or the "
-            "provision numbered `section` ('9D', 'R-6').\n"
+            "provision numbered `section` ('9D', 'R-6'), or a `page` whole.\n"
             "Matches come back with the passage either side, so a provision split "
             "across a boundary arrives whole. A search result that names the page, "
             "section, annexure or Act holding the answer is a reason to open it, not "
@@ -209,7 +209,7 @@ _OPEN_DOCUMENT_TOOL = {
                 "document": {"type": "string", "description": "The citation as you were shown it ('[[c:BPRD-C-08-2016]]', '[[a:C8-Annex]]', '[[l:SBP-Act-1956]]'), a circular reference ('BPRD Circular No. 08 of 2016'), or a title ('Payment Systems and Electronic Fund Transfers Act, 2007')"},
                 "query": {"type": "string", "description": "What you need from inside it, e.g. 'definition of stable retail deposits and their run-off rate'"},
                 "section": {"type": "string", "description": "A paragraph, section or provision number to locate, e.g. '4.11', 'Part 2', '9D', 'R-6'"},
-                "page": {"type": "integer", "description": "A page of an attachment to return whole"},
+                "page": {"type": "integer", "description": "A page of an attachment or law to return whole"},
                 "attachment": {"type": "string", "description": "Which attachment of a circular, by filename ('C8-Annex.pdf') or citation. Optional when it has one."},
                 "limit": {"type": "integer", "description": "Matched passages before neighbour expansion (1-10)", "default": 5},
             },

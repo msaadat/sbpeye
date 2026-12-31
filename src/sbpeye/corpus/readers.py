@@ -313,6 +313,30 @@ def _chunk_ranges(indexes: list[int]) -> str:
     )
 
 
+def _page_span(pages: list[int]) -> dict | None:
+    """The pages a document's text covers, or None for one published without pages."""
+    return {"first": pages[0], "last": pages[-1], "count": len(pages)} if pages else None
+
+
+def _nothing_read_note(retriever: Any, noun: str) -> str:
+    """What a drill-in reader says when it returns no passage.
+
+    "Nothing matched" is a finding about the document, and only true when there was text to
+    match against. With none (scanned pages nobody has read), it would tell the reader that
+    a rule does not exist because we could not look.
+    """
+    if not retriever.chunk_count:
+        return (
+            f"This {noun} is held, but no text could be read from it, so nothing was "
+            "searched. Say it could not be read here; do not say or imply that it is "
+            "silent on the subject."
+        )
+    return (
+        f"Nothing in this {noun} matched. Do not infer its contents — say what you could "
+        "not find."
+    )
+
+
 def _provided_earlier_section(withheld: list[int], returned_any: bool) -> dict:
     """What a drill-in call matched but did not re-send, for the payload (C5).
 
@@ -1558,56 +1582,15 @@ class CorpusTools:
 
         budget = max(1, self.config.max_context_tokens // 4)
         retriever = ScopedAttachmentRetriever(attachment)
-        query = str(arguments.get("query", "") or "").strip()
-        section = str(arguments.get("section", "") or "").strip()
-        limit = max(1, min(int(arguments.get("limit", 5) or 5), 10))
-        page: int | None = None
-        raw_page = arguments.get("page")
-        if raw_page not in (None, ""):
-            try:
-                page = int(str(raw_page).strip().lstrip("pP").strip(". "))
-            except ValueError:
-                return json.dumps({"error": f"`page` must be a number, got {raw_page!r}"})
-
-        pages = retriever.pages
-        notes: list[str] = []
-
-        def by_page(held):
-            found = retriever.page(page, token_budget=budget, exclude=held)
-            if not found and not retriever.last_provided_earlier:
-                span = f"{pages[0]}-{pages[-1]}" if pages else "none"
-                notes.append(f"No page {page} in this attachment (pages with text: {span}).")
-            return found
-
-        def by_section(held):
-            found = retriever.section(section, token_budget=budget, exclude=held)
-            if not found and not retriever.last_provided_earlier:
-                notes.append(
-                    f"No paragraph or section numbered {section} was located; the "
-                    "passages below, if any, come from the query instead."
-                )
-            return found
-
-        attempts = []
-        if page is not None:
-            attempts.append(by_page)
-        if section:
-            attempts.append(by_section)
-        if query:
-            attempts.append(lambda held: retriever.search(
-                query, limit=limit, token_budget=budget, exclude=held))
-        if not (query or section or page is not None):
-            attempts.append(lambda held: retriever.search(
-                circular.title or attachment.filename, limit=limit,
-                token_budget=budget, exclude=held))
         # Keyed on the circular, as `search_corpus` and `get_circular_details` key their
         # attachment passages, so a chunk any of the three sent is held for all of them.
-        passages, withheld = self._read_with_ledger(retriever, circular.id, attempts)
-        if not passages and not withheld:
-            notes.append(
-                "Nothing in this attachment matched. Do not infer its contents — say "
-                "what you could not find."
+        try:
+            passages, withheld, notes = self._drill_in(
+                retriever, circular.id, arguments, budget=budget, noun="attachment",
+                default_query=circular.title or attachment.filename,
             )
+        except ValueError as exc:
+            return json.dumps({"error": str(exc)})
 
         payload = {
             **({"resolution_note": resolution_note} if resolution_note else {}),
@@ -1618,10 +1601,7 @@ class CorpusTools:
             "full_text_chars": len(attachment.content_text or ""),
             **_machine_read(attachment),
             "chunk_count": retriever.chunk_count,
-            "pages": (
-                {"first": pages[0], "last": pages[-1], "count": len(pages)}
-                if pages else None
-            ),
+            "pages": _page_span(retriever.pages),
             "passages": passages,
             "passage_count": len(passages),
         }
@@ -1658,6 +1638,62 @@ class CorpusTools:
                 break
         ledger.update(retriever.chunk_ids(passages))
         return passages, withheld
+
+    def _drill_in(
+        self, retriever: Any, owner_id: str, arguments: dict, *, budget: int, noun: str,
+        default_query: str,
+    ) -> tuple[list[dict], list[int], list[str]]:
+        """Read one long document by `page`, `section` or `query`: passages, held, notes.
+
+        Shared by the attachment and law readers, so an address one accepts the other does
+        too. A law's reader once ignored `page` without a word and returned passages
+        matched to its title instead. Raises ValueError for a `page` that is not a number.
+        """
+        query = str(arguments.get("query") or "").strip()
+        section = str(arguments.get("section") or "").strip()
+        limit = max(1, min(int(arguments.get("limit") or 5), 10))
+        page: int | None = None
+        raw_page = arguments.get("page")
+        if raw_page not in (None, ""):
+            try:
+                page = int(str(raw_page).strip().lstrip("pP").strip(". "))
+            except ValueError:
+                raise ValueError(f"`page` must be a number, got {raw_page!r}") from None
+
+        notes: list[str] = []
+
+        def by_page(held):
+            found = retriever.page(page, token_budget=budget, exclude=held)
+            if not found and not retriever.last_provided_earlier:
+                pages = retriever.pages
+                span = f"{pages[0]}-{pages[-1]}" if pages else "none"
+                notes.append(f"No page {page} in this {noun} (pages with text: {span}).")
+            return found
+
+        def by_section(held):
+            found = retriever.section(section, token_budget=budget, exclude=held)
+            if not found and not retriever.last_provided_earlier:
+                notes.append(
+                    f"No paragraph or section numbered {section} was located; the "
+                    "passages below, if any, come from the query instead."
+                )
+            return found
+
+        def by_query(held):
+            return retriever.search(
+                query or default_query, limit=limit, token_budget=budget, exclude=held)
+
+        attempts = []
+        if page is not None:
+            attempts.append(by_page)
+        if section:
+            attempts.append(by_section)
+        if query or not attempts:
+            attempts.append(by_query)
+        passages, withheld = self._read_with_ledger(retriever, owner_id, attempts)
+        if not passages and not withheld:
+            notes.append(_nothing_read_note(retriever, noun))
+        return passages, withheld, notes
 
     def _law_details_tool(self, arguments: dict, db: Session) -> str:
         """Read inside one law — the statute analogue of `get_circular_details`."""
@@ -1699,21 +1735,13 @@ class CorpusTools:
 
         budget = max(1, self.config.max_context_tokens // 4)
         retriever = ScopedLawRetriever(db, document)
-        section = str(arguments.get("section", "")).strip()
-        query = str(arguments.get("query", "")).strip()
-        limit = max(1, min(int(arguments.get("limit", 5)), 10))
-
-        attempts = []
-        if section:
-            attempts.append(lambda held: retriever.section(
-                section, token_budget=budget, exclude=held))
-        if query:
-            attempts.append(lambda held: retriever.search(
-                query, limit=limit, token_budget=budget, exclude=held))
-        if not query and not section:
-            attempts.append(lambda held: retriever.search(
-                document.title, limit=limit, token_budget=budget, exclude=held))
-        passages, withheld = self._read_with_ledger(retriever, document.id, attempts)
+        try:
+            passages, withheld, notes = self._drill_in(
+                retriever, document.id, arguments, budget=budget, noun="document",
+                default_query=document.title,
+            )
+        except ValueError as exc:
+            return json.dumps({"error": str(exc)})
 
         payload = {
             **noted,
@@ -1730,19 +1758,12 @@ class CorpusTools:
             "full_text_chars": len(version.content_text or ""),
             **_machine_read(version),
             "citation": f"[[law:{document.id}|{document.title}]]",
+            "pages": _page_span(retriever.pages),
             "passages": passages,
             "passage_count": len(passages),
         }
-        if section and not passages and not withheld:
-            payload["note"] = (
-                f"No provision numbered {section} was located in this document. The "
-                "passages below, if any, come from the query instead."
-            )
-        if not passages and not withheld:
-            payload["note"] = (
-                "Nothing in this document matched. Do not infer its contents — say what "
-                "you could not find."
-            )
+        if notes:
+            payload["note"] = " ".join(notes)
         payload.update(_provided_earlier_section(withheld, bool(passages)))
         return json.dumps(payload)
 

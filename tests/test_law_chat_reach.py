@@ -22,8 +22,10 @@ from datetime import datetime
 
 import pytest
 
+from sbpeye.ai import AIClient, AIConfig
 from sbpeye.chat_retrieval import LAW_NEIGHBOUR_CHUNKS, ScopedLawRetriever
 from sbpeye.models import RegDocument, RegDocumentVersion
+from sbpeye.scraper.laws import vectorize_law_document
 from sbpeye.search import backfill_fts, index_law_fts, search_engine
 
 from conftest import make_circular
@@ -524,3 +526,135 @@ def test_a_chapter_is_reached_by_the_name_a_reader_gives_it(db):
     assert _resolved(db, "Foreign Exchange Manual") == "fem"
     assert _resolved(db, "Foreign Exchange Manual Chapter 12") == "ch12"
     assert _resolved(db, "Foreign Exchange Manual - Imports") == "ch13"
+
+
+# ------------------------------------------------------- a law the store does not hold
+
+PAGED_ACT = f"[[SBPEYE_PAGE:19]]\n{MPC_COMPOSITION}\n[[SBPEYE_PAGE:20]]\n{MPC_QUORUM}"
+
+
+class UnindexedCollection:
+    """A store that answers, and holds none of this law: restored without its directory."""
+
+    def get(self, where=None, include=None):
+        return {"ids": [], "documents": [], "metadatas": []}
+
+    def query(self, **kwargs):
+        return {"ids": [[]], "metadatas": [[]]}
+
+
+class BrokenCollection:
+    def get(self, **kwargs):
+        raise RuntimeError("no such collection")
+
+    query = get
+
+
+def _open_law(db, **arguments):
+    client = AIClient(AIConfig(provider="openai", api_key="test", model="test"))
+    title = "State Bank of Pakistan Act, 1956"
+    return json.loads(client._execute_tool(
+        "open_document", {"document": title, **arguments}, db, None, "q"))
+
+
+@pytest.mark.parametrize("store", [UnindexedCollection, BrokenCollection])
+@pytest.mark.parametrize("arguments", [{"query": "committee quorum"}, {"section": "9D"}])
+def test_a_law_missing_from_the_index_is_read_from_its_stored_text(
+    db, monkeypatch, store, arguments
+):
+    """A missing index used to be reported as "Nothing in this document matched"."""
+    add_law(db, text_body=PAGED_ACT)
+    monkeypatch.setattr("sbpeye.chat_retrieval.collection", store())
+    monkeypatch.setattr(
+        "sbpeye.chat_retrieval.embedding_backend.embed_queries", lambda queries: [[0.0]])
+
+    payload = _open_law(db, **arguments)
+
+    text = " ".join(item["passage"] for item in payload["passages"])
+    assert "consist of the Governor" in text and "shall be four members" in text
+    assert [item["page"] for item in payload["passages"]] == [19, 20]
+    assert "note" not in payload
+
+
+def test_the_fallback_numbers_chunks_as_the_index_will(db, monkeypatch):
+    """The passage ledger is keyed on these ids, so they have to survive indexing."""
+    body = " ".join(f"Clause {n} the bank shall maintain adequate records." for n in range(200))
+    document = add_law(db, text_body=body)
+    monkeypatch.setattr("sbpeye.chat_retrieval.collection", UnindexedCollection())
+    written = {}
+
+    class Recorder(UnindexedCollection):
+        def add(self, *, documents, ids, **kwargs):
+            written.update(zip(ids, documents))
+
+        def delete(self, **kwargs):
+            pass
+
+    monkeypatch.setattr("sbpeye.scraper.circulars.collection", Recorder())
+    monkeypatch.setattr(
+        "sbpeye.scraper.circulars.embedding_backend.embed_documents",
+        lambda chunks: [[0.0] for _ in chunks])
+    vectorize_law_document(db, document)
+
+    retriever = ScopedLawRetriever(db, document)
+    read = {
+        retriever.chunk_ids([{"chunk_index": chunk.chunk_index}])[0]: chunk.text
+        for chunk in retriever._chunks
+    }
+    assert len(read) > 1 and read == written
+
+
+def test_no_match_and_no_text_are_different_answers(db, monkeypatch):
+    add_law(db, text_body=PAGED_ACT)
+    monkeypatch.setattr("sbpeye.chat_retrieval.collection", UnindexedCollection())
+    monkeypatch.setattr(
+        "sbpeye.chat_retrieval.embedding_backend.embed_queries", lambda queries: [[0.0]])
+    assert "matched" in _open_law(db, query="zebra")["note"]
+
+    version = db.query(RegDocumentVersion).one()
+    version.content_text = "[[SBPEYE_PAGE:1]]\n[[SBPEYE_PAGE:2]]\n"
+    db.commit()
+    note = _open_law(db, query="committee quorum")["note"]
+    assert "could not be read" in note and "matched" not in note
+
+
+# --------------------------------------------------------------------- a law by its page
+
+
+@pytest.fixture
+def paged_act(db, monkeypatch):
+    monkeypatch.setattr("sbpeye.chat_retrieval.collection", UnindexedCollection())
+    monkeypatch.setattr(
+        "sbpeye.chat_retrieval.embedding_backend.embed_queries", lambda queries: [[0.0]])
+    return add_law(db, text_body=PAGED_ACT)
+
+
+def test_a_law_opens_at_the_page_named(db, paged_act):
+    """The follow-up note gives a law's pages, so the reader has to accept one."""
+    payload = _open_law(db, page=20)
+    assert [item["page"] for item in payload["passages"]] == [20]
+    assert "shall be four members" in payload["passages"][0]["passage"]
+    assert payload["pages"] == {"first": 19, "last": 20, "count": 2}
+    assert "note" not in payload
+
+
+def test_a_page_the_law_does_not_have_is_said_not_swapped(db, paged_act):
+    payload = _open_law(db, page=99)
+    assert payload["passages"] == []
+    assert "No page 99 in this document (pages with text: 19-20)" in payload["note"]
+    assert "must be a number" in _open_law(db, page="last")["error"]
+
+
+def test_a_page_already_sent_is_named_not_repeated(db, paged_act):
+    client = AIClient(AIConfig(provider="openai", api_key="test", model="test"))
+    call = {"document": "State Bank of Pakistan Act, 1956", "page": 20}
+    client._execute_tool("open_document", call, db, None, "q")
+    again = json.loads(client._execute_tool("open_document", call, db, None, "q"))
+    assert again["passages"] == [] and "provided_earlier" in again
+    assert "No page" not in again.get("note", "")
+
+
+def test_a_missing_section_says_the_passages_came_from_the_query(db, paged_act):
+    payload = _open_law(db, section="77Z", query="committee quorum")
+    assert payload["passages"]
+    assert "77Z was located" in payload["note"]

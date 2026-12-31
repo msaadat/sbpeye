@@ -133,6 +133,34 @@ def test_every_productive_round_runs_to_the_ceiling(monkeypatch):
     assert stops == []
 
 
+@pytest.mark.parametrize("loop", ["_chat_impl", "_stream_chat_impl"])
+def test_each_step_says_which_round_it_ran_in(loop, monkeypatch):
+    """A step in the last round is how a stored answer shows it used every round."""
+    client = _client()
+    _run(client, loop, monkeypatch,
+         [_new_passage(f"p{i}") for i in range(_MAX_TOOL_ITERATIONS)])
+    assert [step["round"] for step in client.turn_steps] == list(
+        range(1, _MAX_TOOL_ITERATIONS + 1))
+
+    # The next turn on the same client counts from one again.
+    _run(client, loop, monkeypatch, [_new_passage("new"), _nothing])
+    assert [step["round"] for step in client.turn_steps] == [1, 2]
+
+
+def test_calls_made_together_share_a_round(monkeypatch):
+    client = _client()
+    monkeypatch.setattr(client, "_execute_tool", lambda *a, **k: json.dumps({"passages": []}))
+    calls = [
+        {"id": f"c{i}", "type": "function",
+         "function": {"name": "open_document", "arguments": "{}"}}
+        for i in range(2)
+    ]
+    for _ in range(2):
+        client._begin_round()
+        client._apply_tool_calls([], "", calls, None, None)
+    assert [step["round"] for step in client.turn_steps] == [1, 1, 2, 2]
+
+
 def test_a_turn_that_has_found_nothing_keeps_looking(monkeypatch):
     """Empty searches are the cue to rephrase — the one time another round is right."""
     rounds = [_empty_search, _empty_search, _new_passage("a"), _nothing]

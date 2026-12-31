@@ -24,7 +24,10 @@ citation tokens here are the real ones the frontend already knows how to resolve
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
+
+from .citation_handles import HANDLE_PATTERN, TOKEN_PATTERN
 
 # Bumped when the shape below changes in a way a stored row cannot be read as. The
 # reader tolerates an unknown version by refusing to render rather than guessing.
@@ -33,6 +36,11 @@ STEP_SCHEMA_VERSION = 1
 _MAX_HITS = 20
 _SNIPPET_CHARS = 280
 _ARGUMENT_CHARS = 200
+_SECTION_CHARS = 80
+# How the readers say the corpus holds nothing by that name (`corpus/readers.py`). Every
+# other error is about the call, not the document.
+_NOT_FOUND = ("Circular not found:", "No law, Act or regulation found")
+_MAX_SECTIONS = 12
 # Ranked arms of one `search_corpus` response, in the order the tool builds them.
 # A document can place in several; it is listed once, with every arm that found it.
 _SEARCH_ARMS = (
@@ -253,6 +261,78 @@ def _inventory_hits(payload: dict) -> list[dict]:
     return hits
 
 
+# One source inside `document_context`, the only payload that hands passages over as prose
+# (`chat_retrieval.build_chat_context`).
+_CONTEXT_SOURCE = re.compile(
+    rf"^Source: (?P<citation>{TOKEN_PATTERN.pattern})\n"
+    r"(?P<form>Full extracted text|Passage):\n(?P<opening>[^\n]{0,300})",
+    re.MULTILINE,
+)
+
+
+def _reads(kind: str, payload: dict) -> list[dict]:
+    """Which documents' *text* this call delivered, and the pages and sections it was.
+
+    Not the same as the hits: a search lists documents it found without handing any of
+    them over. `chat_memory` tells a follow-up question where earlier answers read, so a
+    row that carried only a title or a match window must not be recorded as read. Pointer
+    lists (`list_documents`, inventory) and value rows are never a reading.
+    """
+    found: dict[str, dict[str, Any]] = {}
+
+    def add(citation: Any, page: Any = None, section: Any = None, whole: bool = False,
+            circular: Any = None) -> None:
+        if not isinstance(citation, str) or not citation:
+            return
+        entry = found.setdefault(citation, {"citation": citation})
+        # "C6-Annex-A.pdf" means nothing without the circular it came with.
+        if circular and citation.startswith("[[attachment:"):
+            entry["circular"] = _clip(circular, 120)
+        if whole:
+            entry["whole"] = True
+        if isinstance(page, int):
+            pages = entry.setdefault("pages", [])
+            if page not in pages:
+                pages.append(page)
+        section = _clip(section, _SECTION_CHARS)
+        # A locator that is only the page number says nothing the page does not.
+        if section and not re.fullmatch(r"(?i)page \d+", section):
+            sections = entry.setdefault("sections", [])
+            if section not in sections and len(sections) < _MAX_SECTIONS:
+                sections.append(section)
+
+    if kind == "search_corpus":
+        for key in ("reference_matches", "lexical_results", "semantic_results", "results",
+                    "law_results"):
+            for row in _rows(payload, key):
+                if row.get("full_circular_text"):
+                    add(row.get("citation"), whole=True)
+                for item in _rows(row, "matching_passages") + _rows(row, "passages"):
+                    add(item.get("attachment_citation") or row.get("citation"),
+                        item.get("page"), item.get("locator"),
+                        circular=row.get("reference"))
+    elif kind == "search_selected_documents":
+        for row in _rows(payload, "results"):
+            if row.get("passage"):
+                add(row.get("citation"), row.get("page"))
+    elif kind in ("get_law_details", "read_attachment"):
+        citation = payload.get("attachment_citation") or payload.get("citation")
+        for item in _rows(payload, "passages"):
+            add(citation, item.get("page"), item.get("locator"), circular=payload.get("circular"))
+    elif kind == "get_circular_details":
+        if payload.get("content_preview"):
+            add(payload.get("citation"))
+        for match in _CONTEXT_SOURCE.finditer(str(payload.get("document_context") or "")):
+            # A chunk opens with its own reference: "C6-Annex-A.pdf. Page 8. …".
+            page = re.match(
+                rf"{re.escape((match.group(4) or '').strip())}\W*Page (\d+)\b", match["opening"]
+            )
+            whole = match["form"] != "Passage"
+            add(match["citation"], int(page[1]) if page and not whole else None,
+                whole=whole, circular=payload.get("reference"))
+    return list(found.values())[:_MAX_HITS]
+
+
 def _payload_kind(name: str, arguments: Any, payload: dict) -> str:
     """Which of the pre-R5a tools a call's payload came from, for digesting it.
 
@@ -347,6 +427,15 @@ def _compact_arguments(arguments: Any) -> dict:
     return compact
 
 
+def _requested_document(arguments: dict) -> str | None:
+    """The document a call named, unless it named it by handle: one lasts a single turn."""
+    for key in ("document", "circular_reference", "reference", "title"):
+        value = arguments.get(key)
+        if isinstance(value, str) and value:
+            return None if HANDLE_PATTERN.search(value) or TOKEN_PATTERN.search(value) else value
+    return None
+
+
 def build_step(
     name: str,
     arguments: Any,
@@ -385,6 +474,10 @@ def build_step(
     if error and not payload.get("candidates"):
         step["error"] = _clip(error, _SNIPPET_CHARS)
         step["summary"] = step["error"]
+        if str(error).startswith(_NOT_FOUND):
+            asked = _requested_document(step["arguments"])
+            if asked:
+                step["unmatched"] = asked
         return step
 
     kind = _payload_kind(name, arguments, payload)
@@ -394,6 +487,15 @@ def build_step(
     if omitted:
         step["omitted"] = omitted
     step["summary"] = _summary(kind, payload, step["hits"], omitted)
+    # Written even when empty: `chat_memory` reads its absence as a step from before the
+    # field, and guesses from the hits.
+    step["read"] = [] if error else _reads(kind, payload)
+    # The tool opened the closest thing it had, or nothing: the name asked for is not one
+    # the corpus knows, which is worth not asking again.
+    if payload.get("resolution_note"):
+        asked = _requested_document(step["arguments"])
+        if asked:
+            step["unmatched"] = asked
     if error:
         step["error"] = _clip(error, _SNIPPET_CHARS)
     # The tool says outright when its own list was cut short, and that outranks

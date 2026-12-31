@@ -50,6 +50,7 @@ SBPEye/
 │   ├── pdf.py                      # Opening PDFs: the one place PyMuPDF is opened, and its lock
 │   ├── ocr.py                      # Scanned pages read by a vision model: stored per file, merged into content_text
 │   ├── document_structure.py       # Headings, clause numbers and tables from a PDF or plain text
+│   ├── chat_memory.py              # What a follow-up is told about the reading behind earlier answers
 │   ├── corpus_tools.py             # Provider-free corpus reads for MCP: CorpusSession, analysis, relationships, files
 │   ├── mcp_server.py               # MCP server mounted at /mcp (read-only tools, audit, rate limits)
 │   ├── economic_data.py            # Looking up rates and series: what chat, MCP and the page read
@@ -128,7 +129,7 @@ turn.
 | Tool | Reaches | Notes |
 |---|---|---|
 | `search_corpus` | circulars **and** laws | Default search. Returns `lexical_results` / `semantic_results` (circulars, unfused, both ranks visible), `reference_matches`, and `law_results` (laws, RRF-fused, ranked separately — a rank among laws is not comparable with a rank among circulars). Department, tag and year (`start_year`/`end_year`) filters are circular-only and drop the law arm. `scope: "selected"` searches only the pinned circulars (was `search_selected_documents`); the parameter is withheld from the schema on a turn with no selection, and refused by `_execute_tool` if called anyway. |
-| `open_document` | one circular, attachment or law | Routes onto the three readers that were separate tools — `_read_circular` (was `get_circular_details`: letter, manifest, annexure passages for `query`), `_read_attachment` (was `read_attachment`: `page`, `section` ("4.11") or `query`, with `ATTACHMENT_NEIGHBOUR_CHUNKS` either side) and `_read_law` (was `get_law_details`: `query` or `section`, with `LAW_NEIGHBOUR_CHUNKS` either side, because a statute's sub-sections split across chunk boundaries). The prompt tells the model to open an instrument the question names by that name, not to search for it first (P17, 2026-09-27 R5a round). A handle decides by its kind; a circular given `page`/`section`/`attachment` reads inside its annexure. Free text goes through `_resolve_document`: this turn's `CitationHandles`, then a slug from history (circular or law), then a **law title before any circular** — the reference parser reads any word and number as a reference ("Chapter 12"), and a circular's title can contain an Act's name — then the reference parser, then the near-match fallbacks, each of which says so in `resolution_note`. A law listing row that is a circular opens as the circular. |
+| `open_document` | one circular, attachment or law | Routes onto the three readers that were separate tools — `_read_circular` (was `get_circular_details`: letter, manifest, annexure passages for `query`), `_read_attachment` (was `read_attachment`: `page`, `section` ("4.11") or `query`, with `ATTACHMENT_NEIGHBOUR_CHUNKS` either side) and `_read_law` (was `get_law_details`: `page`, `section` or `query`, through the same `_drill_in`, with `LAW_NEIGHBOUR_CHUNKS` either side, because a statute's sub-sections split across chunk boundaries). The prompt tells the model to open an instrument the question names by that name, not to search for it first (P17, 2026-09-27 R5a round). A handle decides by its kind; a circular given `page`/`section`/`attachment` reads inside its annexure. Free text goes through `_resolve_document`: this turn's `CitationHandles`, then a slug from history (circular or law), then a **law title before any circular** — the reference parser reads any word and number as a reference ("Chapter 12"), and a circular's title can contain an Act's name — then the reference parser, then the near-match fallbacks, each of which says so in `resolution_note`. A law listing row that is a circular opens as the circular. |
 | `list_documents` | pointer rows | Without `query`: circulars newest first, filtered by department, tag and years (was `get_latest_circulars` / `get_circulars_by_tag`). With `query`: the exhaustive inventory sweep (was `search_regulatory_inventory`) — "list all" questions only; rows are unreviewed pointers with one short excerpt. |
 | `query_regulatory_values` | circulars | Structured values. **Offered only while `circular_entities` covers `VALUES_TOOL_MIN_COVERAGE` of circulars** (0.19% on 2026-09-26, so withheld). |
 | `get_economic_data` | rates and series | The level of a market rate or statistic (`economic_data.lookup`): latest value with unit and date, and history when given a period. **Offered only once a rate is stored**; the prompt names it only then. A result has no citation, so `_note_round_result` records each figure as evidence itself, or C6 would end the turn. |
@@ -147,6 +148,8 @@ which the defining paragraph of a 63-page annexure was retrieved and then lost.
 hold the chunk the store wrote under that id: `ScopedChatRetriever` and
 `IndexedDocumentRetriever` (`chat_retrieval.py`) read their chunks *from* the store and
 fall back to `prepare_index_chunks` — never `prepare_reference_chunks` — when it has none.
+Laws and annexures both do; a law did not until 2026-12-31, so one missing from the store was
+reported as "nothing matched". `_nothing_read_note` keeps "no match" and "no readable text" apart.
 The scoped retriever once re-chunked locally at 350 words under the store's 130-word ids,
 so a vector hit on chunk 53 boosted a passage thirty pages away; every
 `get_circular_details` call ran with its semantic arm scrambled that way.
@@ -174,6 +177,16 @@ every chunk is held, is listed as already provided rather than re-sent, and what
 whole is written back to both ledgers; a repeat search row can *upgrade* to the letter
 (`letter_not_provided_earlier`). Pinned by `tests/test_document_ledger.py`.
 
+**Follow-up memory** (`chat_memory.py`). The conversation is replayed as message text only, so
+each step stored with an answer also records `read`: the documents whose *text* the call
+delivered, with pages and sections (`chat_steps._reads`; a hit that carried no text is not a
+reading). `research_note` folds the last `MAX_EARLIER_ANSWERS` answers' steps into a note in the
+system prompt, which also mints their handles, so an annexure cited earlier can be reopened by
+its handle. The note is pointers, never text, and writes nothing to the turn's ledgers: the
+model must open a document again before quoting it, and grounding still means read *this* turn.
+It takes at most a quarter of what the question leaves free, and the final synthesis goes
+without it. Pinned by `tests/test_chat_memory.py`.
+
 **Turn budget.** A chat turn is assembled from the selected-circular context plus one
 tool result per round, and the loop keeps every one of them, so the request grows
 monotonically — measured at iteration 1 ≈ 3k prompt tokens against iteration 5 ≈ 114k,
@@ -188,6 +201,9 @@ ceiling for a model with room for all of it, not a floor for one without. Chat's
 default of 4,000 — a number belonging to no model. Windows are probed once per
 (provider, base URL, model) per `_WINDOW_CACHE_TTL_SECONDS`, since a chat request builds
 its own `AIClient`. Pinned by `tests/test_chat_turn_budget.py`.
+Each stored research step carries the `round` it ran in (`_record_step`), so
+`chat_messages.steps_json` shows which answers used all `_MAX_TOOL_ITERATIONS` rounds without
+tracing being on. Steps stored before 2026-12-31 have no `round`.
 
 **Final synthesis.** A turn that exhausts `_MAX_TOOL_ITERATIONS` (5) — or whose last round
 added no new evidence (C6, `_round_added_nothing`, `tests/test_early_stop.py`) — falls through to a

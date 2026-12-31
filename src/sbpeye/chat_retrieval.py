@@ -820,7 +820,13 @@ class IndexedDocumentRetriever:
 
 
 class ScopedLawRetriever(IndexedDocumentRetriever):
-    """Retrieve passages from inside one law or regulation — see the base class."""
+    """Retrieve passages from inside one law or regulation — see the base class.
+
+    A law the store has not indexed (a database restored without its Chroma directory, an
+    embedding run that failed) is chunked from its stored text, as an attachment is.
+    Without that every read of it came back empty, and the model was told that nothing in
+    the law matched: a missing index reported as a silent statute.
+    """
 
     neighbour_chunks = LAW_NEIGHBOUR_CHUNKS
 
@@ -843,6 +849,13 @@ class ScopedLawRetriever(IndexedDocumentRetriever):
         if chunk_version_id and chunk_version_id != self.version.id:
             return False
         return True
+
+    def _fallback_document(self) -> dict | None:
+        # The indexer's own builder, so the chunks and their numbers are the ones the store
+        # will hold once the law is indexed. Lazy: it lives with the scraper.
+        from .scraper.laws import law_document
+
+        return law_document(self.document, self.version)
 
     def _where(self) -> dict:
         return {"document_id": self.document.id}

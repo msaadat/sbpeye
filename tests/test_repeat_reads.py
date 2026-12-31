@@ -137,7 +137,7 @@ def test_a_section_already_held_does_not_fall_through_to_the_query(db, act):
 
     assert second["passages"] == []
     assert second["provided_earlier"]["chunks"] == "3-7"
-    assert "No provision numbered" not in json.dumps(second)
+    assert "5 was located" not in json.dumps(second)
 
 
 def test_a_fresh_turn_starts_with_an_empty_ledger(db, act):

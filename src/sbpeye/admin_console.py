@@ -6,7 +6,11 @@ a number on Home and the list behind it come from the same rule.
 """
 
 import json
+import os
+import threading
+import time
 from datetime import datetime
+from weakref import WeakKeyDictionary
 
 from sqlalchemy import func
 from sqlalchemy.orm import Session
@@ -51,31 +55,88 @@ def schedule_payload(app_db: Session) -> dict:
 # ---------------------------------------------------------------------------- home
 
 
-def summary(db: Session, app_db: Session) -> dict:
-    from .database import collection
-    from .circular_jobs import preflight
+# Keep a single compact snapshot per corpus. Never cache ORM objects, file
+# contents or audit results. Job selection and verification always read live data.
+_SNAPSHOT_SECONDS = 30
+_snapshots = WeakKeyDictionary()
+_snapshot_lock = threading.Lock()
 
+
+def _revision(db):
+    from .database import collection, embedding_config
+    from .inventory.fingerprint import embedding_fingerprint
+
+    connection = db.connection()
+    driver = connection.connection.driver_connection
+    if driver.in_transaction:
+        return None  # Never publish a caller's uncommitted changes.
+    path = connection.engine.url.database
+    if not path or path == ":memory:":
+        revision = (id(driver), driver.total_changes)
+    else:
+        # A WAL commit usually leaves the main file untouched. Watch both
+        # files so CLI writes and checkpoints invalidate the snapshot too.
+        def stamp(filename):
+            try:
+                stat = os.stat(filename)
+                return stat.st_ino, stat.st_size, stat.st_mtime_ns
+            except FileNotFoundError:
+                return None
+        revision = stamp(path), stamp(path + "-wal")
+    return revision, collection.count(), embedding_fingerprint(embedding_config)
+
+
+def _build_snapshot(db):
     rows = assess(db)
     counts = {name: sum(1 for row in rows if rule(row)) for name, rule in FILTERS.items()}
-    search_state = ("different_model" if any(row["index_blocked"] for row in rows) else
-                    "empty" if counts["search"] and collection.count() == 0 else "outdated")
     try:
-        preflight(db)
+        circular_jobs.preflight(db)
         blocked = None
     except ValueError as exc:
         blocked = str(exc)
+    return {
+        "rows": [_circular_row(row) for row in rows],
+        "counts": counts,
+        "departments": sorted({row["department"] for row in rows if row["department"]}),
+        "index_blocked": any(row["index_blocked"] for row in rows),
+        "blocked": blocked,
+        "ai_missing": {feature: sum(1 for row in rows if eligible(row, "ai", [feature]))
+                       for feature in SYNC_GENERATION_FEATURES},
+    }
+
+
+def _snapshot(db):
+    # Serialize rebuilds so simultaneous Home and Content requests share one walk.
+    with _snapshot_lock:
+        engine = db.get_bind()
+        key = _revision(db)
+        cached = _snapshots.get(engine)
+        if key is not None and cached and cached[0] == key and time.monotonic() < cached[1]:
+            return cached[2]
+        snapshot = _build_snapshot(db)
+        if key is not None and key == _revision(db):
+            _snapshots[engine] = key, time.monotonic() + _SNAPSHOT_SECONDS, snapshot
+        return snapshot
+
+
+def summary(db: Session, app_db: Session) -> dict:
+    from .database import collection
+
+    snapshot = _snapshot(db)
+    counts = snapshot["counts"]
+    search_state = ("different_model" if snapshot["index_blocked"] else
+                    "empty" if counts["search"] and collection.count() == 0 else "outdated")
     last_full = db.query(MirrorAudit).filter(MirrorAudit.status == "success").order_by(
         MirrorAudit.started_at.desc()).first()
     return {
-        "circulars": len(rows),
+        "circulars": len(snapshot["rows"]),
         "laws": db.query(func.count(RegDocument.id)).filter(
             RegDocument.parent_id.is_(None), RegDocument.delisted_at.is_(None)).scalar() or 0,
         "problems": counts,
         "search_state": search_state,
         # Jobs refuse to start while pre-migration ids remain, whatever else is wrong.
-        "blocked": blocked,
-        "ai_missing": {feature: sum(1 for row in rows if eligible(row, "ai", [feature]))
-                       for feature in SYNC_GENERATION_FEATURES},
+        "blocked": snapshot["blocked"],
+        "ai_missing": snapshot["ai_missing"],
         "last_full_check": _utc(last_full.completed_at) if last_full else None,
         "failed_downloads": db.query(func.count(MirrorGap.id)).filter(
             MirrorGap.eligible.is_(True), MirrorGap.status == "failed").scalar() or 0,
@@ -88,11 +149,13 @@ def summary(db: Session, app_db: Session) -> dict:
 
 def circular_list(db: Session, *, show: str = "all", q: str = "", department: str = "",
                   page: int = 1, per_page: int = 25) -> dict:
-    rows = assess(db)
-    counts = {"all": len(rows), **{name: sum(1 for row in rows if rule(row)) for name, rule in FILTERS.items()}}
-    departments = sorted({row["department"] for row in rows if row["department"]})
-    if show != "all":
-        rows = [row for row in rows if FILTERS[show](row)]
+    snapshot = _snapshot(db)
+    rows = snapshot["rows"]
+    counts = {"all": len(rows), **snapshot["counts"]}
+    if show == "no_summary":
+        rows = [row for row in rows if eligible(row, "ai", ["summary"])]
+    elif show != "all":
+        rows = [row for row in rows if show in row["problems"]]
     if department:
         rows = [row for row in rows if row["department"] == department]
     words = q.lower().split()
@@ -101,9 +164,9 @@ def circular_list(db: Session, *, show: str = "all", q: str = "", department: st
                 if all(word in f"{row['reference'] or ''} {row['title'] or ''}".lower() for word in words)]
     start = (page - 1) * per_page
     return {
-        "items": [_circular_row(row) for row in rows[start:start + per_page]],
+        "items": rows[start:start + per_page],
         "total": len(rows), "page": page, "per_page": per_page,
-        "counts": counts, "departments": departments,
+        "counts": counts, "departments": snapshot["departments"],
     }
 
 
@@ -227,7 +290,7 @@ def running(db: Session) -> dict | None:
     if not job and not audit:
         return None
     row = _sync_row(job) if job else _audit_row(audit)
-    return {**row, "cancelling": circular_jobs.is_cancelling(row["id"])}
+    return {**row, "cancelling": bool(job and job.cancel_requested) or circular_jobs.is_cancelling(row["id"])}
 
 
 def activity(db: Session, limit: int = 25) -> dict:

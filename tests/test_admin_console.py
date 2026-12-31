@@ -489,3 +489,55 @@ def test_a_refusal_because_a_job_is_running_says_so(client):
     assert response.status_code == 409
     assert response.json()["error"] != "The request could not be completed."
     assert "running" in response.json()["error"]
+
+
+def test_home_and_content_share_health_until_corpus_changes(db_factory, monkeypatch):
+    calls = []
+    original = admin_console.assess
+
+    def counted(db):
+        calls.append(1)
+        return original(db)
+
+    monkeypatch.setattr(admin_console, "assess", counted)
+    with db_factory() as db:
+        _add(db, "a")
+        db.commit()
+        assert admin_console.summary(db, db)["problems"]["no_summary"] == 1
+    with db_factory() as db:
+        assert admin_console.circular_list(db, show="no_summary")["total"] == 1
+        assert len(calls) == 1
+        db.get(Circular, "a").summary = "done"
+        db.commit()
+        assert admin_console.circular_list(db, show="no_summary")["total"] == 0
+        assert len(calls) == 2
+        monkeypatch.setattr(admin_console, "_SNAPSHOT_SECONDS", 0)
+        _add(db, "b")
+        db.commit()
+        assert admin_console.summary(db, db)["circulars"] == 2
+        assert admin_console.circular_list(db)["total"] == 2
+        assert len(calls) == 4
+
+
+def test_snapshot_detects_cli_write_in_wal(tmp_path):
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+    from sbpeye.database import Base
+    import sqlite3
+
+    path = tmp_path / "corpus.db"
+    engine = create_engine(f"sqlite:///{path}")
+    try:
+        with engine.connect() as conn:
+            conn.exec_driver_sql("PRAGMA journal_mode=WAL")
+        Base.metadata.create_all(engine)
+        with Session(engine) as db:
+            _add(db, "one")
+            db.commit()
+            assert admin_console.circular_list(db)["counts"]["no_summary"] == 1
+            with sqlite3.connect(path) as other:
+                other.execute("UPDATE circulars SET summary='done'")
+            other.close()
+            assert admin_console.circular_list(db)["counts"]["no_summary"] == 0
+    finally:
+        engine.dispose()

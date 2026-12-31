@@ -235,3 +235,68 @@ def test_attachment_batch_works_from_a_refetched_page(db_factory, monkeypatch, t
             with pytest.raises(RuntimeError, match="could not be downloaded"):
                 service.perform(db, "one", "attachments", [])
             assert [a.filename for a in db.query(Attachment)] == ["Annex_1.pdf"]
+
+
+def test_scoped_index_check_skips_ai_but_blocks_other_model(db_factory, monkeypatch):
+    from sbpeye.models import SemanticIndexSource
+    monkeypatch.setattr(service, "chain_states", lambda *a: pytest.fail("computed all chains"))
+    with db_factory() as db:
+        add_circular(db, "selected")
+        db.add(SemanticIndexSource(id="elsewhere", source_kind="circular", source_id="other",
+                                   logical_kind="circular", logical_document_id="other",
+                                   embedding_fingerprint="different"))
+        db.commit()
+        with pytest.raises(ValueError, match="Embedding configuration"):
+            service.perform(db, "selected", "index", [])
+
+
+def test_scoped_chain_checks_include_unselected_members(db_factory):
+    from sbpeye.models import CircularRelationship
+    with db_factory() as db:
+        for identity in ("base", "later", "unrelated"):
+            add_circular(db, identity)
+        db.add(CircularRelationship(source_id="later", target_id="base", type="amends"))
+        db.commit()
+        assert service.chain_states(db) == {"base": "missing"}
+        assert service.chain_states(db, {"base"}) == {"base": "missing"}
+        assert service.chain_states(db, {"later"}) == {}
+
+
+def test_fts_hints_are_validated_after_replacement(db_factory):
+    from sbpeye.search import index_circular_fts
+    from sqlalchemy import text
+    with db_factory() as db:
+        for identity in ("one", "two"):
+            index_circular_fts(db, add_circular(db, identity))
+        hints = dict(db.execute(text("SELECT circular_id, rowid FROM circulars_fts")).all())
+        db.info["maintenance_fts_rowids"] = hints
+        assert service.assess(db, ids=["one"], verify=True)[0]["keyword"] == "verified"
+        hints["one"] = hints["two"]
+        assert service.assess(db, ids=["one"], verify=True)[0]["keyword"] == "verified"
+        db.execute(text("DELETE FROM circulars_fts WHERE circular_id='one'"))
+        db.commit()
+        assert service.assess(db, ids=["one"], verify=True)[0]["keyword"] == "missing"
+
+
+@pytest.mark.parametrize("remote", [True, False])
+def test_batch_cancellation_stops_after_current_item(db_factory, monkeypatch, remote):
+    monkeypatch.setattr("sbpeye.circular_jobs.preflight", lambda db: None)
+    with db_factory() as db:
+        for identity in ("one", "two"):
+            add_circular(db, identity)
+        job_id = service.create_job(db, service.BatchRequest(action="attachments", newest=0)).job_id
+
+    def perform(*args):
+        if remote:
+            with db_factory() as db:
+                db.query(SyncStatus).filter_by(job_id=job_id).update({"cancel_requested": 1})
+                db.commit()
+        else:
+            service.cancel_job(job_id)
+
+    monkeypatch.setattr(service, "perform", perform)
+    service.run_job(job_id, db_factory)
+    with db_factory() as db:
+        job = db.query(SyncStatus).filter_by(job_id=job_id).one()
+        assert job.status == "cancelled"
+        assert [row["status"] for row in json.loads(job.progress)["items"]] == ["completed", "pending"]

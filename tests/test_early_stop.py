@@ -167,3 +167,62 @@ def test_a_document_cited_by_a_ledgerless_tool_is_new_evidence(monkeypatch):
 
     # Round 2 cited a new circular; round 3 cited the same one again, and stopped.
     assert stops == [{"reason": "no_new_evidence", "iteration": 3, "evidence_items": 2}]
+
+
+@pytest.mark.parametrize("loop", ["_chat_impl", "_stream_chat_impl"])
+def test_chat_returns_connection_before_each_provider_call(db_factory, monkeypatch, loop):
+    from sqlalchemy import text
+
+    client = _client()
+    stages = []
+    provider = _provider(stages, lambda i: "search_corpus")
+    with db_factory() as db:
+        db.info["chat_read_only"] = True
+
+        def create(**kwargs):
+            assert not db.in_transaction()
+            return provider(**kwargs)
+
+        def read(*args):
+            db.execute(text("SELECT 1"))
+            return _new_passage("a")(client)
+
+        monkeypatch.setattr(client, "_create_traced_completion", create)
+        monkeypatch.setattr(client, "_execute_tool", read)
+        db.execute(text("SELECT 1"))
+        result = getattr(client, loop)([{"role": "user", "content": "q"}], db)
+        if loop == "_stream_chat_impl":
+            list(result)
+        assert stages == ["chat.iteration.1", "chat.iteration.2", "chat.final_synthesis"]
+
+
+@pytest.mark.parametrize("path", ["/api/chat", "/api/chat/stream"])
+def test_chat_routes_release_history_and_context_before_generation(client, monkeypatch, path):
+    from sqlalchemy import text
+    from sbpeye.api import chat
+    from conftest import FakeAIClient
+
+    http, _ = client
+    history = chat._generation_history
+    reads = []
+
+    def capture(db, identity):
+        reads.append(db)
+        return history(db, identity)
+
+    def context(db, *args):
+        db.execute(text("SELECT 1"))
+        reads.append(db)
+        return ""
+
+    def answer(self, messages, db, **kwargs):
+        assert messages == [{"role": "user", "content": "test"}]
+        assert len(reads) == 2 and all(not session.in_transaction() for session in reads)
+        return "connections released"
+
+    monkeypatch.setattr(chat, "_generation_history", capture)
+    monkeypatch.setattr(chat, "_build_chat_circulars_context", context)
+    monkeypatch.setattr(FakeAIClient, "chat", answer)
+    monkeypatch.setattr(FakeAIClient, "stream_chat", lambda *a, **kw: iter([answer(*a, **kw)]))
+    response = http.post(path, json={"message": "test"})
+    assert "connections released" in response.text

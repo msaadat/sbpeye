@@ -548,6 +548,7 @@ class SyncStatus(Base):
     parameters = Column(Text, nullable=True)
     selection = Column(Text, nullable=True)
     progress = Column(Text, nullable=True)
+    cancel_requested = Column(Integer, default=0, nullable=False)
     processed_count = Column(Integer, nullable=True)
     skipped_count = Column(Integer, nullable=True)
     error_count = Column(Integer, nullable=True)
@@ -805,7 +806,7 @@ class SemanticIndexSource(Base):
     version_id = Column(String, nullable=True)
     content_hash = Column(String, nullable=True)
     chunker_version = Column(String, nullable=True)
-    embedding_fingerprint = Column(String, nullable=True)
+    embedding_fingerprint = Column(String, nullable=True, index=True)
     expected_chunks = Column(Integer, nullable=False, default=0)
     indexed_chunks = Column(Integer, nullable=False, default=0)
     # indexed | empty | unsupported | extraction_error | index_error | stale

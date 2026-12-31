@@ -1162,6 +1162,13 @@ class AIClient(GenerationMixin, CorpusTools):
                 messages, db, circulars_context, selected_circular_ids
             )
 
+    @staticmethod
+    def _release_chat_reads(db):
+        # Only HTTP chat owns a dedicated read-only session. Library callers
+        # may have pending writes or an outer transaction that must survive.
+        if isinstance(db, Session) and db.info.get("chat_read_only"):
+            db.rollback()
+
     def _start_chat_turn(self, messages, db, circulars_context, selected_circular_ids):
         handles = CitationHandles()
         # One turn, one ledger. `AIClient` is built per request so this is already empty,
@@ -1174,6 +1181,7 @@ class AIClient(GenerationMixin, CorpusTools):
         self._turn_steps = []
         # Once per turn: the values gate is a query, and the offer must not change mid-turn.
         turn_tools = tools_for_turn(selected_circular_ids, db)
+        self._release_chat_reads(db)
         full_messages = self._chat_full_messages(
             messages, circulars_context, selected_circular_ids, handles
         )
@@ -1235,6 +1243,7 @@ class AIClient(GenerationMixin, CorpusTools):
                 selected_circular_ids,
                 handles,
             )
+            self._release_chat_reads(db)
             if not budget.charge(full_messages):
                 emit_event("early_stop", {"reason": "input_budget", "iteration": iteration + 1},
                            stage="chat.tools")
@@ -1397,6 +1406,7 @@ class AIClient(GenerationMixin, CorpusTools):
                 selected_circular_ids,
                 handles,
             )
+            self._release_chat_reads(db)
             if not budget.charge(full_messages):
                 emit_event("early_stop", {"reason": "input_budget", "iteration": iteration + 1},
                            stage="chat.tools")

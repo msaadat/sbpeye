@@ -422,6 +422,7 @@ def _ensure_columns(bind=None):
                 ("completed_at", "DATETIME"),
                 ("error", "TEXT"),
                 ("parameters", "TEXT"),
+                ("cancel_requested", "INTEGER NOT NULL DEFAULT 0"),
                 ("processed_count", "INTEGER"),
                 ("skipped_count", "INTEGER"),
                 ("error_count", "INTEGER"),
@@ -575,6 +576,9 @@ def _ensure_columns(bind=None):
         for statement in (
             "CREATE INDEX IF NOT EXISTS ix_sis_logical ON semantic_index_sources "
             "(logical_kind, logical_document_id)",
+            "CREATE INDEX IF NOT EXISTS ix_semantic_index_sources_source_id ON semantic_index_sources (source_id)",
+            "CREATE INDEX IF NOT EXISTS ix_semantic_index_sources_embedding_fingerprint "
+            "ON semantic_index_sources (embedding_fingerprint)",
             "CREATE INDEX IF NOT EXISTS ix_sis_status ON semantic_index_sources (status)",
             "CREATE INDEX IF NOT EXISTS ix_sis_source ON semantic_index_sources "
             "(source_kind, source_id)",

@@ -13,7 +13,7 @@ from datetime import datetime
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
-from sqlalchemy import text
+from sqlalchemy import bindparam, func, or_, text
 from sqlalchemy.orm import selectinload
 
 from .models import Circular, SyncStatus, SemanticIndexSource, AIGenerationJob
@@ -78,36 +78,68 @@ def attachment_state(circular):
     return state, rows
 
 
-def chain_states(db):
+def chain_states(db, ids=None):
     """Batch the same directed ancestry/descendant walk used by resolve_chain."""
     from .models import CircularRelationship, CircularConsolidation
-    from .consolidation import CHAIN_MAX_MEMBERS, CHAIN_RELATIONSHIP_TYPES
-    ancestors, descendants = defaultdict(set), defaultdict(set)
-    for source, target in db.query(CircularRelationship.source_id, CircularRelationship.target_id).filter(
-            CircularRelationship.type.in_(CHAIN_RELATIONSHIP_TYPES), CircularRelationship.target_id.isnot(None)):
-        ancestors[source].add(target)
-        descendants[target].add(source)
-    dates = dict(db.query(Circular.id, Circular.date))
-    saved = {c.chain_id: c for c in db.query(CircularConsolidation)}
-    def closure(seen, edges):
-        frontier = set(seen)
-        while frontier and len(seen) <= CHAIN_MAX_MEMBERS:
-            frontier = set().union(*(edges.get(i, set()) for i in frontier)) - seen
-            seen |= frontier
-        return seen
+    from .consolidation import CHAIN_MAX_MEMBERS, CHAIN_RELATIONSHIP_TYPES, _closure
+
+    # A few indexed walks are cheaper than building the whole graph for one
+    # document. Large selections share the adjacency lists instead.
+    if ids is not None and len(ids) <= 5:
+        candidates = ids
+        chains = {}
+        for identity in candidates:
+            bases = _closure(db, {identity}, forward=False)
+            chains[identity] = _closure(db, bases, forward=True)
+        dates = dict(db.query(Circular.id, Circular.date).filter(
+            Circular.id.in_(set().union(*chains.values()))))
+        members_for = chains.__getitem__
+    else:
+        ancestors, descendants = defaultdict(set), defaultdict(set)
+        edges = db.query(CircularRelationship.source_id, CircularRelationship.target_id).filter(
+            CircularRelationship.type.in_(CHAIN_RELATIONSHIP_TYPES), CircularRelationship.target_id.isnot(None))
+        for source, target in edges:
+            ancestors[source].add(target)
+            descendants[target].add(source)
+        candidates = set(ancestors) | set(descendants)
+        if ids is not None:
+            candidates.intersection_update(ids)
+        if not candidates:
+            return {}
+        dates = dict(db.query(Circular.id, Circular.date))
+
+        def closure(seen, edges):
+            frontier = set(seen)
+            while frontier and len(seen) <= CHAIN_MAX_MEMBERS:
+                frontier = set().union(*(edges.get(i, set()) for i in frontier)) - seen
+                seen |= frontier
+            return seen
+        def members_for(identity):
+            return closure(closure({identity}, ancestors), descendants)
+
+    query = db.query(CircularConsolidation.chain_id, CircularConsolidation.member_ids,
+                     CircularConsolidation.stale)
+    if ids is not None:
+        query = query.filter(CircularConsolidation.chain_id.in_(candidates))
+    saved = {c.chain_id: c for c in query}
+
     states = {}
-    for identity in set(ancestors) | set(descendants):
-        members = closure(closure({identity}, ancestors), descendants)
-        ordered = sorted((i for i in members if i in dates), key=lambda i: (dates[i] or datetime.min, i))
-        if len(ordered) < 2 or ordered[0] != identity:
+    for identity in candidates:
+        members = members_for(identity)
+        members.intersection_update(dates)
+        if len(members) < 2 or identity not in members:
             continue
+        first = (dates[identity] or datetime.min, identity)
+        if any((dates[i] or datetime.min, i) < first for i in members):
+            continue
+        ordered = sorted(members, key=lambda i: (dates[i] or datetime.min, i))
         saved_chain = saved.get(identity)
         states[identity] = ("blocked" if len(ordered) > CHAIN_MAX_MEMBERS else
                             "completed" if saved_chain and not saved_chain.stale and json.loads(saved_chain.member_ids) == ordered else "missing")
     return states
 
 
-def _held_sources(collection, records):
+def _held_sources(collection, claimed):
     """Which sources really have entries, or None when the ledger can be believed.
 
     The ledger outlives the store it describes: restore a database without its Chroma
@@ -115,7 +147,6 @@ def _held_sources(collection, records):
     two circulars back. Comparing totals is cheap, so the ids are read only when the store
     holds fewer entries than the ledger claims.
     """
-    claimed = sum(record.indexed_chunks or 0 for record in records if record.status == "indexed")
     total = collection.count()
     if total >= claimed:
         return None
@@ -126,7 +157,39 @@ def _held_sources(collection, records):
     return held
 
 
-def assess(db, source_job_id=None, ids=None, verify=False):
+def _incompatible(db, fingerprint):
+    # This safety check is global even for a repair of just one source.
+    # Two indexed ranges skip the entire run of matching fingerprints.
+    ledger = SemanticIndexSource
+    return db.query(ledger.id).filter(
+        or_((ledger.embedding_fingerprint > "") & (ledger.embedding_fingerprint < fingerprint),
+            ledger.embedding_fingerprint > fingerprint)
+    ).first() is not None
+
+
+def _fts_rows(db, selected, verify):
+    if not db.execute(text("SELECT 1 FROM sqlite_master WHERE name='circulars_fts'")).first():
+        return {}
+    columns = "circular_id,title,reference,body" if verify else "circular_id"
+    sql = f"SELECT {columns} FROM circulars_fts"
+    if selected is None:
+        return {r[0]: tuple(r[1:]) for r in db.execute(text(sql))}
+    # The UUID is unindexed in FTS5. A batch shares rowid hints, but writes
+    # can replace rows, so validate each hit and retry misses by UUID.
+    hints = db.info.get("maintenance_fts_rowids", {})
+    rowids = [hints[i] for i in selected if i in hints]
+    found = {}
+    if rowids:
+        stmt = text(sql + " WHERE rowid IN :ids").bindparams(bindparam("ids", expanding=True))
+        found = {r[0]: tuple(r[1:]) for r in db.execute(stmt, {"ids": rowids}) if r[0] in selected}
+    missing = selected.difference(found)
+    if missing:
+        stmt = text(sql + " WHERE circular_id IN :ids").bindparams(bindparam("ids", expanding=True))
+        found.update({r[0]: tuple(r[1:]) for r in db.execute(stmt, {"ids": sorted(missing)})})
+    return found
+
+
+def assess(db, source_job_id=None, ids=None, verify=False, *, include_ai=True):
     from .database import embedding_config, collection
     from .inventory.fingerprint import content_hash, embedding_fingerprint, CHUNKER_VERSION
     from .checklist import prepare_index_chunks
@@ -142,10 +205,28 @@ def assess(db, source_job_id=None, ids=None, verify=False):
     if ids is not None:
         query = query.filter(Circular.id.in_(ids))
     circulars = query.order_by(Circular.date.desc(), Circular.id).all()
-    ledger = {r.source_id: r for r in db.query(SemanticIndexSource).all()}
+    if not circulars:
+        return []
+    selected = {c.id for c in circulars} if ids is not None or source_job_id else None
+    model = SemanticIndexSource
+    records = db.query(model.source_id, model.status, model.content_hash, model.chunker_version,
+                       model.embedding_fingerprint, model.indexed_chunks)
+    if selected is not None:
+        sources = selected | {a.id for c in circulars for a in c.attachments}
+        records = records.filter(model.source_id.in_(sources))
+    ledger = {r.source_id: r for r in records}
     fp = embedding_fingerprint(embedding_config)
-    incompatible = any(r.embedding_fingerprint and r.embedding_fingerprint != fp for r in ledger.values())
-    held = None if verify else _held_sources(collection, ledger.values())
+    if selected is None:
+        incompatible = any(r.embedding_fingerprint and r.embedding_fingerprint != fp for r in ledger.values())
+    else:
+        incompatible = _incompatible(db, fp)
+    held = None
+    if not verify:
+        if selected is None:
+            claimed = sum(r.indexed_chunks or 0 for r in ledger.values() if r.status == "indexed")
+        else:
+            claimed = db.query(func.sum(model.indexed_chunks)).filter(model.status == "indexed").scalar() or 0
+        held = _held_sources(collection, claimed)
     stored = None
     if verify:
         stored = {}
@@ -163,23 +244,27 @@ def assess(db, source_job_id=None, ids=None, verify=False):
                     break
                 retain(page)
                 offset += len(page["ids"])
-    fts_exists = db.execute(text("SELECT name FROM sqlite_master WHERE name='circulars_fts'")).first()
-    columns = "circular_id,title,reference,body" if verify else "circular_id"
-    fts = {r[0]: tuple(r[1:]) for r in db.execute(text(f"SELECT {columns} FROM circulars_fts"))} if fts_exists else {}
-    jobs = db.query(AIGenerationJob).filter(AIGenerationJob.circular_id.isnot(None)).order_by(AIGenerationJob.created_at).all()
-    latest = {(j.circular_id, j.feature): j for j in jobs}
-    consolidations = chain_states(db)
+    fts = _fts_rows(db, selected, verify)
+    latest = {}
+    if include_ai:
+        job = AIGenerationJob
+        jobs = db.query(job.circular_id, job.feature, job.status).filter(job.circular_id.isnot(None))
+        if selected is not None:
+            jobs = jobs.filter(job.circular_id.in_(selected))
+        latest = {(j.circular_id, j.feature): j for j in jobs.order_by(job.created_at)}
+        consolidations = chain_states(db, selected)
     result = []
     for c in circulars:
         attachments, details = attachment_state(c)
         ai = {}
-        for feature in GENERATION_FEATURES:
-            job = latest.get((c.id, feature))
-            ai[feature] = ("running" if job and job.status in {"queued", "running"} else
-                           "completed" if ai_done(c, feature) else
-                           "blocked" if not (c.content_text or "").strip() else
-                           "failed" if job and job.status == "failed" else "missing")
-        ai["consolidation"] = consolidations.get(c.id, "not_applicable")
+        if include_ai:
+            for feature in GENERATION_FEATURES:
+                job = latest.get((c.id, feature))
+                ai[feature] = ("running" if job and job.status in {"queued", "running"} else
+                               "completed" if ai_done(c, feature) else
+                               "blocked" if not (c.content_text or "").strip() else
+                               "failed" if job and job.status == "failed" else "missing")
+            ai["consolidation"] = consolidations.get(c.id, "not_applicable")
         sources = [(c.id, c.content_text or "", "Circular body")]
         sources += [(a.id, a.content_text or "", a.filename) for a in c.attachments]
         vectors = []
@@ -240,12 +325,16 @@ def create_job(db, request):
     ids = request.ids
     if request.newest is not None:
         # Assessed without `verify`, which is what the console's counts are made from.
-        ids = [r["id"] for r in assess(db) if eligible(r, request.action, request.features)]
-        ids = ids[:request.newest] if request.newest else ids
+        rows = [r for r in assess(db, include_ai=request.action == "ai")
+                if eligible(r, request.action, request.features)]
+        if request.newest:
+            rows = rows[:request.newest]
+        ids = [r["id"] for r in rows]
     if db.query(AIGenerationJob.id).filter(AIGenerationJob.circular_id.in_(ids),
             AIGenerationJob.status.in_(["queued", "running"])).first():
         raise ValueError("Analysis is already running for a selected circular. Wait for it to finish.")
-    rows = assess(db, ids=ids, verify=request.action == "index")
+    if request.newest is None or request.action == "index":
+        rows = assess(db, ids=ids, verify=request.action == "index", include_ai=request.action == "ai")
     if request.action != "ai" and any(r["index_blocked"] for r in rows):
         raise ValueError("Embedding configuration differs from the stored index. Resolve it before work that writes vectors.")
     selected = [r["id"] for r in rows if eligible(r, request.action, request.features)]
@@ -277,9 +366,11 @@ def perform(db, identity, action, features):
         raise ValueError("Circular no longer present")
     if action == "repair":
         # In this order: text and files that arrive are what the index is then checked against.
-        for step in REPAIRS:
-            if eligible(assess(db, ids=[identity])[0], step):
-                perform(db, identity, step, features)
+        if not (circular.content_text or "").strip():
+            perform(db, identity, "body", features)
+        if attachment_state(circular)[0] in {"unscanned", "needs_files"}:
+            perform(db, identity, "attachments", features)
+        perform(db, identity, "index", features)
         return
     if action == "body":
         from .scraper.circulars import process_circular
@@ -326,9 +417,11 @@ def perform(db, identity, action, features):
         if any((a.content_text or "").strip() and not a.is_vectorized for a in circular.attachments):
             raise RuntimeError("Attachment text saved but vector indexing failed")
         return
-    row = assess(db, ids=[identity], verify=True)[0]
+    row = assess(db, ids=[identity], verify=True, include_ai=False)[0]
     if row["index_blocked"]:
         raise ValueError("Embedding configuration differs from the stored index; a full rebuild is required")
+    if not eligible(row, "index"):
+        return
     if row["keyword"] in {"missing", "stale"}:
         index_circular_fts(db, circular)
     for source in row["vectors"]:
@@ -338,7 +431,7 @@ def perform(db, identity, action, features):
               vectorize_attachment(db, next(a for a in circular.attachments if a.id == source["id"]), refresh_fts=False))
         if not ok:
             raise RuntimeError(f"Index repair failed: {source['label']}")
-    checked = assess(db, ids=[identity], verify=True)[0]
+    checked = assess(db, ids=[identity], verify=True, include_ai=False)[0]
     if eligible(checked, "index"):
         raise RuntimeError("Index verification still reports outstanding work")
 
@@ -348,7 +441,13 @@ def run_job(identity, factory):
     with factory() as db:
         job = db.query(SyncStatus).filter_by(job_id=identity).one()
         options = json.loads(job.parameters)
-        items = json.loads(job.progress)["items"]
+        initial = json.loads(job.progress)
+        items = initial["items"]
+        rowids = {}
+        if options["action"] in {"index", "repair"} and db.execute(
+            text("SELECT 1 FROM sqlite_master WHERE name='circulars_fts'")
+        ).first():
+            rowids = dict(db.execute(text("SELECT circular_id, rowid FROM circulars_fts")).all())
         job.status = "running"
         db.commit()
     # Outcomes are rewritten as one document, so a batch of thousands saves about once a
@@ -361,8 +460,9 @@ def run_job(identity, factory):
         if time.monotonic() - last_save < 1:
             return
         with factory() as db:
-            job = db.query(SyncStatus).filter_by(job_id=identity).one()
-            job.progress = dumps({"items": items, "batch": batch, "cancel_requested": cancel.is_set()})
+            db.query(SyncStatus).filter_by(job_id=identity).update({
+                SyncStatus.progress: dumps({"items": items, "batch": batch, "cancel_requested": cancel.is_set()})
+            }, synchronize_session=False)
             db.commit()
         last_save = time.monotonic()
 
@@ -370,16 +470,22 @@ def run_job(identity, factory):
     with _events_lock:
         cancel = _cancel_events.setdefault(identity, threading.Event())
     try:
+        # Keep legacy requests and the in-process event. A cancellation from
+        # another process only needs a scalar read, independent of batch size.
+        if initial.get("cancel_requested"):
+            cancel.set()
         for offset, item in enumerate(items):
+            if cancel.is_set():
+                break
             with factory() as db:
-                job = db.query(SyncStatus).filter_by(job_id=identity).one()
-                if cancel.is_set() or json.loads(job.progress).get("cancel_requested"):
+                if db.query(SyncStatus.cancel_requested).filter_by(job_id=identity).scalar():
                     cancel.set()
                     break
             item["status"] = "running"
             save(offset // options["size"] + 1)
             try:
                 with factory() as db, http_job(pacer):
+                    db.info["maintenance_fts_rowids"] = rowids
                     perform(db, item["id"], options["action"], [item["feature"]] if item.get("feature") else options["features"])
                 item["status"] = "completed"
             except Exception as exc:
@@ -388,6 +494,8 @@ def run_job(identity, factory):
         with factory() as db:
             job = db.query(SyncStatus).filter_by(job_id=identity).one()
             progress = json.loads(job.progress)
+            if job.cancel_requested:
+                cancel.set()
             counts = Counter(i["status"] for i in items)
             job.status = ("success" if counts["completed"] == len(items) else
                           "cancelled" if cancel.is_set() else "failed")

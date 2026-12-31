@@ -279,6 +279,19 @@ def _ordered_chat_messages(app_db: Session, session_id: str) -> list[ChatMessage
     ).order_by(ChatMessage.created_at, ChatMessage.id).all()
 
 
+def _generation_history(app_db: Session, session_id: str) -> list[dict]:
+    """Read only prompt fields and return the connection before provider I/O.
+
+    Both routes have already committed the user message. Rollback ends just the
+    history read and keeps the blocking route's session object attached for saving.
+    """
+    rows = app_db.query(ChatMessage.role, ChatMessage.content).filter(
+        ChatMessage.session_id == session_id
+    ).order_by(ChatMessage.created_at, ChatMessage.id).all()
+    app_db.rollback()
+    return [{"role": row.role, "content": row.content} for row in rows]
+
+
 def _truncate_chat_messages(
     app_db: Session,
     session_id: str,
@@ -577,12 +590,14 @@ def chat_message(
                 "user_message": message,
                 "selected_circular_ids": turn_circular_ids,
             }, stage="chat.context")
-            messages = _ordered_chat_messages(app_db, session_id)
-            chat_messages = [{"role": m.role, "content": m.content} for m in messages]
+            chat_messages = _generation_history(app_db, session_id)
+            db.rollback()  # Selection and reference resolution are read-only.
             client = get_ai_client_for_user(user)
             circulars_context = _build_chat_circulars_context(
                 db, turn_circular_ids, message, client.config.max_context_tokens
             )
+            db.rollback()
+            db.info["chat_read_only"] = True
             response_text = client.chat(
                 chat_messages, db, circulars_context=circulars_context,
                 selected_circular_ids=turn_circular_ids,
@@ -668,7 +683,12 @@ def chat_message_stream(
             circular_ids=json.dumps(circular_ids) if circular_ids else None,
         )
         app_db.add(user_msg)
+    # Capture before commit expires ORM objects. Reading them inside the
+    # generator would reopen the request session or touch detached instances.
+    user_message_id = user_msg.id
+    workspace_id = workspace.id if workspace else None
     app_db.commit()
+    db.rollback()
 
     def sse(event: str, payload: dict) -> str:
         return f"event: {event}\ndata: {json.dumps(payload)}\n\n"
@@ -736,9 +756,9 @@ def chat_message_stream(
                 "chat.turn", "web_chat", chat_session_id=session_id,
                 target_kind="chat_session", target_id=session_id,
                 metadata={
-                    "user_message_id": user_msg.id,
+                    "user_message_id": user_message_id,
                     "selected_circular_ids": turn_circular_ids,
-                    "workspace_id": workspace.id if workspace else None,
+                    "workspace_id": workspace_id,
                     "stream": True,
                 },
             ):
@@ -748,14 +768,15 @@ def chat_message_stream(
                 }, stage="chat.context")
                 yield sse("meta", {"session_id": session_id})
 
-                rows = _ordered_chat_messages(stream_app_db, session_id)
-                chat_messages = [{"role": m.role, "content": m.content} for m in rows]
+                chat_messages = _generation_history(stream_app_db, session_id)
                 client = get_ai_client_for_user(user)
                 circulars_context = _build_chat_circulars_context(
                     stream_db, turn_circular_ids, message,
                     client.config.max_context_tokens,
                 )
 
+                stream_db.rollback()
+                stream_db.info["chat_read_only"] = True
                 for chunk in client.stream_chat(
                     chat_messages, stream_db,
                     circulars_context=circulars_context,

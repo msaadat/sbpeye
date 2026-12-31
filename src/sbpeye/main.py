@@ -1479,6 +1479,7 @@ def cancel_maintenance_job(job_id: str, db: Session = Depends(get_db)):
         raise HTTPException(404, "Unknown maintenance job")
     if job.status in {"queued", "running"}:
         corpus_maintenance.cancel_job(job_id)
+        job.cancel_requested = 1
         job.progress = mirror_dumps({**json.loads(job.progress), "cancel_requested": True})
         db.commit()
     return {"job_id": job_id, "status": job.status}

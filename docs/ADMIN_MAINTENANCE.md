@@ -23,7 +23,10 @@ The daily download is set in Settings → Schedule. A saved value replaces
 ## Repairs
 
 Home counts and Content filters use the same rule (`FILTERS` in `admin_console.py`), so a count
-always matches the list behind it.
+matches the list behind it. The two pages share a read-only snapshot for up to 30 seconds.
+Changes to the corpus database or its WAL, the vector count or the embedding configuration
+trigger a fresh assessment. A file changed outside SBPEye can take up to 30 seconds to show
+up. Job selection and index audits always read live state.
 
 - **No text**: fetches the circular's page again.
 - **Missing attachments**: scans the page for links, fetches missing and failed files, and

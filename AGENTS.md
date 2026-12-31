@@ -23,7 +23,7 @@ SBPEye is an independent indexer and search engine for State Bank of Pakistan (S
 SBPEye/
 ├── run.py                          # Entry point (uvicorn runner)
 ├── pyproject.toml                  # Project metadata and dependencies
-├── sbpeye.db                       # SQLite database file
+├── sbpeye.db                       # SQLite database file (not in git; tests/fixtures/sbpeye_sample.db is)
 ├── chroma_db/                      # ChromaDB persistent storage
 ├── frontend/                       # Vue 3 + PrimeVue SPA
 │   ├── index.html
@@ -466,7 +466,10 @@ cd frontend && npm run typecheck  # TypeScript type checking
 - Deterministic circular ↔ regulation links live in `laws_links.py` (models + URL helpers only, so both scrapers can import it). Edges found by URL or by name are recorded as `link_type="references"` — asserting that a circular *amends* a regulation is a judgement about meaning, reserved for the AI pass. Name matching uses top-level documents only (a part's title is a subject line like "EXPORTS"); parts are reached via "Chapter 12 of the FE Manual" near a mention of the container
 - Some listing rows *are* circulars SBPEye already holds. Those resolve via `find_circular_by_url()` (link_routing.py) to `RegDocument.circular_id` + a `RegDocumentLink`, and store **no content of their own** — never scrape a circular twice into two records that can drift apart. An unresolvable row stays a stub and retries every sync
 - `SyncStatus` rows are shared by both scrapers and discriminated by `kind`; every circular-facing query must filter through `models.circular_sync_only()` so laws runs stay out of the circular sync banner
-- `chroma_db/` is local runtime data and should not be committed to git.
+- `chroma_db/` and `sbpeye.db` are local data and must not be committed to git. The committed
+  database is `tests/fixtures/sbpeye_sample.db`, a subset built by `scripts/make_sample_db.py`
+  (`cp -n` it to `sbpeye.db` in a fresh clone). It has no vectors and no job history. Rebuild it
+  when the schema changes. Pinned by `tests/test_sample_db.py`
 - Frontend is a Vue 3 SPA with Vue Router, Pinia stores, and PrimeVue components
 - Dark mode is implemented via PrimeVue's built-in dark mode class switching
 - FastAPI serves the built SPA from `frontend/dist/` at the root route
@@ -512,7 +515,7 @@ cd frontend && npm run typecheck  # TypeScript type checking
   Relationships run before chain consolidation. Results and failures are stored in DB.
 - `api/admin.py` **reports** and writes nothing. Reading corpus or index state must never mutate either — the audit route calls `reconcile(write=False)` for exactly that reason, and `tests/test_admin_status.py` asserts it. A new admin route that writes belongs behind a POST and an explicit operator action, not on a page that reloads; the job controls live in `main.py` and the console calls across to them, which is what keeps this module's guarantee literally true
 - A route handler that touches the database is a plain **`def`**, never `async def`. FastAPI runs `async def` *on the event loop* and `def` in a threadpool, and this application's ORM is synchronous — so `async def` around a query does not make it concurrent, it stops every other request in the process until the query returns. Measured through this app: five concurrent 300 ms requests took 1.50 s and served 1 other request as `async def`, against 0.30 s and 39 as `def`. `async def` is right only when the body genuinely `await`s (`/api/chat/stream`, anything reading `await request.json()`). This was the default for all 34 routes in the initial commit and took until P6 to undo; `tests/test_route_concurrency.py` now fails the build rather than letting it drift back. Middleware cannot drop its `async`, so blocking work there goes through `run_in_threadpool` — see `require_authentication`
-- The databases run in **WAL** (`database.py`), so `sbpeye.db` alone is not the whole database — recent commits sit in `sbpeye.db-wal` until checkpointed. Anything that *copies* the corpus (the volume upload, `scripts/sync_volume.py`, `git add sbpeye.db`) must checkpoint first; `checkpoint_sqlite()` runs on clean shutdown, a killed process leaves the sidecar full
+- The databases run in **WAL** (`database.py`), so `sbpeye.db` alone is not the whole database — recent commits sit in `sbpeye.db-wal` until checkpointed. Anything that *copies* the corpus (the volume upload, `scripts/sync_volume.py`) must checkpoint first; `checkpoint_sqlite()` runs on clean shutdown, a killed process leaves the sidecar full
 
 ## Known issues on the SBP site
 

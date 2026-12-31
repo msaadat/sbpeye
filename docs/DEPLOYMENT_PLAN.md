@@ -66,11 +66,9 @@ Three items are outstanding, all of which need the running service.
    setting survived and the uploaded corpus was untouched. This is what proves `DATA_ROOT`
    and the volume are doing their job.
 
-3. **Git cleanliness.** After a full session of real use against the deployed instance,
-   `git status` in a local checkout must show `sbpeye.db` unmodified. That was the original
-   symptom the whole database split existed to fix, and it is the clearest single signal it
-   worked. Note the file is legitimately dirty from local corpus work — the check is that a
-   session spent *only* on the deployment leaves it clean.
+3. **Corpus untouched by use.** After a full session of ordinary use against the deployed
+   instance (no sync, no AI jobs), its `sbpeye.db` must be unchanged: compare checksums. A
+   corpus rewritten by ordinary use was the symptom the database split existed to fix.
 
 Already verified and not repeated here: the test suite against baseline, the corpus/app
 database boundary, the authentication boundary in a container, and the local cold start.
@@ -548,8 +546,7 @@ which would be a large corpus write on first boot with no admin involved. The cu
 eight worker sessions writing while users read — and under the default rollback journal that is
 `database is locked` on ordinary page loads, not a slow sync. The cost is that recent commits
 live in `sbpeye.db-wal` until checkpointed, and **every path that moves this corpus between
-machines is a file copy**: §2.4's upload and `git add sbpeye.db`,
-which is tracked. `checkpoint_sqlite()` runs on lifespan shutdown so a clean stop leaves a
+machines is a file copy**, §2.4's upload included. `checkpoint_sqlite()` runs on lifespan shutdown so a clean stop leaves a
 zero-length `-wal`; a killed process does not. Check `ls -l sbpeye.db-wal` before copying, and
 never copy one out from under a running app. The sidecars are gitignored so they cannot be
 committed alongside a stale `.db`.
@@ -566,7 +563,7 @@ problem entirely — but on iteration speed. A fix reaches every tester on the n
 deploy and requires re-downloading a ~700 MB bundle on desktop. Desktop remains viable later,
 and the data-root work is a prerequisite for it too, so that part is already paid.
 
-**4.2 Two databases, both SQLite.** `sbpeye.db` (corpus, tracked in git) and `sbpeye_app.db`
+**4.2 Two databases, both SQLite.** `sbpeye.db` (corpus, not in git; a small sample is, `tests/fixtures/sbpeye_sample.db`) and `sbpeye_app.db`
 (users, chat, workspaces, settings — never shipped). Traces have a third, `sbpeye_debug.db`.
 `settings` lives with runtime state despite being operator configuration, because the Settings
 UI writes it: shipped with the corpus, every saved provider change would be reverted the next

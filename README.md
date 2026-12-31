@@ -59,6 +59,16 @@ SBPEYE_ADMIN_PASSWORD=
 
 The password needs at least 8 characters.
 
+### Sample data
+
+The full corpus (`sbpeye.db`) is not in git. A fresh clone can start from a sample of about 300 circulars and 50 laws. `-n` leaves an existing database alone:
+
+```bash
+cp -n tests/fixtures/sbpeye_sample.db sbpeye.db
+```
+
+The sample has no vectors, so search is keyword-only until you run `uv run sbpeye reindex`. `scripts/make_sample_db.py` rebuilds it from a full corpus.
+
 ### Run the app (development)
 
 ```bash
@@ -150,7 +160,7 @@ SBPEye/
 ├── run.py
 ├── pyproject.toml
 ├── uv.lock
-├── sbpeye.db
+├── sbpeye.db                        # Full corpus, not in git (see Sample data)
 ├── chroma_db/
 ├── frontend/                        # Vue 3 + PrimeVue SPA
 │   ├── index.html

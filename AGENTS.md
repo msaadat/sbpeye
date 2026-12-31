@@ -388,8 +388,8 @@ The writes behind the console's buttons (admin only, in `main.py`):
 # Install dependencies
 uv sync
 
-# Run the server (port 8000, auto-reload)
-python run.py
+# Run the server (port 8000; add --dev for auto-reload; needs SBPEYE_SECRET_KEY, see README)
+uv run python run.py
 
 # Or use CLI for batch operations
 sbpeye circulars sync --dept bprd --year 2025 -v

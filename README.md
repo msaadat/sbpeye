@@ -42,11 +42,28 @@ uv sync
 cd frontend && npm install
 ```
 
+### Configure
+
+The app will not start without `SBPEYE_SECRET_KEY`, which signs session cookies and encrypts stored API keys. Put it in `.env.local` at the project root (git-ignored). Generate one once, and keep it: changing it signs everyone out and makes saved API keys unreadable.
+
+```bash
+python3 -c 'import secrets; print("SBPEYE_SECRET_KEY=" + secrets.token_urlsafe(48))' >> .env.local
+```
+
+To sign in you also need a first admin. Add both of these to `.env.local`; the account is created at startup if no admin exists yet:
+
+```
+SBPEYE_ADMIN_EMAIL=you@example.com
+SBPEYE_ADMIN_PASSWORD=
+```
+
+The password needs at least 8 characters.
+
 ### Run the app (development)
 
 ```bash
-# Terminal 1: Backend (FastAPI)
-python run.py
+# Terminal 1: Backend (FastAPI); add --dev to reload on source changes
+uv run python run.py
 
 # Terminal 2: Frontend dev server (Vite)
 cd frontend && npm run dev
@@ -62,7 +79,7 @@ cd frontend && npm run build
 
 FastAPI serves the built SPA from `frontend/dist/` at `http://localhost:8000`.
 
-The `chroma_db/` directory is generated locally and is not tracked in git. If it is missing in a fresh clone, the app will still start; run `sbpeye reindex` after syncing circulars to rebuild the vector store.
+The `chroma_db/` directory is generated locally and is not tracked in git. If it is missing in a fresh clone, the app will still start; run `uv run sbpeye reindex` after syncing circulars to rebuild the vector store.
 
 ## AI Configuration
 
@@ -101,7 +118,7 @@ are marked failed as interrupted.
 
 ## CLI Usage
 
-The package exposes a CLI entry point as `sbpeye`.
+The package exposes a CLI entry point as `sbpeye`. Run it through `uv run` (for example `uv run sbpeye stats`), or activate `.venv` first and use the commands as written.
 
 Example commands:
 
@@ -186,7 +203,7 @@ Jobs live in one server process and use temporary files. An unclaimed archive ex
 
 | Task | Command |
 |------|---------|
-| Backend server | `python run.py` |
+| Backend server | `uv run python run.py` |
 | Full backend suite | `uv run --locked pytest tests` |
 | Frontend dev server | `cd frontend && npm run dev` |
 | Frontend build | `cd frontend && npm run build` |

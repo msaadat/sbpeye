@@ -39,7 +39,6 @@ from .scraper.homepage_rates import parse_date, save_observations, utcnow
 
 API_BASE = "https://easydata.sbp.org.pk/api/v1"
 PORTAL_BASE = "https://easydata.sbp.org.pk/apex/"
-LOGIN_URL = PORTAL_BASE + "f?p=10:310"
 PORTAL_URL = "https://easydata.sbp.org.pk/"
 
 KEY_LIFETIME = timedelta(days=90)
@@ -298,15 +297,20 @@ class EasyDataPortal:
         return self._read("POST", PORTAL_BASE + "wwv_flow.accept", data=page.form(request, values or {}),
                           headers={"Referer": page.url})
 
+    def _open(self, number: int, page: _Page) -> _Page:
+        """Another page of the portal, inside the session `page` belongs to. The portal
+        answers 404 to an address that names no session."""
+        return self._read("GET", f"{PORTAL_BASE}f?p=10:{number}:{page.value('pInstance')}::NO:::")
+
     def _account(self, page: _Page) -> _Page:
-        """My Account, inside the session `page` belongs to."""
-        account = self._read("GET", f"{PORTAL_BASE}f?p=10:350:{page.value('pInstance')}::NO:::")
+        account = self._open(350, page)
         if not account.field("Api Key"):
             raise EasyDataError("Signed in to EasyData, but its My Account page was not as expected.")
         return account
 
     def sign_in(self, email: str, password: str) -> _Page:
-        page = self._read("GET", LOGIN_URL)
+        # Only the front page starts a session.
+        page = self._open(310, self._read("GET", PORTAL_URL))
         if not page.soup.find(id="P310_PASSWORD"):
             raise EasyDataError("EasyData's sign-in page has changed, so the key cannot be renewed automatically.")
         landed = self._submit(page, "SUBMIT", {"P310_USERNAME": email, "P310_PASSWORD": password})

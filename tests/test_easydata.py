@@ -109,7 +109,8 @@ LOGIN = """<form action="wwv_flow.accept" id="wwvFlowForm">
 <input type="hidden" data-for="P310_PREVIOUS_PAGE_ID" value="checksum">
 <input type="hidden" id="pPageFormRegionChecksums" value="[]"><input type="hidden" id="pPageItemsRowVersion" value="">
 <input type="hidden" id="pPageItemsProtected" value="protected"></form>"""
-SIGNED_IN = '<form id="wwvFlowForm"><input type="hidden" name="p_instance" value="777" id="pInstance"></form>'
+# Any page that only has to carry the session: the front page, and where a sign-in lands.
+SESSION_PAGE = '<form id="wwvFlowForm"><input type="hidden" name="p_instance" value="777" id="pInstance"></form>'
 
 
 def _account(key, end, generate="apex.submit({request:'Generate_API_Key',validate:true});"):
@@ -137,17 +138,23 @@ class _Portal:
         if self.blocked:
             return _Response("<title>Just a moment...</title>", status=403)
         if method == "GET":
-            page = parse_qs(urlparse(url).query)["p"][0].split(":")[1]
+            if url == "https://easydata.sbp.org.pk/":
+                self.requests.append(("open", "front"))
+                return _Response(SESSION_PAGE)
+            _, page, *session = parse_qs(urlparse(url).query)["p"][0].split(":")
             self.requests.append(("open", page))
+            # As SBP does for an address that names no session.
+            if session[:1] != ["777"]:
+                return _Response("Not Found", status=404)
             return _Response(LOGIN if page == "310" else _account(self.key, self.end, **self.generate))
         self.requests.append(("submit", data["p_request"]))
         if data["p_request"] == "SUBMIT":
             self.login = data
-            return _Response(SIGNED_IN if self.accepts else LOGIN)
+            return _Response(SESSION_PAGE if self.accepts else LOGIN)
         assert data["p_request"] == "Generate_API_Key", "Pressed the wrong button"
         if self.issues:
             self.key, self.end = NEW_KEY, "31-Mar-2027"
-        return _Response(SIGNED_IN)
+        return _Response(SESSION_PAGE)
 
 
 TODAY = date(2026, 12, 31)
@@ -162,7 +169,7 @@ def test_an_account_with_no_key_gets_one():
     issued = _fetch(portal)
     assert (issued.key, issued.expires) == (NEW_KEY, date(2027, 3, 31))
     assert portal.requests == [
-        ("open", "310"), ("submit", "SUBMIT"), ("open", "350"), ("submit", "Generate_API_Key"), ("open", "350")]
+        ("open", "front"), ("open", "310"), ("submit", "SUBMIT"), ("open", "350"), ("submit", "Generate_API_Key"), ("open", "350")]
     sent = json.loads(portal.login["p_json"])
     items = {item["n"]: item for item in sent["pageItems"]["itemsToSubmit"]}
     assert items["P310_USERNAME"]["v"] == "a@example.com" and items["P310_PASSWORD"]["v"] == PASSWORD
@@ -201,7 +208,7 @@ def test_the_login_is_not_sent_on_to_another_site():
     portal = Elsewhere()
     with pytest.raises(EasyDataError, match="unexpected"):
         _fetch(portal)
-    assert portal.requests == [("open", "310")]
+    assert portal.requests == [("open", "front")]
 
 
 # --------------------------------------------------------------------- renewal and sync

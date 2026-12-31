@@ -1121,6 +1121,16 @@ class CorpusTools:
                     out.append(row)
                 return json.dumps({"results": out, "count": len(out)})
 
+            elif name == "get_economic_data":
+                from .. import economic_data
+
+                try:
+                    return json.dumps(economic_data.lookup(
+                        db, arguments.get("query", ""),
+                        arguments.get("start_date"), arguments.get("end_date")))
+                except ValueError as error:
+                    return json.dumps({"error": str(error)})
+
             elif name == "search_regulatory_inventory":
                 return self._inventory_tool(arguments, db)
 

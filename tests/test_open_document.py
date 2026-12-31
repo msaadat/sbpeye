@@ -308,9 +308,10 @@ def _names(tools):
     return [tool["function"]["name"] for tool in tools]
 
 
-def test_four_tools_in_the_full_schema():
+def test_five_tools_in_the_full_schema():
     assert _names(TOOLS) == [
         "search_corpus", "open_document", "list_documents", "query_regulatory_values",
+        "get_economic_data",
     ]
 
 

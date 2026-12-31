@@ -43,7 +43,12 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from . import corpus_tools
-from .intelligence.prompts import _LIST_DOCUMENTS_TOOL, _QUERY_VALUES_TOOL, _SEARCH_CORPUS_DESCRIPTION
+from .intelligence.prompts import (
+    _ECONOMIC_DATA_TOOL,
+    _LIST_DOCUMENTS_TOOL,
+    _QUERY_VALUES_TOOL,
+    _SEARCH_CORPUS_DESCRIPTION,
+)
 from .corpus_tools import (
     ANALYSIS_PARTS,
     FACET_KINDS,
@@ -87,6 +92,8 @@ INSTRUCTIONS = (
     "Within one MCP session, passages already sent are not sent again (`provided_earlier`, "
     "`passages_not_provided_earlier`). If you no longer have them, repeat the call with "
     "`fresh: true`.\n"
+    "For the level of a market rate or statistic (KIBOR, policy rate, USD/PKR, reserves, "
+    "inflation), use get_economic_data and state the date each figure is for.\n"
     "Cite SBP documents by reference and `sbp_url`."
 )
 
@@ -390,6 +397,18 @@ def query_regulatory_values(
         return session.run_tool("query_regulatory_values", arguments, db, max_chars=max_chars)
 
     return _call(ctx, "query_regulatory_values", {**arguments, "max_chars": max_chars}, body)
+
+
+@server.tool(name="get_economic_data", annotations=READ_ONLY, description=_ECONOMIC_DATA_TOOL["function"]["description"])
+def get_economic_data(
+    query: Annotated[str | None, Field(default=None, description="The indicator, e.g. 'KIBOR', '6 month KIBOR offer', 'policy rate', 'USD/PKR'. Omit to list what is held.")] = None,
+    start_date: Annotated[str | None, Field(default=None, description="Start of a period: '2024', '2024-06' or '2024-06-30'. Adds history.")] = None,
+    end_date: Annotated[str | None, Field(default=None, description="End of a period, same forms")] = None,
+    max_chars: MaxChars = None,
+    ctx: Context | None = None,
+) -> dict[str, Any]:
+    arguments = {"query": query, "start_date": start_date, "end_date": end_date}
+    return _chat_tool(ctx, "get_economic_data", arguments, max_chars)
 
 
 @server.tool(

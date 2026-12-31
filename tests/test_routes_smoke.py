@@ -894,12 +894,13 @@ def test_ecodata_refresh_is_admin_only(client, db_factory):
 def test_ecodata_refresh_scrapes_and_stamps_the_time(client, monkeypatch):
     test_client, db = client
     calls = []
-    monkeypatch.setattr(main_module, "scrape_ecodata_index", lambda db: calls.append(1))
+    monkeypatch.setattr(main_module, "scrape_ecodata_index", lambda db: calls.append("list"))
+    monkeypatch.setattr(main_module, "refresh_homepage_rates", lambda db: calls.append("rates") or 32)
 
     response = test_client.post("/api/ecodata/refresh")
 
     assert response.status_code == 200
-    assert calls == [1]
+    assert calls == ["list", "rates"] and response.json()["rates"] == 32
     session = db()
     try:
         stamped = session.query(SyncStatus).order_by(SyncStatus.id.desc()).first()

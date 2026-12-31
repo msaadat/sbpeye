@@ -405,6 +405,28 @@ def test_the_values_tool_is_listed_only_with_coverage(mcp_env, monkeypatch):
     assert "query_regulatory_values" in _in_process(names)
 
 
+def test_a_market_rate_is_looked_up_and_not_searched_for(mcp_env):
+    from datetime import date
+
+    from sbpeye.models import EcoRate
+    from sbpeye.scraper.homepage_rates import utcnow
+
+    _client, factory, _secret = mcp_env
+    with factory() as db:
+        db.add(EcoRate(key="kibor_6m_offer", name="KIBOR 6-month offer", category="KIBOR", value=12.69,
+                       unit="% p.a.", as_of=date(2026, 12, 30), checked_at=utcnow(), sort_order=1))
+        db.commit()
+
+    async def run(session):
+        return (await session.call_tool("get_economic_data", {"query": "KIBOR"}),
+                await session.call_tool("get_economic_data", {"query": "KIBOR", "start_date": "soon"}))
+
+    found, refused = _in_process(run)
+    row, = _structured(found)["results"]
+    assert (row["value"], row["unit"], row["as_of"]) == (12.69, "% p.a.", "2026-12-30")
+    assert "start_date" in str(refused)
+
+
 def test_analysis_reports_what_was_never_generated(mcp_env):
     async def run(session):
         return await session.call_tool("get_analysis", {"document": "c-base"})

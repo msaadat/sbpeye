@@ -2,6 +2,7 @@
 
 from sqlalchemy.orm import Session
 
+from .. import economic_data
 from ..corpus.values import VALUES_TOOL_MIN_COVERAGE, values_coverage
 
 # Human-readable activity labels for the chat status stream. The first three keys are
@@ -18,6 +19,7 @@ TOOL_LABELS = {
     "get_law_details": "Reading the law text",
     "read_attachment": "Reading the annexure",
     "query_regulatory_values": "Looking up regulatory values",
+    "get_economic_data": "Looking up economic data",
     "get_circulars_by_tag": "Browsing circulars by tag",
     "search_regulatory_inventory": "Taking inventory across every document",
 }
@@ -264,6 +266,36 @@ _QUERY_VALUES_TOOL = {
     },
 }
 
+_ECONOMIC_DATA_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "get_economic_data",
+        "description": (
+            "Current and past values of economic data published by SBP: KIBOR, the policy "
+            "rate and corridor, overnight repo rate, T-bill, PIB and sukuk auction cut-offs, "
+            "USD/PKR, foreign exchange reserves, and series such as inflation, remittances, "
+            "GDP growth and the current account. Use this, not search_corpus, whenever the "
+            "question is what a market rate or statistic is or was; circulars state rules, "
+            "not market levels.\n"
+            "Each result has `value`, `unit`, and `as_of`, the date the value is for. Give "
+            "that date with every figure. `date_note` and `stale_note` say when a date is "
+            "missing or the figure may be old: pass that on. For KIBOR, say which tenor and "
+            "whether it is the bid or the offer; most loans are priced off the offer.\n"
+            "Give `start_date` or `end_date` to get `history`. Its first, last, lowest and "
+            "highest are exact; `points` may be thinned. If the period asked for starts "
+            "before `first`, say where the data begins. With no `query` it lists what is held."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "The indicator, e.g. 'KIBOR', '6 month KIBOR offer', 'policy rate', 'USD/PKR', '3 month T-bill', 'inflation'. One per call."},
+                "start_date": {"type": "string", "description": "Optional start of a period: '2024', '2024-06' or '2024-06-30'. Adds history."},
+                "end_date": {"type": "string", "description": "Optional end of a period, same forms"},
+            },
+        },
+    },
+}
+
 # Every tool a turn can be offered, in its fullest form. A given turn gets the subset
 # `tools_for_turn` decides it can serve.
 TOOLS = [
@@ -271,6 +303,7 @@ TOOLS = [
     _OPEN_DOCUMENT_TOOL,
     _LIST_DOCUMENTS_TOOL,
     _QUERY_VALUES_TOOL,
+    _ECONOMIC_DATA_TOOL,
 ]
 _SEARCH_CORPUS_UNSCOPED = _search_corpus_tool(scoped=False)
 
@@ -297,6 +330,7 @@ def tools_for_turn(
 
     `query_regulatory_values` is offered only above `VALUES_TOOL_MIN_COVERAGE`, measured
     against `db` — without one there is nothing to measure and it is withheld.
+    `get_economic_data` is offered once any rate has been stored.
 
     The guard in `_execute_tool` stays. A model can name a tool or a scope it was never
     given, and the scope check is what makes the selected-document scope a fact rather
@@ -306,6 +340,8 @@ def tools_for_turn(
     tools += [_OPEN_DOCUMENT_TOOL, _LIST_DOCUMENTS_TOOL]
     if values_coverage(db) >= VALUES_TOOL_MIN_COVERAGE:
         tools.append(_QUERY_VALUES_TOOL)
+    if economic_data.available(db):
+        tools.append(_ECONOMIC_DATA_TOOL)
     return tools
 
 
@@ -357,7 +393,19 @@ the vocabulary: write "the provisions available to me do not include X", not "th
 passage does not provide", "the lookup results", or "my database"."""
 
 
-def chat_system_prompt(circulars_context: str | None = None) -> str:
+# Said only on a turn that is offered the tool. Without it the general prompt describes a
+# database of circulars and laws, and a question about KIBOR goes to a document search.
+_ECONOMIC_DATA_ROUTING = """
+
+ECONOMIC DATA
+- For the level of a market rate or statistic — KIBOR, the policy rate, exchange rates,
+reserves, auction yields, inflation — use get_economic_data. Never answer one from memory,
+and never from a circular: a circular's figure is the level on the day it was issued.
+- State the figure with its unit and the date it is for, and name the source in prose. It
+has no handle."""
+
+
+def chat_system_prompt(circulars_context: str | None = None, *, offers_economic_data: bool = False) -> str:
     """The system prompt for a chat turn, with or without pre-selected circulars.
 
     Both branches compose `_CITATION_RULES` and `_ANSWER_CONTRACT` so the only text
@@ -365,6 +413,7 @@ def chat_system_prompt(circulars_context: str | None = None) -> str:
     thing that genuinely does differ. Editing a shared rule in one branch and not the
     other is how the three copies drifted before.
     """
+    routing = _ECONOMIC_DATA_ROUTING if offers_economic_data else ""
     if circulars_context:
         return f"""You are an expert assistant for analyzing State Bank of Pakistan (SBP) circulars and regulations.
 You have been provided with pre-selected circulars as context below. Answer primarily from these,
@@ -378,7 +427,7 @@ TOOLS
 detail. It searches the complete selected circulars and their attachments. Do not claim
 attachment content is unavailable merely because it was not included in the initial context.
 - Use open_document to read a page, section or annexure of a selected circular directly.
-- Search the whole corpus only when the user explicitly requests broader research.
+- Search the whole corpus only when the user explicitly requests broader research.{routing}
 
 {_ANSWER_CONTRACT}
 
@@ -407,6 +456,6 @@ itself; a circular that cites an Act is not a source for what the Act requires.
 - list_documents is for lists — the latest circulars, or every document on a subject —
 not for answering a question about a topic.
 - If the instrument you need is not in the corpus, say so plainly. Never substitute a
-circular on an adjacent topic for a statute you could not retrieve.
+circular on an adjacent topic for a statute you could not retrieve.{routing}
 
 {_ANSWER_CONTRACT}"""

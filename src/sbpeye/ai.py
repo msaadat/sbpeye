@@ -937,6 +937,7 @@ class AIClient(GenerationMixin, CorpusTools):
         circulars_context: str | None,
         selected_circular_ids: list[str] | None,
         handles: CitationHandles | None = None,
+        offers_economic_data: bool = False,
     ) -> list[dict]:
         """Prepend the (context-aware) system prompt to the conversation.
 
@@ -950,7 +951,8 @@ class AIClient(GenerationMixin, CorpusTools):
             circulars_context = handles.to_handles(circulars_context)
             messages = _messages_with_handles(messages, handles)
         system_prompt = self._chat_system_prompt(
-            circulars_context if selected_circular_ids else None
+            circulars_context if selected_circular_ids else None,
+            offers_economic_data=offers_economic_data,
         )
         return [{"role": "system", "content": system_prompt}] + messages
 
@@ -978,6 +980,13 @@ class AIClient(GenerationMixin, CorpusTools):
             self._result_documents.update(documents)
             if name in LISTING_TOOLS:
                 self._listed_documents.update(documents)
+        if name == "get_economic_data" and isinstance(payload, dict):
+            # Figures carry no citation, so each stands as its own evidence. The period is
+            # part of it: the same rate asked for over last year is something new.
+            for row in payload.get("results") or []:
+                period = row.get("history") or {}
+                self._result_documents.add(("economic_data", "|".join(str(part) for part in (
+                    row.get("id"), row.get("as_of"), period.get("first"), period.get("last")))))
 
     def verify_answer(
         self, answer: str, db: Session, selected_circular_ids: list[str] | None = None,
@@ -1183,7 +1192,9 @@ class AIClient(GenerationMixin, CorpusTools):
         turn_tools = tools_for_turn(selected_circular_ids, db)
         self._release_chat_reads(db)
         full_messages = self._chat_full_messages(
-            messages, circulars_context, selected_circular_ids, handles
+            messages, circulars_context, selected_circular_ids, handles,
+            offers_economic_data=any(
+                tool["function"]["name"] == "get_economic_data" for tool in turn_tools),
         )
 
         budget = TurnBudget(full_messages, turn_tools, self.resolve_context_budget() * 4)

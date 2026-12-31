@@ -39,7 +39,7 @@ from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from . import admin_console, laws_jobs, laws_upload, migration_console
+from . import admin_console, easydata, laws_jobs, laws_upload, migration_console
 from .ai import AIClient as AIClient, MissingUserAIConfig, get_ai_client_for_user
 from .api.admin import router as admin_router
 from .api.chat import (
@@ -61,6 +61,7 @@ from .api.circulars import (
 )
 from .api.debug import router as debug_router
 from .api.documents import router as documents_router
+from .api.ecodata import router as ecodata_router
 from .api.exports import router as exports_router
 from .api.laws import get_law as get_law, list_laws as list_laws, router as laws_router
 from .api.mirror_migration import router as migration_router
@@ -162,6 +163,7 @@ from .scraper.circulars import (
 )
 from .scraper.clean_html import clean_sbp_html, extract_sbp_text
 from .scraper.ecodata_index import scrape_ecodata_index
+from .scraper.homepage_rates import refresh_homepage_rates
 from .scraper.news import scrape_sbp_news
 from .scraper.pdf_summarizer import is_summarizable, summarize_pdf
 from .search import backfill_fts, backfill_laws_fts
@@ -367,6 +369,7 @@ for router in (
     values_router,
     exports_router,
     documents_router,
+    ecodata_router,
 ):
     _register_router(router)
 
@@ -1197,6 +1200,33 @@ def refresh_ecodata_index(db: Session) -> bool:
         _ECODATA_REFRESH_LOCK.release()
 
 
+def _refresh_economic_data(db: Session) -> None:
+    """One tick: the publication list, the homepage rates, and EasyData when it is due.
+
+    Each on its own, so SBP redesigning one page does not stop the other two, and none of
+    them raises, so no failure ends the scheduler.
+    """
+    for name, refresh in (
+        ("publication list", refresh_ecodata_index),
+        ("homepage rates", refresh_homepage_rates),
+        ("EasyData series", _refresh_easydata),
+    ):
+        try:
+            refresh(db)
+        except easydata.EasyDataError as error:
+            # Worded for the operator and shown in the console; a stack trace adds nothing.
+            logging.warning("EasyData was not updated: %s", error)
+        except Exception:
+            db.rollback()
+            logging.exception("Scheduled refresh of the %s failed", name)
+
+
+def _refresh_easydata(db: Session) -> None:
+    with AppSessionLocal() as app_db:
+        if easydata.is_configured(app_db) and easydata.is_due(app_db):
+            easydata.sync(db, app_db, stop=_ecodata_stop)
+
+
 def _ecodata_refresh_loop() -> None:
     """The scheduler. Owns every routine EcoData refresh."""
     interval = _ecodata_refresh_interval_seconds()
@@ -1211,10 +1241,7 @@ def _ecodata_refresh_loop() -> None:
             if allowed:
                 session = SessionLocal()
                 try:
-                    refresh_ecodata_index(session)
-                except Exception:
-                    # A scrape failure must not kill the scheduler.
-                    logging.exception("Scheduled EcoData refresh failed")
+                    _refresh_economic_data(session)
                 finally:
                     session.close()
         if _ecodata_stop.wait(interval):
@@ -1263,7 +1290,15 @@ def force_ecodata_refresh(db: Session = Depends(get_db)):
             {"error": "A refresh is already running; try again shortly."},
             status_code=409,
         )
-    return {"ok": True, "entries": db.query(EcoDataEntry).count()}
+    try:
+        rates = refresh_homepage_rates(db)
+    except Exception:
+        logging.exception("The homepage rates could not be read")
+        return JSONResponse(
+            {"error": "The publication list was updated, but SBP's homepage rates could not be read."},
+            status_code=502,
+        )
+    return {"ok": True, "entries": db.query(EcoDataEntry).count(), "rates": rates}
 
 
 @app.get("/api/ecodata/pdf_summary")

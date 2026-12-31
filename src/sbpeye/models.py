@@ -1,5 +1,5 @@
 from sqlalchemy import (
-    Column, Integer, String, Text, DateTime, ForeignKey, Float, Index, UniqueConstraint, or_, text,
+    Column, Date, Integer, String, Text, DateTime, ForeignKey, Float, Index, UniqueConstraint, or_, text,
 )
 from sqlalchemy.orm import relationship
 from datetime import datetime
@@ -506,6 +506,41 @@ class EcoDataSeries(Base):
     name = Column(String, index=True)
     date = Column(DateTime, index=True)
     value = Column(Float)
+
+class EcoRate(Base):
+    """One headline rate as SBP's homepage shows it now. Replaced on every read.
+
+    Dated readings are also kept in ``ecodata_series`` under this row's key, so a history
+    builds up from the day the reader starts even without EasyData.
+    """
+
+    __tablename__ = "eco_rates"
+
+    key = Column(String, primary_key=True)
+    name = Column(String, nullable=False)
+    category = Column(String, nullable=False)
+    value = Column(Float, nullable=True)
+    # What SBP printed where there is no number: "Bids Rejected".
+    value_text = Column(String, nullable=True)
+    unit = Column(String, nullable=True)
+    # The date SBP gives for the value. The policy rate carries none.
+    as_of = Column(Date, nullable=True)
+    checked_at = Column(DateTime, nullable=False)
+    sort_order = Column(Integer, default=0)
+
+
+class EasyDataSeries(Base):
+    """One series copied from SBP's EasyData. Its observations are in ``ecodata_series``."""
+
+    __tablename__ = "easydata_series"
+
+    key = Column(String, primary_key=True)
+    name = Column(String, nullable=False)
+    dataset = Column(String, nullable=True)
+    unit = Column(String, nullable=True)
+    synced_at = Column(DateTime, nullable=True)
+    error = Column(String, nullable=True)
+
 
 class EcoDataEntry(Base):
     __tablename__ = "ecodata_entries"

@@ -51,6 +51,8 @@ SBPEye/
 │   ├── document_structure.py       # Headings, clause numbers and tables from a PDF or plain text
 │   ├── corpus_tools.py             # Provider-free corpus reads for MCP: CorpusSession, analysis, relationships, files
 │   ├── mcp_server.py               # MCP server mounted at /mcp (read-only tools, audit, rate limits)
+│   ├── economic_data.py            # Looking up rates and series: what chat, MCP and the page read
+│   ├── easydata.py                 # SBP's EasyData: API client, sign-in for the 90-day key, sync
 │   ├── sync_schedule.py            # When the daily circular sync runs (Pakistan time), saved or from env
 │   ├── admin_console.py            # What the admin console shows: counts, lists and activity (reads only)
 │   ├── admin_maintenance.py        # Per-circular repair and AI batches, and what each circular needs
@@ -65,6 +67,7 @@ SBPEye/
 │   │   ├── laws.py                 # SBP laws & regulations scraper (content-hash versioning)
 │   │   ├── ecodata.py              # Economic data scraper
 │   │   ├── ecodata_index.py       # EcoData index page scraper
+│   │   ├── homepage_rates.py       # Headline rates on SBP's homepage (KIBOR, policy rate, auctions)
 │   │   ├── news.py                 # SBP homepage news scraper
 │   │   └── pdf_summarizer.py       # PDF summarization for EcoData
 │   ├── cli/
@@ -87,7 +90,10 @@ SBPEye/
 - **McpToolCall** (`mcp_tool_calls`, debug DB): one audited MCP tool call — token, session, tool, arguments, result size, `max_chars_used`, `truncated`, latency, error
 - **ChatSession** (`chat_sessions`): `id` (UUID), `title`, `created_at`
 - **ChatMessage** (`chat_messages`): `id` (UUID), `session_id`, `role`, `content`, `circular_ids` (JSON), `created_at`
-- **EcoDataSeries**, **EcoDataEntry**, **EcoDataCache**, **SyncStatus** — unchanged
+- **EcoRate** (`eco_rates`): one headline rate from SBP's homepage, latest value only: `key` (`kibor_6m_offer`), `value` or `value_text` ("Bids Rejected"), `unit`, `as_of` (null where SBP prints no date, as for the policy rate), `checked_at`
+- **EasyDataSeries** (`easydata_series`): one series copied from EasyData: `key` (SBP's own), `name`, `unit`, `synced_at`, `error`
+- **EcoDataSeries** (`ecodata_series`): every dated observation, from both. `name` is the `EcoRate` or `EasyDataSeries` key
+- **EcoDataEntry**, **EcoDataCache**, **SyncStatus** — unchanged
 
 ## AI Engine (ai.py)
 
@@ -113,7 +119,7 @@ The model reaches the corpus only through these. Names are load-bearing: the mod
 on them before it reads a description, which is why the discovery tool is not called
 `search_circulars` — under that name it never looked for an Act.
 
-Four tools since R5a (`docs/CHAT_REDESIGN.md` §6, `tests/test_open_document.py`); there were
+Four document tools since R5a (`docs/CHAT_REDESIGN.md` §6, `tests/test_open_document.py`); there were
 nine. `tools_for_turn(selected_circular_ids, db)` decides what one turn is offered, once per
 turn.
 
@@ -123,6 +129,7 @@ turn.
 | `open_document` | one circular, attachment or law | Routes onto the three readers that were separate tools — `_read_circular` (was `get_circular_details`: letter, manifest, annexure passages for `query`), `_read_attachment` (was `read_attachment`: `page`, `section` ("4.11") or `query`, with `ATTACHMENT_NEIGHBOUR_CHUNKS` either side) and `_read_law` (was `get_law_details`: `query` or `section`, with `LAW_NEIGHBOUR_CHUNKS` either side, because a statute's sub-sections split across chunk boundaries). The prompt tells the model to open an instrument the question names by that name, not to search for it first (P17, 2026-09-27 R5a round). A handle decides by its kind; a circular given `page`/`section`/`attachment` reads inside its annexure. Free text goes through `_resolve_document`: this turn's `CitationHandles`, then a slug from history (circular or law), then a **law title before any circular** — the reference parser reads any word and number as a reference ("Chapter 12"), and a circular's title can contain an Act's name — then the reference parser, then the near-match fallbacks, each of which says so in `resolution_note`. A law listing row that is a circular opens as the circular. |
 | `list_documents` | pointer rows | Without `query`: circulars newest first, filtered by department, tag and years (was `get_latest_circulars` / `get_circulars_by_tag`). With `query`: the exhaustive inventory sweep (was `search_regulatory_inventory`) — "list all" questions only; rows are unreviewed pointers with one short excerpt. |
 | `query_regulatory_values` | circulars | Structured values. **Offered only while `circular_entities` covers `VALUES_TOOL_MIN_COVERAGE` of circulars** (0.19% on 2026-09-26, so withheld). |
+| `get_economic_data` | rates and series | The level of a market rate or statistic (`economic_data.lookup`): latest value with unit and date, and history when given a period. **Offered only once a rate is stored**; the prompt names it only then. A result has no citation, so `_note_round_result` records each figure as evidence itself, or C6 would end the turn. |
 
 The nine old names are still served by `_execute_tool`, labelled in `TOOL_LABELS` and digested
 by `chat_steps` — a replayed conversation can prompt a call to one, and stored research steps
@@ -209,7 +216,7 @@ responses, stateful). Plan and as-built notes: `docs/MCP_SERVER_PLAN.md`. Pinned
 `tests/test_mcp_server.py`.
 
 - **Tools:** the chat's `search_corpus`, `open_document`, `list_documents` and (coverage-gated)
-  `query_regulatory_values`, plus `get_analysis`, `get_relationships`, `get_consolidation`,
+  `query_regulatory_values`, `get_economic_data`, plus `get_analysis`, `get_relationships`, `get_consolidation`,
   `list_facets` and `get_file`. No tool calls a model, syncs or generates: missing analysis is
   `not_generated`, a stale chain is served as `stale`. The chat loop is **not** exposed.
 - **The tool code is shared with chat.** `ai.CorpusTools` is the provider-free base class of
@@ -306,6 +313,14 @@ sbpeye dry-run --dept bprd --year 2025  # Preview what would be scraped
 | GET | `/api/circulars/tags` | List all tags with counts |
 | GET | `/api/ecodata` | Get economic data series |
 | GET | `/api/ecodata/entries` | List EcoData entries |
+| GET | `/api/ecodata/indicators` | Every rate and series held, with its latest value |
+| GET | `/api/ecodata/history` | Every stored value of one indicator. Query: `id` |
+| GET | `/api/easydata` | The EasyData account and its series (admin; never the password or key) |
+| POST/DELETE | `/api/easydata/login` | Save the login and sign in with it, or forget it (admin) |
+| POST | `/api/easydata/key` | Save a pasted key. Body `{key}` (admin) |
+| POST | `/api/easydata/renew` | Generate a new key now (admin) |
+| POST | `/api/easydata/series` | Choose the series copied. Body `{keys}` (admin) |
+| POST | `/api/easydata/sync` | Update the series now (admin) |
 | GET | `/api/ecodata/pdf_summary` | PDF summary for EcoData |
 | GET | `/api/sbp_news` | Scrape SBP homepage news |
 | GET | `/api/pdf_preview` | PDF preview |
@@ -436,6 +451,17 @@ cd frontend && npm run typecheck  # TypeScript type checking
   (`HH:MM` or `off`) applies only until something has been saved (`sync_schedule.py`).
   If another corpus job is running it retries every 10 minutes; a day missed while the server
   was down is not made up. Pinned by `tests/test_circular_schedule.py`
+- Economic data has two sources. SBP's homepage gives today's headline rates and needs no account;
+  EasyData gives the history of chosen series and needs a key that lasts 90 days. Both are
+  refreshed by `_ecodata_refresh_loop` (`SBPEYE_ECODATA_REFRESH_SECONDS`), EasyData every 6 hours,
+  and one failing does not stop the other. Where a rate is in both (`SAME_MEASURE`), the newer
+  value is shown. EasyData's API refuses the default `python-requests` user agent
+- The EasyData login is saved in Admin → Settings → EasyData; the password and key are encrypted
+  with `SBPEYE_SECRET_KEY`, so changing that key means saving them again. `easydata.py` signs in
+  to the portal (Oracle APEX, pages 310 and 350) and presses "Generate API Key" only when the
+  key has under 7 days left, was rejected, or the operator asks. A refused login is not tried
+  again until it is saved again, so the account is not locked. A Cloudflare check is reported,
+  never worked around: paste a key instead. Pinned by `tests/test_easydata.py`
 - A row in the semantic index ledger is a claim, not proof: the database can be restored without
   its Chroma directory. `admin_maintenance.assess` compares the ledger's total with the store's
   and, when the store holds less, reads which sources are really there. Pinned by

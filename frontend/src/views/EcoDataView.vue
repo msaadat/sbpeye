@@ -11,6 +11,7 @@ import Message from 'primevue/message'
 import ProgressSpinner from 'primevue/progressspinner'
 import Tag from 'primevue/tag'
 import EcoDataTable from '@/components/EcoDataTable.vue'
+import EcoRatesPanel from '@/components/EcoRatesPanel.vue'
 import PageHeader from '@/components/PageHeader.vue'
 import StateBlock from '@/components/StateBlock.vue'
 import { useKeepScroll } from '@/lib/useKeepScroll'
@@ -273,6 +274,11 @@ onMounted(() => {
 onBeforeUnmount(() => {
   if (filterTimer) clearTimeout(filterTimer)
 })
+const ratesPanel = ref<InstanceType<typeof EcoRatesPanel> | null>(null)
+function refresh(): void {
+  void fetchEntries(true)
+  void ratesPanel.value?.load()
+}
 </script>
 
 <template>
@@ -280,7 +286,7 @@ onBeforeUnmount(() => {
     <PageHeader
       eyebrow="EcoData"
       title="Economic data"
-      description="SBP's statistical releases, with when each was last updated."
+      description="Current rates, and SBP's statistical releases with when each was last updated."
     >
       <Button
         label="Refresh"
@@ -289,10 +295,13 @@ onBeforeUnmount(() => {
         outlined
         size="small"
         :loading="loading"
-        @click="fetchEntries(true)"
+        @click="refresh"
       />
     </PageHeader>
 
+    <EcoRatesPanel ref="ratesPanel" />
+
+    <h2 class="eco-releases-title">Statistical releases</h2>
     <div class="eco-data-toolbar">
       <span class="eco-data-search">
         <i class="pi pi-search" />
@@ -496,6 +505,12 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.eco-releases-title {
+  margin: 0;
+  font-size: var(--sbp-fs-title);
+  font-weight: 600;
+}
+
 .eco-data-toolbar {
   display: grid;
   grid-template-columns: minmax(25rem, 1.35fr) minmax(0, 3fr) auto;

@@ -1462,6 +1462,57 @@ export async function unpinWorkspaceCircular(
   )
 }
 
+/** One rate or series SBP publishes, with its latest value. */
+export interface EcoIndicator {
+  id: string
+  name: string
+  category: string
+  unit: string | null
+  value: number | null
+  /** What SBP printed instead of a number, such as "Bids Rejected". */
+  value_text: string | null
+  as_of: string | null
+  checked_at: string | null
+  source: string
+  source_url: string
+  stale_note?: string
+}
+
+export interface EcoHistory {
+  id: string
+  name: string
+  unit: string | null
+  source: string
+  /** `[YYYY-MM-DD, value]`, oldest first. */
+  points: Array<[string, number]>
+}
+
+export const getEcoIndicators = () => requestJson<EcoIndicator[]>('/ecodata/indicators')
+export const getEcoHistory = (id: string) => requestJson<EcoHistory>(`/ecodata/history${toQueryString({ id })}`)
+
+export interface EasyDataStatus {
+  email: string
+  has_password: boolean
+  has_key: boolean
+  key_expires: string | null
+  key_days_left: number | null
+  /** EasyData refused the saved login; it is not tried again until saved again. */
+  login_refused: boolean
+  message: string
+  synced_at: string | null
+  syncing: boolean
+  series: Array<{ key: string; name: string; synced_at: string | null; error: string | null }>
+}
+
+export const getEasyData = () => requestJson<EasyDataStatus>('/easydata')
+export const saveEasyDataLogin = (email: string, password: string) =>
+  postJson<EasyDataStatus>('/easydata/login', { email, password })
+export const forgetEasyDataLogin = () => requestJson<EasyDataStatus>('/easydata/login', { method: 'DELETE' })
+export const saveEasyDataKey = (key: string) => postJson<EasyDataStatus>('/easydata/key', { key })
+export const renewEasyDataKey = () => postJson<EasyDataStatus>('/easydata/renew')
+export const saveEasyDataSeries = (keys: string[]) => postJson<EasyDataStatus>('/easydata/series', { keys })
+export const syncEasyData = () => postJson<EasyDataStatus>('/easydata/sync')
+
 export async function getEcoData(series = 'KIBOR_6M'): Promise<Array<{ date: string; value: number }>> {
   return requestJson<Array<{ date: string; value: number }>>(`/ecodata${toQueryString({ series })}`)
 }

@@ -14,22 +14,25 @@ import ToggleSwitch from 'primevue/toggleswitch'
 import DeploymentAiSettings from '@/components/DeploymentAiSettings.vue'
 import {
   getAdminSchedule,
+  getEasyData,
   getSettings,
   listApiTokens,
   listUsers,
   refreshEcoDataIndex,
   saveAdminSchedule,
   type AdminSchedule,
+  type EasyDataStatus,
   type SettingsPayload,
 } from '@/lib/api'
 import AdminConnectionPanel from './AdminConnectionPanel.vue'
+import AdminEasyDataPanel from './AdminEasyDataPanel.vue'
 import AdminIndexPanel from './AdminIndexPanel.vue'
 import AdminStoragePanel from './AdminStoragePanel.vue'
 import AdminTokensPanel from './AdminTokensPanel.vue'
 import AdminTracingPanel from './AdminTracingPanel.vue'
 import AdminUsersPanel from './AdminUsersPanel.vue'
 import IdentityMigrationPanel from './IdentityMigrationPanel.vue'
-import { formatCount, formatWhen, plural } from './adminFormat'
+import { formatCount, formatDay, formatWhen, plural } from './adminFormat'
 import { useAdminJobs } from './useAdminJobs'
 
 const toast = useToast()
@@ -61,6 +64,16 @@ const scheduleText = computed(() => {
   if (!schedule.value) return ''
   if (schedule.value.time_of_day === 'off') return 'Off'
   return `Daily at ${schedule.value.time_of_day}, Pakistan time${schedule.value.run_ai ? ', with AI analysis' : ''}`
+})
+const easyData = ref<EasyDataStatus | null>(null)
+const easyDataText = computed(() => {
+  const state = easyData.value
+  if (!state) return ''
+  if (state.login_refused) return 'Login refused'
+  if (!state.has_key) return state.has_password ? 'No key yet' : 'Not connected'
+  if ((state.key_days_left ?? 0) < 0) return 'Key expired'
+  const day = formatDay(state.key_expires)
+  return state.has_password ? `Connected, key renews before ${day}` : `Key expires ${day}`
 })
 const providerText = computed(() => (settings.value ? `${settings.value.provider}, ${settings.value.model}` : ''))
 
@@ -122,6 +135,7 @@ onMounted(async () => {
   // Each on its own: during maintenance only the old-ID tool answers, and it must still show.
   void getAdminSchedule().then(accept).catch((error: Error) => { scheduleError.value = error.message })
   void getSettings().then((value) => { settings.value = value }).catch(() => {})
+  void getEasyData().then((value) => { easyData.value = value }).catch(() => {})
   void listUsers().then((users) => {
     people.value = `${plural(users.length, 'person', 'people')}, ${plural(users.filter((user) => user.is_admin).length, 'administrator')}`
   }).catch(() => {})
@@ -160,6 +174,11 @@ onMounted(async () => {
         <div v-if="opened.has('provider')" class="inside"><DeploymentAiSettings /></div>
       </details>
 
+      <details id="setting-easydata" class="setting" :open="startsOpen('easydata')" @toggle="onToggle('easydata', $event)">
+        <summary><strong>EasyData</strong><span>{{ easyDataText }}</span></summary>
+        <div v-if="opened.has('easydata')" class="inside"><AdminEasyDataPanel @changed="easyData = $event" /></div>
+      </details>
+
       <details id="setting-users" class="setting" :open="startsOpen('users')" @toggle="onToggle('users', $event)">
         <summary><strong>Users</strong><span>{{ people }}</span></summary>
         <div v-if="opened.has('users')" class="inside"><AdminUsersPanel /></div>
@@ -184,9 +203,9 @@ onMounted(async () => {
             <div v-if="opened.has('connection')" class="inside"><AdminConnectionPanel /></div>
           </details>
           <details id="setting-ecodata" class="setting" :open="startsOpen('ecodata')" @toggle="onToggle('ecodata', $event)">
-            <summary><strong>EcoData</strong><span>Refresh the list of economic data now</span></summary>
+            <summary><strong>EcoData</strong><span>Refresh the publication list and homepage rates now</span></summary>
             <div class="inside">
-              <p class="adm-note">Updates the list of publications. It downloads no files.</p>
+              <p class="adm-note">Updates the list of publications and the rates on SBP's homepage. It downloads no files.</p>
               <div><Button label="Refresh now" severity="secondary" outlined :loading="refreshing" @click="refreshEcoData" /></div>
             </div>
           </details>

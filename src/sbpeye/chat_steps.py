@@ -178,6 +178,23 @@ def _value_hits(payload: dict) -> list[dict]:
     return hits
 
 
+def _economic_hits(payload: dict) -> list[dict]:
+    """One hit per figure: the value where a document would show its snippet."""
+    hits = []
+    for row in _rows(payload, "results"):
+        history = row.get("history") if isinstance(row.get("history"), dict) else {}
+        count = history.get("count")
+        hits.append(_hit(
+            citation=None,
+            title=_clip(row.get("name"), 200) or "Indicator",
+            date=row.get("as_of"),
+            department=_clip(row.get("source"), 120),
+            snippet=_clip(f"{row.get('value')} {row.get('unit') or ''}".strip(), _SNIPPET_CHARS),
+            note=f"{count} past values" if count else _clip(row.get("stale_note"), _SNIPPET_CHARS),
+        ))
+    return hits
+
+
 def _law_hits(payload: dict) -> list[dict]:
     """One hit per passage returned from inside a single law."""
     citation = payload.get("citation")
@@ -270,6 +287,8 @@ def _hits_for(name: str, payload: dict) -> list[dict]:
         return _search_hits(payload)
     if name == "query_regulatory_values":
         return _value_hits(payload)
+    if name == "get_economic_data":
+        return _economic_hits(payload)
     if name == "get_law_details":
         return _law_hits(payload)
     if name == "read_attachment":
@@ -309,7 +328,7 @@ def _summary(name: str, payload: dict, hits: list[dict], omitted: int) -> str:
         return "Nothing found"
     if name == "search_selected_documents":
         noun = "passage"
-    elif name == "query_regulatory_values":
+    elif name in ("query_regulatory_values", "get_economic_data"):
         noun = "value"
     else:
         noun = "document"

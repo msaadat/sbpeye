@@ -35,17 +35,13 @@ ENV UV_COMPILE_BYTECODE=1 \
     PYTHONUNBUFFERED=1
 
 # Dependencies before source, so editing a .py file does not re-resolve the whole
-# wheel set. README.md is here because pyproject's `readme` field points at it.
-COPY pyproject.toml uv.lock README.md ./
+# wheel set. README.md is left out: only installing the project itself reads it, and
+# here an edit to it would reinstall every dependency.
+COPY pyproject.toml uv.lock ./
 # The cache is deleted inside the same RUN. Left behind it is a second copy of every
 # wheel — 5.5 GB on this dependency set — baked into the layer, because a later `rm`
 # in its own RUN removes the files from the filesystem but not from the layer below.
 RUN uv sync --frozen --no-dev --no-install-project && rm -rf /root/.cache/uv
-
-COPY src/ ./src/
-COPY run.py ./
-COPY --from=frontend /build/src/sbpeye/static/spa ./src/sbpeye/static/spa
-RUN uv sync --frozen --no-dev && rm -rf /root/.cache/uv
 
 ENV PATH="/app/.venv/bin:$PATH"
 
@@ -54,10 +50,19 @@ ENV PATH="/app/.venv/bin:$PATH"
 # runtime puts a cold-start download in front of the first search. This must stay in
 # step with EMBEDDING_MODEL: a mismatch against the model the shipped Chroma index was
 # built with returns nonsense rather than an error (deployment plan, 9.3).
+#
+# Before the source is copied, so a code change reuses this layer instead of downloading
+# the weights again.
 ENV FASTEMBED_CACHE_PATH=/opt/models
 RUN python -c "\
 from fastembed import TextEmbedding; \
 TextEmbedding(model_name='BAAI/bge-base-en-v1.5', cache_dir='/opt/models')"
+
+# README.md is needed here because pyproject's `readme` field points at it.
+COPY README.md run.py ./
+COPY src/ ./src/
+COPY --from=frontend /build/src/sbpeye/static/spa ./src/sbpeye/static/spa
+RUN uv sync --frozen --no-dev && rm -rf /root/.cache/uv
 
 # Where mutable data lives. Set as a default so a plain `docker run -v ...:/data` behaves
 # the same way the deployment does.

@@ -24,6 +24,7 @@ import pytest
 
 from sbpeye.ai import (
     _ANSWER_CONTRACT,
+    _CHART_RULES,
     _CITATION_RULES,
     _SYNTHESIS_EVIDENCE_HEADER,
     _SYNTHESIS_FRAMING,
@@ -66,7 +67,7 @@ def _all_three(client: AIClient) -> dict[str, str]:
     }
 
 
-@pytest.mark.parametrize("block", [_CITATION_RULES, _ANSWER_CONTRACT])
+@pytest.mark.parametrize("block", [_CITATION_RULES, _CHART_RULES, _ANSWER_CONTRACT])
 def test_every_chat_prompt_carries_the_shared_blocks(client, block):
     """A rule added to one prompt applies on every path, or it applies on none."""
     for name, prompt in _all_three(client).items():

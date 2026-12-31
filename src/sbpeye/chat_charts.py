@@ -1,0 +1,184 @@
+"""Charts in a chat answer: asked for by the model, drawn by the app.
+
+Asked for a graph with no way to make one, the model drew it out of block characters. Now
+it writes a fence saying what to draw:
+
+    ```chart
+    {"type": "line", "indicator": "kibor_6m_offer", "start": "2026-06", "end": "2026-11"}
+    ```
+    ```chart
+    {"type": "bar", "title": "KIBOR offer by tenor", "unit": "%",
+     "data": [{"label": "3-month", "value": 11.2}, {"label": "6-month", "value": 11.35}]}
+    ```
+
+A rate or series names an indicator and its values are read from the database, so the
+model never writes them. Bars and pies of anything else carry their own figures, and each
+must appear in something the model was given during the turn. That catches an invented
+figure; it cannot tell that a real one was put against the wrong label.
+
+`resolve_charts` runs before the answer is saved. A chart that cannot be drawn becomes a
+sentence saying why, because the prose around it usually says "the chart below". What is
+saved is all a chart needs in order to be drawn, copied or exported without the turn.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import re
+from bisect import bisect_left
+from typing import Any, Iterable
+
+from sqlalchemy.orm import Session
+
+from . import economic_data
+from .citation_handles import TOKEN_PATTERN
+
+TYPES = ("line", "bar", "pie")
+MAX_CHARTS = 4
+MAX_ITEMS = 30
+#: Past this a column per value is a smear, and the same values are drawn as a line.
+MAX_COLUMNS = 60
+MAX_TEXT = 120
+NOT_CHECKED = "*A chart was left out: it could not be checked.*"
+
+#: An answer cut off inside a chart leaves the fence open, hence the `\Z`.
+CHART_BLOCK = re.compile(
+    r"^[ \t]*```chart[ \t]*\r?\n(.*?)(?:^[ \t]*```[ \t]*\r?$|\Z)", re.DOTALL | re.MULTILINE)
+_NUMBER = re.compile(r"\d{1,3}(?:,\d{2,3})+(?:\.\d+)?|\d+(?:\.\d+)?")
+
+
+class ChartError(ValueError):
+    """Why a chart is not drawn, in words for the reader."""
+
+
+def numbers_in(texts: Iterable[str]) -> list[float]:
+    """Every figure in the texts, sorted and without its sign ("fell 3.2%", "(1,204)")."""
+    found = {float(match.replace(",", "")) for text in texts for match in _NUMBER.findall(text or "")}
+    return sorted(found)
+
+
+def _was_given(value: float, known: list[float]) -> bool:
+    """Whether a figure was read, as it stands or rounded to the places it is shown with."""
+    text = repr(abs(value))
+    places = 0 if "e" in text or text.endswith(".0") else len(text.partition(".")[2])
+    slack = 0.5 * 10 ** -places + 1e-9
+    at = bisect_left(known, abs(value) - slack)
+    return at < len(known) and known[at] <= abs(value) + slack
+
+
+def _text(value: Any) -> str:
+    """A title, label or unit on one line, with any citation reduced to its name."""
+    text = TOKEN_PATTERN.sub(lambda match: (match.group(3) or "").strip(), str(value or ""))
+    # A fence inside the JSON would end the block early when it is read back.
+    return " ".join(text.replace("`", "'").split())[:MAX_TEXT]
+
+
+def _series(spec: dict, db: Session) -> dict:
+    wanted = str(spec.get("indicator") or "").strip()
+    found = next((item for item in economic_data.indicators(db) if item.key == wanted), None)
+    if found is None:
+        raise ChartError("it does not name a rate or series held here")
+    try:
+        start = economic_data.parse_day("start", spec.get("start"))
+        end = economic_data.parse_day("end", spec.get("end"), end=True)
+    except ValueError:
+        raise ChartError("its dates could not be read") from None
+    points = economic_data.history(db, found, start, end)
+    if len(points) < 2:
+        raise ChartError(f"fewer than two values of {found.name} are held for that period")
+    summary = economic_data.history_payload(points)
+    # The real first and last days, so the chart does not grow as new values arrive.
+    kind = "line" if len(points) > MAX_COLUMNS else spec["type"]
+    return {"type": kind, "indicator": found.key, "title": found.name, "unit": found.unit or "",
+            "source": found.history_source, "start": summary["first"]["date"], "end": summary["last"]["date"],
+            **{key: summary[key] for key in ("count", "first", "last", "lowest", "highest")}}
+
+
+def _items(spec: dict, known: list[float]) -> dict:
+    rows = spec.get("data")
+    if not isinstance(rows, list) or not rows or not all(isinstance(row, dict) for row in rows):
+        raise ChartError("it has no figures")
+    if len(rows) > MAX_ITEMS:
+        raise ChartError(f"it has {len(rows)} figures and at most {MAX_ITEMS} can be shown clearly")
+    data = []
+    for row in rows:
+        label, value = _text(row.get("label")), row.get("value")
+        if not label or isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            raise ChartError("one of its figures has no name or is not a number")
+        if not _was_given(value, known):
+            # Without the figure: this note is history next turn, where it would vouch for it.
+            raise ChartError(f"its figure for {label} was not found in what was read for this answer")
+        data.append({"label": label, "value": value})
+    if spec["type"] == "pie" and (len(data) < 2 or min(row["value"] for row in data) < 0
+                                  or not any(row["value"] for row in data)):
+        raise ChartError("a pie needs at least two parts, none of them negative")
+    title = _text(spec.get("title"))
+    if not title:
+        raise ChartError("it has no title")
+    return {"type": spec["type"], "title": title, "unit": _text(spec.get("unit"))[:24], "data": data}
+
+
+def _resolve(source: str, db: Session, known: list[float]) -> dict:
+    try:
+        spec = json.loads(source)
+    except ValueError:
+        raise ChartError("its description could not be read") from None
+    if not isinstance(spec, dict) or spec.get("type") not in TYPES:
+        raise ChartError(f"only {', '.join(TYPES[:-1])} and {TYPES[-1]} charts can be drawn")
+    if spec["type"] == "pie" and spec.get("indicator"):
+        raise ChartError("values over time are not parts of a whole, so a pie cannot show them")
+    if spec.get("indicator"):
+        return _series(spec, db)
+    if spec["type"] == "line":
+        raise ChartError("a line needs a rate or series held here")
+    return _items(spec, known)
+
+
+def resolve_charts(answer: str, db: Session, given: Iterable[str]) -> str:
+    """The answer with each chart checked and completed, or replaced by why it is missing."""
+    if not CHART_BLOCK.search(answer or ""):
+        return answer
+    known = numbers_in(given)
+    drawn = 0
+
+    def replace(match: re.Match[str]) -> str:
+        nonlocal drawn
+        try:
+            if drawn >= MAX_CHARTS:
+                raise ChartError(f"an answer shows at most {MAX_CHARTS}")
+            chart = _resolve(match.group(1), db, known)
+        except ChartError as error:
+            return f"*A chart was left out: {error}.*"
+        drawn += 1
+        # `checked` is what the page draws on: a stream it stopped early carries the model's
+        # own version of the chart, which nothing has looked at.
+        chart["checked"] = True
+        return f"```chart\n{json.dumps(chart, ensure_ascii=False)}\n```"
+
+    return CHART_BLOCK.sub(replace, answer)
+
+
+def _figure(value: float) -> str:
+    return f"{value:,.4f}".rstrip("0").rstrip(".") if isinstance(value, float) else f"{value:,}"
+
+
+def charts_as_text(content: str | None) -> str:
+    """Saved charts as words and tables, for a file read where nothing can draw them."""
+
+    def replace(match: re.Match[str]) -> str:
+        try:
+            chart = json.loads(match.group(1))
+            unit = f" ({chart['unit']})" if chart.get("unit") else ""
+            if chart.get("indicator"):
+                at = {key: f"{_figure(chart[key]['value'])} on {chart[key]['date']}"
+                      for key in ("first", "last", "lowest", "highest")}
+                return (f"**{chart['title']}{unit}, {chart['start']} to {chart['end']}** (chart of "
+                        f"{chart['count']:,} values). First {at['first']}, last {at['last']}, "
+                        f"lowest {at['lowest']}, highest {at['highest']}. Source: {chart['source']}.")
+            rows = [f"| {row['label'].replace('|', '/')} | {_figure(row['value'])} |" for row in chart["data"]]
+            return "\n".join([f"**{chart['title']}**", "", f"| | {chart.get('unit') or 'Value'} |", "|---|---:|", *rows])
+        except (ValueError, KeyError, TypeError, AttributeError):
+            return "*(chart)*"
+
+    return CHART_BLOCK.sub(replace, content or "")

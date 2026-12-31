@@ -403,6 +403,30 @@ the vocabulary: write "the provisions available to me do not include X", not "th
 passage does not provide", "the lookup results", or "my database"."""
 
 
+# Asked for a graph with no way to draw one, the model made one of block characters
+# (2026-12-31). The app draws it; `chat_charts` checks it. No figure appears in the examples,
+# because a figure in the prompt would pass that check. Shared by every path that writes an
+# answer, the tool-free synthesis included.
+_CHART_RULES = """CHARTS
+- Never draw a chart in text, with block characters, dashes or a code block. Ask for one with
+a fence on its own lines, and the app draws it there:
+```chart
+{"type": "line", "indicator": "<id>", "start": "YYYY-MM", "end": "YYYY-MM"}
+```
+- That form is for a rate or series over time. `indicator` is the `id` an economic data lookup
+returned. The app reads every stored value itself, so do not list them. Use "line" for a level
+(an interest or exchange rate, an index, a stock) and "bar" for a monthly or yearly flow (remittances,
+a balance). One indicator to a chart.
+- For any other figures, give them, exactly as the sources state them:
+```chart
+{"type": "bar", "title": "...", "unit": "...", "data": [{"label": "...", "value": <number>}]}
+```
+"bar" compares amounts in one unit. "pie" is only for the parts of one whole, all of them present.
+A figure you calculated or did not read is refused, and the chart with it.
+- Draw a chart when the user asks for one, or when a trend or comparison is the answer. Otherwise do not.
+State the main figures in prose as well, and put citations there: none go inside a chart."""
+
+
 # Said only on a turn that is offered the tool. Without it the general prompt describes a
 # database of circulars and laws, and a question about KIBOR goes to a document search.
 _ECONOMIC_DATA_ROUTING = """
@@ -418,7 +442,7 @@ has no handle."""
 def chat_system_prompt(circulars_context: str | None = None, *, offers_economic_data: bool = False) -> str:
     """The system prompt for a chat turn, with or without pre-selected circulars.
 
-    Both branches compose `_CITATION_RULES` and `_ANSWER_CONTRACT` so the only text
+    Both branches compose `_CITATION_RULES`, `_CHART_RULES` and `_ANSWER_CONTRACT` so the only text
     that differs between them is the framing and the tool routing, which is the only
     thing that genuinely does differ. Editing a shared rule in one branch and not the
     other is how the three copies drifted before.
@@ -438,6 +462,8 @@ detail. It searches the complete selected circulars and their attachments. Do no
 attachment content is unavailable merely because it was not included in the initial context.
 - Use open_document to read a page, section or annexure of a selected circular directly.
 - Search the whole corpus only when the user explicitly requests broader research.{routing}
+
+{_CHART_RULES}
 
 {_ANSWER_CONTRACT}
 
@@ -467,5 +493,7 @@ itself; a circular that cites an Act is not a source for what the Act requires.
 not for answering a question about a topic.
 - If the instrument you need is not in the corpus, say so plainly. Never substitute a
 circular on an adjacent topic for a statute you could not retrieve.{routing}
+
+{_CHART_RULES}
 
 {_ANSWER_CONTRACT}"""

@@ -20,6 +20,7 @@ from datetime import datetime
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
+from .chat_charts import charts_as_text
 from .citation_handles import TOKEN_PATTERN, UUID_PATTERN, strip_bare_uuids
 from .models import Attachment, ChatMessage, Circular, RegDocument, RegDocumentVersion
 
@@ -200,6 +201,8 @@ def render_session_markdown(
     for message in messages:
         is_assistant = message.role == "assistant"
         body = linkify_citations(message.content, index, is_assistant=is_assistant)
+        if is_assistant:
+            body = charts_as_text(body)
         if not body:
             continue
         rendered += 1

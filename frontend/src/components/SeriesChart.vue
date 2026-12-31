@@ -1,8 +1,8 @@
 <script setup lang="ts">
-/** One series over time: a line, a few gridlines, and the value under the pointer. */
+/** One series over time, as a line (a level) or columns (a flow), with the value under the pointer. */
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 
-const props = defineProps<{ points: Array<[string, number]>; label: string; unit?: string | null }>()
+const props = defineProps<{ points: Array<[string, number]>; label: string; unit?: string | null; kind?: 'line' | 'bar' }>()
 
 const HEIGHT = 260
 const PAD = { top: 12, right: 14, bottom: 28, left: 58 }
@@ -25,6 +25,11 @@ const ticks = computed(() => {
   const values = props.points.map(([, value]) => value)
   let low = Math.min(...values)
   let high = Math.max(...values)
+  // A column's length is its value, so it has to start at zero. A line may zoom in.
+  if (props.kind === 'bar') {
+    low = Math.min(low, 0)
+    high = Math.max(high, 0)
+  }
   if (low === high) {
     const margin = Math.abs(low) * 0.05 || 1
     low -= margin
@@ -38,7 +43,10 @@ const ticks = computed(() => {
   return Array.from({ length: last - first + 1 }, (_, index) => Number(((first + index) * step).toPrecision(12)))
 })
 
+const band = computed(() => (width.value - PAD.left - PAD.right) / props.points.length)
+
 const x = (index: number) => {
+  if (props.kind === 'bar') return PAD.left + (index + 0.5) * band.value
   const [first, last] = [times.value[0], times.value[times.value.length - 1]]
   return PAD.left + ((times.value[index] - first) / (last - first || 1)) * (width.value - PAD.left - PAD.right)
 }
@@ -49,6 +57,21 @@ const y = (value: number) => {
 
 const path = computed(() => props.points
   .map(([, value], index) => `${index ? 'L' : 'M'}${x(index).toFixed(1)},${y(value).toFixed(1)}`).join(''))
+
+/** Each column: at most 24px wide, 2px apart, rounded only at the end that carries the value. */
+const columns = computed(() => {
+  if (props.kind !== 'bar') return []
+  const wide = Math.max(1, Math.min(24, band.value - 2))
+  const base = y(0)
+  return props.points.map(([, value], index) => {
+    const left = x(index) - wide / 2
+    const end = y(value)
+    const r = Math.min(4, wide / 2, Math.abs(end - base))
+    const back = end < base ? r : -r
+    return `M${left},${base}V${end + back}Q${left},${end} ${left + r},${end}H${left + wide - r}`
+      + `Q${left + wide},${end} ${left + wide},${end + back}V${base}Z`
+  })
+})
 
 const day = (value: string, style: Intl.DateTimeFormatOptions) =>
   new Date(`${value}T00:00:00Z`).toLocaleDateString(undefined, { ...style, timeZone: 'UTC' })
@@ -72,6 +95,11 @@ const shown = computed(() => {
 
 function track(event: PointerEvent): void {
   const box = (event.currentTarget as Element).getBoundingClientRect()
+  if (props.kind === 'bar') {
+    const index = Math.floor((event.clientX - box.left - PAD.left) / band.value)
+    active.value = Math.min(props.points.length - 1, Math.max(0, index))
+    return
+  }
   const [first, last] = [times.value[0], times.value[times.value.length - 1]]
   const share = (event.clientX - box.left - PAD.left) / (width.value - PAD.left - PAD.right)
   const wanted = first + share * (last - first)
@@ -112,8 +140,12 @@ function step(by: number): void {
       </g>
       <text class="axis" :x="PAD.left" :y="HEIGHT - 8">{{ ends[0] }}</text>
       <text class="axis" :x="width - PAD.right" :y="HEIGHT - 8" text-anchor="end">{{ ends[1] }}</text>
-      <path class="line" :d="path" />
-      <template v-if="shown">
+      <template v-if="kind === 'bar'">
+        <path v-for="(column, index) in columns" :key="index" class="column" :class="{ dim: active !== null && active !== index }" :d="column" />
+        <line class="zero" :x1="PAD.left" :x2="width - PAD.right" :y1="y(0)" :y2="y(0)" />
+      </template>
+      <path v-else class="line" :d="path" />
+      <template v-if="shown && kind !== 'bar'">
         <line class="cross" :x1="shown.left" :x2="shown.left" :y1="PAD.top" :y2="HEIGHT - PAD.bottom" />
         <circle class="dot" :cx="shown.left" :cy="shown.top" r="5" />
       </template>
@@ -160,6 +192,18 @@ svg:focus-visible {
   stroke: var(--sbp-green-text);
   stroke-width: 2;
   stroke-linejoin: round;
+}
+
+.column {
+  fill: var(--sbp-green-text);
+}
+
+.column.dim {
+  opacity: 0.45;
+}
+
+.zero {
+  stroke: var(--sbp-muted);
 }
 
 .cross {

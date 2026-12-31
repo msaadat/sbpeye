@@ -44,6 +44,14 @@
   --sbp-rel-clarifies: #3e5a73;
   --sbp-rel-supersedes: #4f5854;
   --sbp-rel-cancels: #9e2b25;
+  /* Chart slices, in this fixed order. The order is what keeps neighbours apart for
+     colour-blind readers, so a new colour means checking the set again. */
+  --sbp-chart-1: #1b8a64;
+  --sbp-chart-2: #c08a12;
+  --sbp-chart-3: #3b6fc4;
+  --sbp-chart-4: #d0603c;
+  --sbp-chart-5: #8556b8;
+  --sbp-chart-6: #d0649c;
   --sbp-green-rgb: 21, 111, 82;
   --sbp-gold-rgb: 184, 137, 24;
 
@@ -126,6 +134,12 @@
   --sbp-muted: #93a39b;
   --sbp-subtle: #1a241f;
   --sbp-green-text: #6cc59f;
+  --sbp-chart-1: #17966a;
+  --sbp-chart-2: #c98f1c;
+  --sbp-chart-3: #4a86e4;
+  --sbp-chart-4: #e0693f;
+  --sbp-chart-5: #8a5fd0;
+  --sbp-chart-6: #e070aa;
   --sbp-gold-text: #e8bf63;
   --sbp-standing-in-force-bg: #183528;
   --sbp-standing-in-force-fg: #7fd0ac;
@@ -1369,6 +1383,17 @@ a.context-chip:hover {
   /* Circular references and URLs are long unbroken tokens; without this they
      stretch the bubble past the thread. */
   overflow-wrap: anywhere;
+}
+
+.answer-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.75rem;
+}
+
+/* A bubble is as wide as its text, which leaves a chart no width of its own. */
+.chat-message:has(> .has-chart) {
+  width: 100%;
 }
 
 .markdown-table-scroll {

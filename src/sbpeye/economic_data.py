@@ -213,7 +213,7 @@ def history_payload(points: list[tuple[date, float]]) -> dict:
     return payload
 
 
-def _parse_day(name: str, raw, *, end: bool = False) -> date | None:
+def parse_day(name: str, raw, *, end: bool = False) -> date | None:
     """`2024`, `2024-06` or `2024-06-30`."""
     text = str(raw or "").strip()
     if not text:
@@ -233,7 +233,7 @@ def _parse_day(name: str, raw, *, end: bool = False) -> date | None:
 
 def lookup(db: Session, query: str = "", start=None, end=None) -> dict:
     """The tool's answer: matching indicators, with history when a period is given."""
-    first, last = _parse_day("start_date", start), _parse_day("end_date", end, end=True)
+    first, last = parse_day("start_date", start), parse_day("end_date", end, end=True)
     if first and last and first > last:
         raise ValueError("`start_date` is after `end_date`")
     query = str(query or "").strip()

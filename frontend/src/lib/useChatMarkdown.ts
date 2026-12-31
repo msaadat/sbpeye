@@ -1,6 +1,7 @@
 import { ref } from 'vue'
 import { Marked } from 'marked'
 import DOMPurify from 'dompurify'
+import { chartsAsText } from '@/lib/chatCharts'
 import { getCircularDetail, type CircularSummary } from '@/lib/api'
 
 /** One renderer per chat view. Keep only citation labels after loading a document. */
@@ -78,7 +79,7 @@ export function useChatMarkdown() {
   /** Plain-text form for the clipboard and file export: citation tokens collapse to
       their human label so a pasted answer does not carry raw markup. */
   function messageToPlainText(content: string): string {
-    return content
+    return chartsAsText(content)
       .replace(blockCitationPattern, (_match, _kind: string, _id: string, label: string) => label.trim())
       .replace(citationTokenPattern, (_match, _kind: string, _id: string, label: string) => label.trim())
       .replace(uuidPattern, (id) => circularCitationLabel(id))

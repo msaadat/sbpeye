@@ -8,6 +8,8 @@
 import { computed, ref, watch } from 'vue'
 import Button from 'primevue/button'
 import Textarea from 'primevue/textarea'
+import ChatChart from '@/components/ChatChart.vue'
+import { answerSegments } from '@/lib/chatCharts'
 import { displayTitle } from '@/lib/displayTitle'
 import {
   getChatMessageStep,
@@ -61,7 +63,11 @@ watch(() => props.editing, (editing) => {
 }, { immediate: true })
 
 // Computed, so the once-a-second elapsed timer does not re-parse a streaming answer.
-const answerHtml = computed(() => props.renderMarkdown(props.message.content, !props.message.pending))
+const answer = computed(() => answerSegments(props.message.content).map((segment) => (
+  segment.kind === 'text'
+    ? { kind: 'text' as const, html: props.renderMarkdown(segment.text, !props.message.pending) }
+    : segment
+)))
 
 // What each opened step found, keyed `${messageId}:${index}`. A finished turn's
 // evidence is several times the size of the answer it produced and is rarely read,
@@ -291,10 +297,19 @@ async function openStep(index: number, event: Event) {
     </div>
     <div
       v-else-if="message.role === 'assistant'"
-      class="markdown-body"
-      v-html="answerHtml"
-      @click="emit('citation-click', $event)"
-    />
+      class="answer-body"
+      :class="{ 'has-chart': answer.some((segment) => segment.kind === 'chart') }"
+    >
+      <template v-for="(segment, segmentIndex) in answer" :key="segmentIndex">
+        <div
+          v-if="segment.kind === 'text'"
+          class="markdown-body"
+          v-html="segment.html"
+          @click="emit('citation-click', $event)"
+        />
+        <ChatChart v-else :chart="segment.chart" :pending="message.pending" />
+      </template>
+    </div>
     <p v-else>{{ message.content }}</p>
 
     <!-- Warn-only answer checks (R6). They never change the answer; they say

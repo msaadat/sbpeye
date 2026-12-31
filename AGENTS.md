@@ -50,6 +50,7 @@ SBPEye/
 │   ├── pdf.py                      # Opening PDFs: the one place PyMuPDF is opened, and its lock
 │   ├── ocr.py                      # Scanned pages read by a vision model: stored per file, merged into content_text
 │   ├── document_structure.py       # Headings, clause numbers and tables from a PDF or plain text
+│   ├── chat_charts.py              # Charts in answers: checking what the model asked for, and their text form
 │   ├── chat_memory.py              # What a follow-up is told about the reading behind earlier answers
 │   ├── corpus_tools.py             # Provider-free corpus reads for MCP: CorpusSession, analysis, relationships, files
 │   ├── mcp_server.py               # MCP server mounted at /mcp (read-only tools, audit, rate limits)
@@ -215,6 +216,19 @@ what the corpus generation paths under `get_ai_client` use it for). Within it, r
 a max-min fair share so no single lookup can starve the rest, each section names the tool
 that produced it, and anything clipped is marked as clipped in both the evidence and the
 system prompt. Pinned by `tests/test_chat_synthesis_budget.py`.
+
+**Charts** (`chat_charts.py`). The model never draws: it writes a ` ```chart ` fence of JSON and the
+page draws it (`ChatChart.vue`). `{"type": "line"|"bar", "indicator": …, "start", "end"}` is a stored
+rate or series, whose values come from `/api/ecodata/history` and not from the model.
+`{"type": "bar"|"pie", "title", "unit", "data": [{"label", "value"}]}` is anything else, and each value
+must appear (or round from one that does) in what the turn gave the model: context, tool results,
+the user's words and earlier answers, but not its own tool-calling messages. That stops invented
+figures, not a real one under the wrong label. `resolve_charts` runs before an answer is saved, on
+every path, partial answers included; it writes a full spec marked `checked`, which is the only kind
+the page draws, or a sentence saying why the chart is missing. That sentence must not repeat the
+refused figure, and `_CHART_RULES` must contain no figures, because either would then pass the check.
+Copies and exports get words and tables (`charts_as_text`, `chartsAsText`). Pinned by
+`tests/test_chat_charts.py`.
 
 **Answer checks (R6, warn-only).** After a turn, both chat routes run
 `AIClient.verify_answer` on the saved answer text (`answer_checks.py`): *grounding* flags a

@@ -3,10 +3,13 @@
 import json
 import logging
 import uuid
+from collections.abc import Generator
 from datetime import datetime
 from typing import Any
 
+import anyio
 from fastapi import APIRouter, Body, Depends
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import func
@@ -14,6 +17,7 @@ from sqlalchemy.orm import Session
 
 from ..ai import friendly_chat_error, get_ai_client_for_user
 from ..auth_routes import current_user
+from ..chat_charts import CHART_BLOCK, NOT_CHECKED
 from ..chat_export import render_session_markdown, session_filename
 from ..chat_memory import MAX_EARLIER_ANSWERS
 from ..chat_steps import STEP_SCHEMA_VERSION
@@ -419,6 +423,17 @@ def _message_verification(message: ChatMessage, user: User) -> dict:
     return {"verification": warnings} if warnings else {}
 
 
+def _draw_charts(client, answer: str, db: Session) -> str:
+    """Check the answer's charts before it is saved. None is ever saved unchecked."""
+    if not CHART_BLOCK.search(answer):
+        return answer
+    try:
+        return client.draw_charts(answer, db)
+    except Exception:
+        logging.warning("Chart checking failed", exc_info=True)
+        return CHART_BLOCK.sub(NOT_CHECKED, answer)
+
+
 def _verify_turn(client, answer: str, db: Session, selected_ids: list[str]) -> list[dict]:
     """Run R6 on a finished answer with the turn's own client; nothing on failure.
 
@@ -624,6 +639,7 @@ def chat_message(
                 earlier_steps=earlier_steps,
             )
             emit_event("normalized_result", {"response": response_text}, stage="chat.result")
+            response_text = _draw_charts(client, response_text, db)
             verification = _verify_turn(client, response_text, db, turn_circular_ids)
             # No narration to attach on this path: without a stream there is nothing
             # to have narrated, so the steps carry their tool labels alone.
@@ -655,6 +671,29 @@ def chat_message(
     if assistant_msg.verification_json:
         payload.update(_message_verification(assistant_msg, user))
     return payload
+
+
+class ClosingStreamingResponse(StreamingResponse):
+    """A stream whose generator is closed when the response ends, however it ends.
+
+    Starlette abandons a sync generator when the client disconnects. Its `finally`, which
+    is where a stopped answer is saved, then waited for the garbage collector: the page
+    looked for the answer for 1.5 seconds, and it was often not there until another
+    request came in.
+    """
+
+    def __init__(self, content: Generator[str, None, None], **kwargs) -> None:
+        super().__init__(content, **kwargs)
+        self._generator = content
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            # Shielded, because a disconnect arrives as a cancellation. Closing one that
+            # ran to its end does nothing.
+            with anyio.CancelScope(shield=True):
+                await run_in_threadpool(self._generator.close)
 
 
 @router.post("/api/chat/stream")
@@ -825,7 +864,7 @@ def chat_message_stream(
                     answer_parts.append(chunk)
                     yield sse("token", {"content": chunk})
 
-                response_text = "".join(answer_parts)
+                response_text = _draw_charts(client, "".join(answer_parts), stream_db)
                 emit_event("normalized_result", {"response": response_text}, stage="chat.result")
                 # Checked on the saved segment — the text after the last tool call —
                 # since that is the answer a reader keeps. A partial answer is not
@@ -845,7 +884,7 @@ def chat_message_stream(
             # next reload. Keep the partial so the turn survives in history and the
             # UI can offer to continue it.
             partial_text = "".join(answer_parts)
-            persist(partial_text, partial=True)
+            persist(_draw_charts(client, partial_text, stream_db), partial=True)
             yield sse("error", {
                 "error": friendly_chat_error(e),
                 "session_id": session_id,
@@ -862,13 +901,13 @@ def chat_message_stream(
             leftover = "".join(answer_parts)
             if not persisted and (len(leftover.strip()) >= 160 or "\n" in leftover):
                 try:
-                    persist(leftover, partial=True)
+                    persist(_draw_charts(client, leftover, stream_db), partial=True)
                 except Exception:
                     stream_app_db.rollback()
             stream_db.close()
             stream_app_db.close()
 
-    return StreamingResponse(
+    return ClosingStreamingResponse(
         # Starlette drives a sync generator through the threadpool, handing each
         # chunk to whichever worker is free. Without a pinned context the trace
         # opened while producing the first chunk is invisible while producing the

@@ -12,6 +12,7 @@ from openai import APIError, OpenAI
 from sqlalchemy.orm import Session
 
 from .answer_checks import LISTING_TOOLS, check_answer
+from .chat_charts import resolve_charts
 from .chat_memory import MAX_NOTE_CHARS, research_note
 from .chat_steps import build_step, failed_step
 from .citation_handles import TOKEN_PATTERN, CitationHandles, StreamExpander
@@ -50,6 +51,7 @@ from .intelligence.generation import (
 )
 from .intelligence.prompts import (
     _ANSWER_CONTRACT,
+    _CHART_RULES,
     _CITATION_RULES,
     OCR_PROMPT,
     TOOL_LABELS as TOOL_LABELS,
@@ -302,6 +304,7 @@ class AIClient(GenerationMixin, CorpusTools):
         # the ledger above.
         self._turn_steps: list[dict] = []
         # The tool round in progress, from 1; 0 before the first. See `_record_step`.
+        self._turn_messages: list[dict] = []
         self._turn_round = 0
 
     @property
@@ -953,7 +956,7 @@ class AIClient(GenerationMixin, CorpusTools):
             "You are an expert assistant for SBP circulars and regulations. "
             "No tools are available in this step. Answer using only the selected "
             "context and source material below.\n\n"
-            f"{_CITATION_RULES}\n\n{_ANSWER_CONTRACT}"
+            f"{_CITATION_RULES}\n\n{_CHART_RULES}\n\n{_ANSWER_CONTRACT}"
         )
         warning = (
             "\n\nSome extracts below were too long to include whole and are marked "
@@ -1060,6 +1063,16 @@ class AIClient(GenerationMixin, CorpusTools):
                 period = row.get("history") or {}
                 self._result_documents.add(("economic_data", "|".join(str(part) for part in (
                     row.get("id"), row.get("as_of"), period.get("first"), period.get("last")))))
+
+    def draw_charts(self, answer: str, db: Session) -> str:
+        """The finished answer with its charts checked against what this turn was given.
+
+        A message that made tool calls is the model's own words, so a figure in one proves
+        nothing. An earlier answer does count: "chart those" is a fair follow-up.
+        """
+        given = [str(message.get("content") or "") for message in self._turn_messages
+                 if not message.get("tool_calls")]
+        return resolve_charts(answer, db, given)
 
     def verify_answer(
         self, answer: str, db: Session, selected_circular_ids: list[str] | None = None,
@@ -1311,6 +1324,8 @@ class AIClient(GenerationMixin, CorpusTools):
         )
 
         self._add_research_note(full_messages, turn_tools, handles, earlier_steps)
+        # The loop appends to this list, so after the turn it is everything the model was given.
+        self._turn_messages = full_messages
         budget = TurnBudget(full_messages, turn_tools, self.resolve_context_budget() * 4)
         if len(full_messages) - 1 < len(messages):
             emit_event("history_trimmed", {"omitted": len(messages) + 1 - len(full_messages)}, stage="chat")

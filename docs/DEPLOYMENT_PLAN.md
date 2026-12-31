@@ -23,7 +23,7 @@ through `984893d`.
 |---|---|
 | Service | Coolify pulls the GitHub repo on each push and builds the `Dockerfile` |
 | Version | The admin console header shows the running commit, from the `SOURCE_COMMIT` Coolify sets |
-| Image | 1.51 GB (`docling` is an optional extra, §3.11) |
+| Image | 1.51 GB before PyMuPDF4LLM was added (about 120 MB more, §3.11) |
 | Volume | Mounted at `/data`, `SBPEYE_DATA_DIR=/data` |
 | Corpus | `sbpeye.db` 70 MB, `chroma_db/` 522 MB, `files/` 963 MB (local sizes, 2026-08-22) |
 | Health check | `GET /healthz` — `corpus_db`, `app_db`, `vector_store` |
@@ -521,12 +521,15 @@ before stopping the old one, so for a moment two processes hold the same store. 
 **Consistent container names** makes it stop the old one first, at the cost of a short outage
 per deploy.
 
-**3.11 `docling` is an optional extra, absent from the image.** It was the sole path to torch,
-CUDA, triton, transformers and opencv — 19.3 GB of image, against 1.51 GB without. Every
-docling import is function-local in `checklist.py`, so the app starts and serves normally;
-checklist generation raises `DoclingUnavailable` with the install hint rather than a bare
-`ModuleNotFoundError`. Locally, `uv sync` **without** `--extra checklist` will *remove* it from
-an existing virtualenv.
+**3.11 Checklists use PyMuPDF4LLM, not `docling`.** Docling was the sole path to torch, CUDA,
+triton, transformers and opencv — 19.3 GB of image — so the image was built without it and could
+not generate checklists or extract regulatory values. PyMuPDF4LLM is an ordinary dependency of
+about 120 MB, so the image now does both. Two consequences:
+
+- **Licence.** PyMuPDF is AGPL-3.0 or commercial. This repository is public but carries no
+  licence of its own; settle that before relying on the AGPL option for a hosted service.
+- **No OCR.** Scanned pages are not read. A checklist names them in its coverage gaps
+  (`scanned_pages`) instead of passing over them.
 
 **3.12 An unmigrated checkout needs `cache migrate-layout`, which no longer exists.** The
 command was removed after the local corpus was migrated. A checkout that pulls the migrated

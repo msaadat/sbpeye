@@ -343,7 +343,6 @@ def test_environment_reports_paths_and_capabilities(client, monkeypatch, tmp_pat
     # flips, a future "clean up disk" control would be pointed at irreplaceable files.
     assert trees["laws archive"]["deletable"] is False
 
-    assert isinstance(body["capabilities"]["checklist_generation"], bool)
     # Null is "switched off", which is how the suite runs.
     assert body["capabilities"]["circular_sync_time"] is None
     assert body["embedding"]["fingerprint"].startswith("sha256:")

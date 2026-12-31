@@ -1333,7 +1333,7 @@ def _diagnostic_trace_printer():
             return
         if event == "parsing":
             units = payload["units"]
-            click.echo(f"\n=== 2. DOCLING ITEMS ({len(units)} units) ===")
+            click.echo(f"\n=== 2. PARSED ITEMS ({len(units)} units) ===")
             for index, unit in enumerate(units, start=1):
                 page = unit.page_start if unit.page_start is not None else "HTML"
                 headings = " > ".join(unit.heading_path) or "None"

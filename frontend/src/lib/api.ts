@@ -1174,7 +1174,6 @@ export interface AdminEnvironment {
   databases: Array<{ name: string; path: string; bytes: number | null }>
   file_trees: AdminFileTree[]
   capabilities: {
-    checklist_generation: boolean
     llm_debug_allowed: boolean
     vector_store: string
     vector_store_chunks: number | null

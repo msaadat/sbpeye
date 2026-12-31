@@ -208,7 +208,7 @@ def test_provider_gateway_records_exact_kwargs_and_returns_original(tmp_path, mo
     returned = client._create_traced_completion(
         stage="test", model="fake-model",
         messages=[{"role": "user", "content": "full prompt"}],
-        temperature=0.2, max_tokens=25,
+        max_tokens=25,
     )
     assert returned is response
 

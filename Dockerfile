@@ -23,9 +23,6 @@ FROM python:3.12-slim AS runtime
 
 # libgomp1 is required by onnxruntime, which fastembed imports on the hot path; without
 # it the first embedding call fails at import with a missing libgomp.so.1.
-#
-# No opencv libraries: `docling` is an optional extra and this image builds without it,
-# which drops opencv along with torch and the CUDA runtime.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends libgomp1 \
     && rm -rf /var/lib/apt/lists/*
@@ -39,11 +36,6 @@ ENV UV_COMPILE_BYTECODE=1 \
 
 # Dependencies before source, so editing a .py file does not re-resolve the whole
 # wheel set. README.md is here because pyproject's `readme` field points at it.
-#
-# No `--extra checklist`: that extra pulls docling, and with it torch, transformers,
-# opencv and the CUDA runtime — 4.9 GB of GPU tooling on a target with no GPU. The
-# application starts and serves without it; only checklist generation is unavailable,
-# and it says so (`checklist.DoclingUnavailable`).
 COPY pyproject.toml uv.lock README.md ./
 # The cache is deleted inside the same RUN. Left behind it is a second copy of every
 # wheel — 5.5 GB on this dependency set — baked into the layer, because a later `rm`

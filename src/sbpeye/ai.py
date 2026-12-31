@@ -97,6 +97,9 @@ _PROVIDER_CONTEXT_WINDOW: dict[str, int] = {
     "custom": 8_192,
 }
 _DEFAULT_CONTEXT_WINDOW = 8_192
+# Per request, for generation; chat keeps the client's own shorter limit, since someone is
+# waiting. Extraction calls that succeeded took up to 100 s against a limit of 120.
+_GENERATION_TIMEOUT_SECONDS = 180.0
 # Fraction of the context window reserved for prompt input; the remainder covers
 # the system prompt and the JSON response.
 _CONTEXT_INPUT_FRACTION = 0.6
@@ -440,14 +443,12 @@ class AIClient(GenerationMixin, CorpusTools):
         user_prompt: str,
         *,
         model: str,
-        temperature: float,
         json_schema: dict[str, Any] | None,
         mode: str,
     ) -> dict[str, Any]:
         system = system_prompt
         kwargs: dict[str, Any] = {
             "model": model,
-            "temperature": temperature,
         }
         if json_schema and mode == "json_schema":
             kwargs["response_format"] = {
@@ -630,7 +631,6 @@ class AIClient(GenerationMixin, CorpusTools):
         system_prompt: str,
         user_prompt: str,
         model: str = "",
-        temperature: float = 0.0,
         json_schema: dict[str, Any] | None = None,
     ) -> str:
         with trace_operation(
@@ -638,7 +638,7 @@ class AIClient(GenerationMixin, CorpusTools):
             model=model or self.config.model,
         ):
             return self._complete_impl(
-                system_prompt, user_prompt, model=model, temperature=temperature,
+                system_prompt, user_prompt, model=model,
                 json_schema=json_schema,
             )
 
@@ -647,7 +647,6 @@ class AIClient(GenerationMixin, CorpusTools):
         system_prompt: str,
         user_prompt: str,
         model: str = "",
-        temperature: float = 0.0,
         json_schema: dict[str, Any] | None = None,
     ) -> str:
         model = model or self.config.model
@@ -658,13 +657,13 @@ class AIClient(GenerationMixin, CorpusTools):
                 system_prompt,
                 user_prompt,
                 model=model,
-                temperature=temperature,
                 json_schema=json_schema,
                 mode=mode,
             )
             try:
                 response = self._create_traced_completion(
-                    stage="completion", structured_mode=mode, **kwargs
+                    stage="completion", structured_mode=mode,
+                    timeout=_GENERATION_TIMEOUT_SECONDS, **kwargs
                 )
             except Exception as exc:
                 if json_schema and mode != "text" and _is_response_format_error(exc):
@@ -708,7 +707,6 @@ class AIClient(GenerationMixin, CorpusTools):
         user_prompt: str,
         *,
         json_schema: dict[str, Any],
-        temperature: float = 0.0,
     ) -> str:
         with trace_operation(
             "implicit.completion", "implicit", provider=self.config.provider,
@@ -716,7 +714,6 @@ class AIClient(GenerationMixin, CorpusTools):
         ):
             return self._complete_json_impl(
                 system_prompt, user_prompt, json_schema=json_schema,
-                temperature=temperature,
             )
 
     def _complete_json_impl(
@@ -725,7 +722,6 @@ class AIClient(GenerationMixin, CorpusTools):
         user_prompt: str,
         *,
         json_schema: dict[str, Any],
-        temperature: float = 0.0,
     ) -> str:
         """Complete and return text that parses as a JSON object.
 
@@ -734,7 +730,7 @@ class AIClient(GenerationMixin, CorpusTools):
         on an unparseable result it downgrades the cached mode and retries once.
         """
         raw = self._complete(
-            system_prompt, user_prompt, temperature=temperature, json_schema=json_schema
+            system_prompt, user_prompt, json_schema=json_schema
         )
         try:
             self._parse_json_object(raw)
@@ -755,16 +751,15 @@ class AIClient(GenerationMixin, CorpusTools):
                 "reason": "invalid_json", "retry_tier": self._structured_mode,
             }, stage="structured_output")
             return self._complete(
-                system_prompt, user_prompt, temperature=temperature, json_schema=json_schema
+                system_prompt, user_prompt, json_schema=json_schema
             )
 
-    def _complete_chat(self, messages: list[dict[str, str]], model: str = "", temperature: float = 0.3) -> str:
+    def _complete_chat(self, messages: list[dict[str, str]], model: str = "") -> str:
         model = model or self.config.effective_chat_model
         response = self._create_traced_completion(
             stage="chat.helper",
             model=model,
             messages=messages,
-            temperature=temperature,
         )
         content = _first_choice_content(response)
         if content is None:
@@ -1189,7 +1184,6 @@ class AIClient(GenerationMixin, CorpusTools):
                 stage=f"chat.iteration.{iteration + 1}",
                 model=self.config.effective_chat_model,
                 messages=full_messages,
-                temperature=0.3,
                 tools=turn_tools,
                 tool_choice="auto",
             )
@@ -1245,7 +1239,6 @@ class AIClient(GenerationMixin, CorpusTools):
                 stage="chat.final_synthesis",
                 model=self.config.effective_chat_model,
                 messages=synthesis_messages,
-                temperature=0.3,
             )
         except APIError as exc:
             if self._is_tool_choice_none_error(exc):
@@ -1306,7 +1299,6 @@ class AIClient(GenerationMixin, CorpusTools):
                 stage=f"chat.iteration.{iteration + 1}",
                 model=self.config.effective_chat_model,
                 messages=full_messages,
-                temperature=0.3,
                 tools=turn_tools,
                 tool_choice="auto",
                 stream=True,
@@ -1408,7 +1400,6 @@ class AIClient(GenerationMixin, CorpusTools):
                 stage="chat.final_synthesis",
                 model=self.config.effective_chat_model,
                 messages=synthesis_messages,
-                temperature=0.3,
                 stream=True,
             )
             final_expander = StreamExpander(handles)
@@ -1478,7 +1469,6 @@ class AIClient(GenerationMixin, CorpusTools):
                 model=self.config.model,
                 messages=[{"role": "user", "content": "Say 'Connection successful.'"}],
                 max_tokens=10,
-                temperature=0.0,
             )
             content = _first_choice_content(response)
             if content is None:

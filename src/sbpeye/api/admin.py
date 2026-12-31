@@ -688,22 +688,6 @@ def _file_size(path: Path) -> int | None:
         return None
 
 
-def _docling_available() -> bool:
-    """Whether checklist generation can run here at all.
-
-    `docling` is an optional extra and is absent from the deployment image by design
-    (invariant 3.11) — it was the sole path to 19 GB of CUDA runtime. Checking the module
-    spec rather than importing keeps this from pulling torch into the web process on a
-    machine that does have it.
-    """
-    from importlib.util import find_spec
-
-    try:
-        return find_spec("docling") is not None
-    except (ImportError, ValueError):
-        return False
-
-
 @router.get("/version")
 def running_version() -> dict:
     """Which build this process is running, and since when.
@@ -723,9 +707,9 @@ def environment(db: Session = Depends(get_db), app_db: Session = Depends(get_app
     """Where this deployment keeps its data, and what it is able to do.
 
     The capability flags exist because the same build behaves differently in two places:
-    on a maintainer's machine everything works, while on the deployment SBP is
-    unreachable and `docling` is absent. Reporting that is what lets the UI say why
-    something is unavailable instead of offering a control that always fails.
+    on a maintainer's machine everything works, while on the deployment SBP may be
+    unreachable. Reporting that is what lets the UI say why something is unavailable
+    instead of offering a control that always fails.
     """
     chunk_total, store_state = _vector_store_state()
     sync_time = load_schedule(app_db).at
@@ -758,7 +742,6 @@ def environment(db: Session = Depends(get_db), app_db: Session = Depends(get_app
             {"name": "vector store", "deletable": False, **_tree_usage(database_module.CHROMA_DB_DIR)},
         ],
         "capabilities": {
-            "checklist_generation": _docling_available(),
             "llm_debug_allowed": debug_allowed(),
             "vector_store": store_state,
             "vector_store_chunks": chunk_total,

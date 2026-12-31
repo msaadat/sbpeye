@@ -11,7 +11,8 @@ SBPEye is an independent indexer and search engine for State Bank of Pakistan (S
 - **Database**: SQLite via SQLAlchemy ORM (file `sbpeye.db` at project root); also hosts the `circulars_fts` FTS5 virtual table used for keyword search
 - **Vector DB**: ChromaDB (persistent, at `chroma_db/`)
 - **Search**: Hybrid engine combining a persistent, incrementally-updated SQLite FTS5 keyword index with ChromaDB vector similarity, fused via Reciprocal Rank Fusion (RRF) with title/department match bonuses
-- **Scraping**: BeautifulSoup4, requests, pdfplumber (PDF extraction)
+- **Scraping**: BeautifulSoup4, requests, pdfplumber (PDF text for search)
+- **Checklist parsing**: PyMuPDF4LLM (headings, clause numbers, tables; AGPL-3.0 or commercial, no OCR)
 - **AI Engine**: Flexible OpenAI-compatible client supporting LM Studio (local), OpenAI API, and Google Gemini. Configured via Settings page or environment variables.
 - **CLI**: Click-based command-line interface for syncing, tagging, summarization, etc.
 - **Entry point**: `run.py` - runs `uvicorn sbpeye.main:app` on host `0.0.0.0:8000` with reload enabled
@@ -45,6 +46,8 @@ SBPEye/
 │   ├── database.py                 # DB engine, session factory, ChromaDB client, migrations
 │   ├── search.py                   # Hybrid search engine (SQLite FTS5 + ChromaDB + RRF)
 │   ├── ai.py                       # AI client module (LM Studio, OpenAI, Google Gemini); CorpusTools base class
+│   ├── checklist.py                # Checklist corpus, citable reference units, batching, parse cache
+│   ├── document_structure.py       # Headings, clause numbers and tables from a PDF or plain text
 │   ├── corpus_tools.py             # Provider-free corpus reads for MCP: CorpusSession, analysis, relationships, files
 │   ├── mcp_server.py               # MCP server mounted at /mcp (read-only tools, audit, rate limits)
 │   ├── sync_schedule.py            # When the daily circular sync runs (Pakistan time), saved or from env
@@ -253,7 +256,7 @@ sbpeye laws status                      # Counts by type, versions, pending extr
 # *version* in force, so a new edition reads as un-analysed rather than showing stale text.
 sbpeye laws summarize                   # Summaries; collections roll up their parts
 sbpeye laws tags                        # Taxonomy tags (drawn from the summary)
-sbpeye laws checklist                   # Cited obligations, page-anchored via Docling
+sbpeye laws checklist                   # Cited obligations, page-anchored via PyMuPDF4LLM
 sbpeye laws entities                    # Structured regulatory values (CAR, MCR, limits)
 sbpeye laws relationships               # Type law↔law edges and the circulars acting on each law
 
@@ -346,7 +349,7 @@ shown above all four, from `useAdminJobs.ts`. How it works: `docs/ADMIN_MAINTENA
 | GET | `/api/admin/index/audit` | Live `reconcile(write=False)` against the vector store — a measurement, never a repair |
 | GET | `/api/admin/runs` | Sync runs (both corpora) and AI generation jobs, newest first |
 | GET | `/api/admin/version` | Package version, running commit (`SOURCE_COMMIT` from Coolify, else the local `.git`; `version.py`) and process start time; shown in the console header |
-| GET | `/api/admin/environment` | Data root, database and file-tree sizes, and capability flags (docling, vector store, tracing) |
+| GET | `/api/admin/environment` | Data root, database and file-tree sizes, and capability flags (vector store, tracing) |
 | GET | `/api/admin/users` | User management (in `auth_routes.py`; shares the prefix) |
 | GET | `/api/admin/mcp/calls` | Recent MCP tool calls from the audit log. Query: `limit`, `token_id` |
 
@@ -396,6 +399,19 @@ cd frontend && npm run typecheck  # TypeScript type checking
 - DB sessions are managed via FastAPI dependency injection (`get_db` generator)
 - Database migrations are handled automatically via `_ensure_columns()` in database.py (no Alembic); it also creates the `circulars_fts` virtual table
 - The FTS5 keyword index (`circulars_fts`) is maintained at the application layer, not via SQL triggers — any code path that changes a circular's or attachment's text must call `index_circular_fts(db, circular)` (search.py) alongside the existing ChromaDB write, or the circular won't surface in keyword search
+- `document_structure.py` puts the heading path and clause numbers on every checklist unit. An
+  annexure's title sits above all of its sections, because the title can carry the rule: under
+  BPRD Circular 06 of 2019's "Not to Be Performed By Third Party Employees", a section read
+  without it turns a ban into a duty. Bump `PARSE_CACHE_VERSION` when its output changes. Scanned
+  pages are not read; they are reported as a `scanned_pages` coverage gap. Pinned by
+  `tests/test_document_structure.py`
+- Checklist and value extraction run a document in batches of at most `_MAX_EXTRACTION_INPUT_TOKENS`
+  (6,000), whatever the model's window, because the answer grows with the input and larger calls did
+  not finish. Generation calls get `_GENERATION_TIMEOUT_SECONDS` (180); chat keeps 120. A batch that
+  stalls is run again in halves after the rest (`_run_batches`); for a checklist, what still fails
+  becomes a coverage gap and the finished parts are kept, while values fail as a whole, having
+  nowhere to record a gap. If the first two calls both stall, the provider is taken to be down
+- No request sends `temperature`: reasoning models reject it, and one rejected call failed the run
 - Laws/regulations are versioned by content hash, never by URL, title or listing date — SBP replaces PDFs in place. Archived files under `attachments/laws/<document_id>/<hash8>-<name>` are immutable: never overwrite one, never delete a delisted document. Which version is in force is decided once per document per sync by `select_current_versions()`, never as a side effect of fetch order — any new code path that captures a version must record it via `_observe()` so the currency tiebreak can see it
 - A container document (the FE Manual and its chapters) has no bytes of its own: its version is a **manifest** (`file_type="manifest"`) hashed over its children's hashes, so a new row appears only when a part actually changed, and diffing two manifests says which part moved. Manifests are bookkeeping, not readable text — keep them out of the search index
 - Laws and circulars **share the ChromaDB collection** and are kept apart by metadata: law chunks carry `kind="law"`, and the circular vector arm filters `doc_type in (circular, attachment)`. Without that filter law chunks flood the circular candidate set as ids that resolve to no circular (measured: 31 of the top 50 chunks on an FX query) — never query the collection unfiltered

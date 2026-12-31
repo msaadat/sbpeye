@@ -414,7 +414,7 @@ def _run_laws_feature(
 
     Deliberately sequential and resumable: each document is committed on its own, so an
     interrupted run keeps everything it finished, and a rerun without `--force` picks up
-    where it stopped. Docling parses are cached on content hash, so the expensive half of
+    where it stopped. PDF parses are cached on content hash, so the expensive half of
     a repeat run costs nothing.
     """
     import time as _time

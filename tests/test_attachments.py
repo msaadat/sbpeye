@@ -730,10 +730,10 @@ def test_attachment_checklist_diagnostic_prints_full_verbose_trace(
     )
     output = capsys.readouterr().out
 
-    assert output.index("=== 1. RAW CONTENT ===") < output.index("=== 2. DOCLING ITEMS")
-    assert output.index("=== 2. DOCLING ITEMS") < output.index("=== 3. ANALYSIS BLOCKS")
+    assert output.index("=== 1. RAW CONTENT ===") < output.index("=== 2. PARSED ITEMS")
+    assert output.index("=== 2. PARSED ITEMS") < output.index("=== 3. ANALYSIS BLOCKS")
     assert output.index("=== 3. ANALYSIS BLOCKS") < output.index("=== 4. LLM EXTRACTION ===")
-    assert "--- RAW LLM OUTPUT: Page HTML" in output
+    assert "--- RAW LLM OUTPUT: Page 1" in output
     assert '"classification": "required"' in output
     assert "--- NORMALIZED BLOCK 1/1 ---" in output
     assert "=== 5. FINAL CHECKLIST ===" in output

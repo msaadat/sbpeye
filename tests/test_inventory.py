@@ -713,7 +713,7 @@ def test_chat_inventory_tool_never_calls_the_judge(indexed, monkeypatch):
     client = _offline_chat_client()
     asked: list[dict] = []
 
-    def fake_complete_json(system_prompt, user_prompt, *, json_schema, temperature=0.0):
+    def fake_complete_json(system_prompt, user_prompt, *, json_schema):
         asked.append(json_schema.get("properties", {}))
         return '{"terms": ["money laundering"]}'
 

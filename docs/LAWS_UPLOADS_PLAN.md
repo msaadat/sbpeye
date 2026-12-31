@@ -197,7 +197,7 @@ Consequences worth stating:
 - `index_pending_laws` keys on the current version's `is_vectorized`, and
   `vectorize_law_document` zeroes it on every other version, so a currency flip in either
   direction re-indexes with no extra bookkeeping. `vectorize_law_document` passes the
-  version's real `local_path` to Docling for PDFs, which uploads also have.
+  version's real `local_path` to the PDF parser, which uploads also have.
 
 ---
 
@@ -387,7 +387,7 @@ Where the code diverged from the plan, and why.
   search arms already filtered delisted documents at query time; the index holding rows
   that the query drops a moment later is how `withdraw` left a title-only FTS row behind.
 - **`txt` joined `PARSEABLE_LAW_FILE_TYPES`.** It carries no `local_path` into the corpus
-  payload, so like `html` it reaches Docling through the Markdown-string branch.
+  payload, so like `html` it is parsed from its text.
 - **`sync_volume.py pull` fetches over ssh + base64**, because the host's CLI at the time
   could upload files but not fetch them. (The service has since moved, and `VOLUME_SYNC.md` now
   uses `rsync`.) It batches the file list (argv is an ARG_MAX budget),

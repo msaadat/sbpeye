@@ -1027,9 +1027,8 @@ def law_document(document: RegDocument, version: RegDocumentVersion) -> dict:
     """The document fed to the chunker and to checklist/entity segmentation.
 
     `local_path` is set only for PDFs, and it changes which parser runs downstream:
-    `checklist._convert_document` prefers the file and puts Docling over the original —
-    layout, tables, list nesting, real page numbers — where the text fallback re-serialises
-    extracted text as Markdown and every citation loses its page. Laws are almost entirely
+    `checklist._read_document` prefers the file and lays out the original — headings,
+    tables, list nesting — where the text fallback has to guess structure from lines. Laws are almost entirely
     table-heavy PDFs, so this is the difference between a citable checklist and a vague one.
     Nothing else reads the key: the chunker takes `text`.
     """

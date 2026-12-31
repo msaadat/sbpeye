@@ -45,7 +45,7 @@ def build(session, *, version_overrides=None, **document_overrides):
     return document
 
 
-def test_corpus_carries_the_archived_pdf_so_docling_reads_the_original(tmp_path):
+def test_corpus_carries_the_archived_pdf_so_the_original_is_parsed(tmp_path):
     session = make_session()
     pdf = tmp_path / "sme-prs.pdf"
     pdf.write_bytes(b"%PDF placeholder")
@@ -119,7 +119,7 @@ def test_a_container_is_a_manifest_not_an_empty_document():
     assert gaps[0]["doc_type"] == "law"
 
 
-def test_a_spreadsheet_is_reported_as_unreadable_rather_than_crashing_docling():
+def test_a_spreadsheet_is_reported_as_unreadable_rather_than_crashing():
     session = make_session()
     document = build(
         session,
@@ -334,7 +334,7 @@ def test_law_document_omits_local_path_for_a_non_pdf():
 
     payload = law_document(document, document.current_version)
 
-    # Docling registers PDF and Markdown only; handing it a spreadsheet path raises.
+    # The PDF reader raises on anything else, so a spreadsheet must not arrive as a file.
     assert "local_path" not in payload
 
 

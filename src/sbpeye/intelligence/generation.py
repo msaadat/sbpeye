@@ -9,7 +9,16 @@ from types import SimpleNamespace
 from typing import Any
 
 from ..llm_debug import emit_event
-from .providers import _is_context_size_error, is_rate_limit_error
+from .providers import (
+    _is_context_size_error,
+    is_rate_limit_error,
+    is_transient_error,
+)
+
+# Source text per extraction call, however large the model's window. The answer grows with
+# the input: on a reasoning model 5,000 tokens took up to 100 s and 20,000 never finished
+# in 120. A circular letter is well under this, so it still travels whole.
+_MAX_EXTRACTION_INPUT_TOKENS = 6_000
 
 TAG_TAXONOMY = [
     "AML",
@@ -83,7 +92,7 @@ class GenerationMixin:
         system = f"You are a concise financial regulations analyst. Summarize the following SBP {subject} in 3-5 sentences, focusing on the key regulatory changes, requirements, and impact on banks/DFIs/MFBs. Be factual and specific."
         truncated = self._truncate_context(content_text)
         user = f"Title: {title}\n\nContent:\n{truncated}"
-        result = self._complete(system, user, temperature=0.2)
+        result = self._complete(system, user)
         return result.strip()
 
     def reduce_summaries(
@@ -106,7 +115,7 @@ class GenerationMixin:
             f"[Section {index}]\n{summary}" for index, summary in enumerate(summaries, 1)
         )
         user = f"Title: {title}\n\nSection summaries:\n{sections}"
-        return self._complete(system, user, temperature=0.2).strip()
+        return self._complete(system, user).strip()
 
     def generate_tags(
         self, title: str, content_text: str, *, subject: str = "circular"
@@ -117,7 +126,6 @@ class GenerationMixin:
         result = self._complete(
             system,
             user,
-            temperature=0.0,
             json_schema={
                 "type": "object",
                 "properties": {
@@ -377,7 +385,7 @@ SOURCE BLOCKS:
                 "system_prompt": system,
                 "user_prompt": user,
             })
-        result = self._complete_json(system, user, json_schema=schema, temperature=0.0)
+        result = self._complete_json(system, user, json_schema=schema)
         if trace_callback:
             trace_callback("llm_output", {"block": trace_block, "raw_response": result})
         try:
@@ -395,7 +403,7 @@ SOURCE BLOCKS:
                 "schema-compliant JSON object only, with valid SOURCE_ID citations."
             )
             retry_result = self._complete_json(
-                retry_system, user, json_schema=schema, temperature=0.0
+                retry_system, user, json_schema=schema
             )
             if trace_callback:
                 trace_callback("llm_output", {
@@ -530,6 +538,54 @@ SOURCE BLOCKS:
                 existing["page_end"] = max(pages)
         return deduplicated
 
+    def _extraction_budget(self) -> int:
+        """Input tokens one extraction call may carry."""
+        return min(self.resolve_context_budget(), _MAX_EXTRACTION_INPUT_TOKENS)
+
+    @staticmethod
+    def _run_batches(batches: list[list], run, finished, delay: float = 0.0):
+        """Run every batch, and give the ones that stalled a second chance in halves.
+
+        Returns the results in document order, and what was lost as (blocks, error) pairs.
+        A long regulation is a dozen calls or more, so one stalled call used to be a likely
+        way to lose all of them. Halves, because a call can also stall by asking for too
+        much. An error that would meet every call the same way is raised at once.
+        """
+        results: list[list] = [[] for _ in batches]
+        stalled: list[int] = []
+        lost: list[tuple[list, Exception]] = []
+        succeeded = 0
+        for index, batch in enumerate(batches):
+            try:
+                results[index] = run(batch)
+            except Exception as exc:
+                if not is_transient_error(exc):
+                    raise
+                stalled.append(index)
+                if len(stalled) == 2 and not succeeded:
+                    raise  # nothing has worked yet: the provider is down, not slow
+                continue
+            succeeded += 1
+            finished(batch, results[index])
+            if delay > 0 and index < len(batches) - 1:
+                time.sleep(delay)
+
+        for index in stalled:
+            batch = batches[index]
+            middle = (len(batch) + 1) // 2
+            for piece in filter(None, (batch[:middle], batch[middle:])):
+                try:
+                    results[index].extend(run(piece))
+                    succeeded += 1
+                except Exception as exc:
+                    if not is_transient_error(exc):
+                        raise
+                    lost.append((piece, exc))
+            finished(batch, results[index])
+        if lost and not succeeded:
+            raise lost[-1][1]
+        return results, lost
+
     @staticmethod
     def _record_block_gap(gaps: list[dict[str, Any]], block, exc: Exception) -> None:
         gaps.append({
@@ -537,7 +593,11 @@ SOURCE BLOCKS:
             "doc_type": block.doc_type,
             "doc_label": block.doc_label,
             "reason": "checklist_extraction_error",
-            "error": str(exc),
+            "error": (
+                "The AI provider did not answer for this section. Generate the checklist "
+                "again to include it."
+                if is_transient_error(exc) else str(exc)
+            ),
             "block_id": block.block_id,
             "ref": block.ref,
             "page_start": block.page_start,
@@ -555,8 +615,8 @@ SOURCE BLOCKS:
     ) -> list[dict[str, Any]]:
         """Extract one batch, degrading to per-block calls when the batch fails.
 
-        Rate-limit errors propagate so callers can abort. Parse and context-size
-        failures on a multi-block batch are recovered by retrying each block on
+        Rate-limit errors propagate so callers can abort, and stalled calls so that
+        `_run_batches` can try them again later. Parse and context-size failures on a multi-block batch are recovered by retrying each block on
         its own; a block that still fails is recorded as a coverage gap.
         """
         try:
@@ -580,6 +640,8 @@ SOURCE BLOCKS:
 
         # Multi-block batch failed for a recoverable reason: salvage per block.
         materialized: list[dict[str, Any]] = []
+        # Kept apart until the end: if a call stalls, the whole batch is run again.
+        failed: list[tuple[Any, Exception]] = []
         for block in batch:
             try:
                 extracted = self._extract_checklist_batch(
@@ -592,9 +654,11 @@ SOURCE BLOCKS:
                     for entry in extracted
                 )
             except Exception as block_exc:
-                if is_rate_limit_error(block_exc):
+                if is_rate_limit_error(block_exc) or is_transient_error(block_exc):
                     raise
-                self._record_block_gap(gaps, block, block_exc)
+                failed.append((block, block_exc))
+        for block, block_exc in failed:
+            self._record_block_gap(gaps, block, block_exc)
         return materialized
 
     def generate_checklist(
@@ -618,6 +682,7 @@ SOURCE BLOCKS:
             build_analysis_blocks,
             build_checklist_corpus,
             build_extraction_batches,
+            scanned_page_gap,
             segment_document,
         )
 
@@ -636,16 +701,23 @@ SOURCE BLOCKS:
         for document in documents:
             try:
                 units = segment_document(document)
+                scanned = scanned_page_gap(document)
             except Exception as exc:
                 units = []
+                scanned = None
                 failed_document_ids.add(document["doc_id"])
                 gaps.append({
                     "doc_id": document["doc_id"],
                     "doc_type": document["doc_type"],
                     "doc_label": document["doc_label"],
-                    "reason": "docling_conversion_error",
+                    "reason": "conversion_error",
                     "error": str(exc),
                 })
+            if scanned:
+                gaps.append(scanned)
+                if not units:
+                    # The scan is why there is nothing; "no_items" would only repeat it.
+                    failed_document_ids.add(document["doc_id"])
             document_units.append((document, units))
         if trace_callback:
             for document, units in document_units:
@@ -666,50 +738,56 @@ SOURCE BLOCKS:
             for document, _, blocks in document_blocks:
                 trace_callback("analysis_blocks", {"document": document, "blocks": blocks})
         # Pack each document's blocks into the fewest LLM calls that fit the
-        # model's context window. A small circular collapses to a single call so
+        # extraction budget. A small circular collapses to a single call so
         # the model sees the whole document at once.
-        budget = self.resolve_context_budget()
+        budget = self._extraction_budget()
         document_batches = [
             (document, build_extraction_batches(blocks, budget, self._estimate_tokens))
             for document, _, blocks in document_blocks
         ]
         total_batches = sum(len(batches) for _, batches in document_batches)
         completed = 0
-        checklist_items: list[dict[str, Any]] = []
         all_units = [unit for _, units in document_units for unit in units]
         units_by_id = {unit.unit_id: unit for unit in all_units}
         if progress_callback:
             progress_callback(0, total_batches)
 
-        for _, batches in document_batches:
-            for batch in batches:
-                materialized = self._run_checklist_batch(
-                    label=label,
-                    batch=batch,
-                    units_by_id=units_by_id,
-                    gaps=gaps,
-                    trace_callback=trace_callback,
-                )
-                checklist_items.extend(materialized)
-                completed += 1
-                if trace_callback:
-                    trace_callback("normalized_block", {
-                        "block": (
-                            batch[0]
-                            if len(batch) == 1
-                            else SimpleNamespace(
-                                ref=f"{len(batch)} sections",
-                                block_id=batch[0].block_id,
-                            )
-                        ),
-                        "items": materialized,
-                        "completed": completed,
-                        "total": total_batches,
-                    })
-                if progress_callback:
-                    progress_callback(completed, total_batches)
-                if delay > 0 and completed < total_batches:
-                    time.sleep(delay)
+        def finished(batch, materialized):
+            nonlocal completed
+            completed += 1
+            if trace_callback:
+                trace_callback("normalized_block", {
+                    "block": (
+                        batch[0]
+                        if len(batch) == 1
+                        else SimpleNamespace(
+                            ref=f"{len(batch)} sections",
+                            block_id=batch[0].block_id,
+                        )
+                    ),
+                    "items": materialized,
+                    "completed": completed,
+                    "total": total_batches,
+                })
+            if progress_callback:
+                progress_callback(completed, total_batches)
+
+        results, lost = self._run_batches(
+            [batch for _, batches in document_batches for batch in batches],
+            lambda batch: self._run_checklist_batch(
+                label=label,
+                batch=batch,
+                units_by_id=units_by_id,
+                gaps=gaps,
+                trace_callback=trace_callback,
+            ),
+            finished,
+            delay,
+        )
+        for blocks, exc in lost:
+            for block in blocks:
+                self._record_block_gap(gaps, block, exc)
+        checklist_items = [item for items in results for item in items]
 
         checklist_items = self._deduplicate_checklist_items(checklist_items)
         return {
@@ -915,7 +993,7 @@ Sections: {len(blocks)} ({page_span})
 SOURCE BLOCKS:
 {sections}"""
         result = self._complete(
-            system, user, temperature=0.0, json_schema=self._entity_extraction_schema()
+            system, user, json_schema=self._entity_extraction_schema()
         )
         valid_source_ids = {
             source_id for block in blocks for source_id in block.source_unit_ids
@@ -934,7 +1012,7 @@ SOURCE BLOCKS:
                 + "\nYour previous response was malformed. Return the schema-compliant JSON object only, with valid SOURCE_ID citations."
             )
             retry_result = self._complete(
-                retry_system, user, temperature=0.0, json_schema=self._entity_extraction_schema()
+                retry_system, user, json_schema=self._entity_extraction_schema()
             )
             return self._parse_entities(retry_result, valid_source_ids)
 
@@ -1014,10 +1092,10 @@ SOURCE BLOCKS:
         suffix_to_id: dict[str, str] = {}
         for uid in units_by_id:
             suffix_to_id.setdefault(uid.rsplit(":", 1)[-1], uid)
-        # Pack blocks into the fewest calls that fit the context window, exactly as the
+        # Pack blocks into the fewest calls that fit the extraction budget, exactly as the
         # checklist arm does. One call per block was affordable on a two-page circular
         # and is not on a 200-page regulation, where the same document is 80-150 blocks.
-        budget = self.resolve_context_budget()
+        budget = self._extraction_budget()
         document_batches = [
             (
                 units,
@@ -1032,32 +1110,37 @@ SOURCE BLOCKS:
         if progress_callback:
             progress_callback(0, total_batches)
 
-        entities: list[dict[str, Any]] = []
-        for _, batches in document_batches:
-            for batch in batches:
-                for entry in self._run_entities_batch(
-                    label=label, batch=batch
-                ):
-                    resolved_ids = []
-                    for sid in entry["source_unit_ids"]:
-                        uid = sid if sid in units_by_id else suffix_to_id.get(sid)
-                        if uid:
-                            resolved_ids.append(uid)
-                    source_units = [units_by_id[uid] for uid in resolved_ids]
-                    pages = [
-                        unit.page_start
-                        for unit in source_units
-                        if unit.page_start is not None
-                    ]
-                    entry["source_unit_id"] = resolved_ids[0] if resolved_ids else None
-                    entry["page_start"] = min(pages) if pages else None
-                    del entry["source_unit_ids"]
-                    entities.append(entry)
-                completed += 1
-                if progress_callback:
-                    progress_callback(completed, total_batches)
-                if delay > 0 and completed < total_batches:
-                    time.sleep(delay)
+        def finished(batch, entries):
+            nonlocal completed
+            completed += 1
+            if progress_callback:
+                progress_callback(completed, total_batches)
+
+        results, lost = self._run_batches(
+            [batch for _, batches in document_batches for batch in batches],
+            lambda batch: self._run_entities_batch(label=label, batch=batch),
+            finished,
+            delay,
+        )
+        if lost:
+            # Values have nowhere to record a gap, and a partial set would pass for whole.
+            raise lost[-1][1]
+
+        entities = [entry for entries in results for entry in entries]
+        for entry in entities:
+            resolved_ids = []
+            for sid in entry["source_unit_ids"]:
+                uid = sid if sid in units_by_id else suffix_to_id.get(sid)
+                if uid:
+                    resolved_ids.append(uid)
+            pages = [
+                units_by_id[uid].page_start
+                for uid in resolved_ids
+                if units_by_id[uid].page_start is not None
+            ]
+            entry["source_unit_id"] = resolved_ids[0] if resolved_ids else None
+            entry["page_start"] = min(pages) if pages else None
+            del entry["source_unit_ids"]
         return entities
 
     # Fixed from the corpus, not guessed — see `RegDocumentRelationship`.
@@ -1146,7 +1229,7 @@ SOURCE BLOCKS:
         )
         user = f"SOURCE: {source_title}\n\nCANDIDATES:\n{blocks}"
         schema = self._relation_schema("relations", self.LAW_RELATION_TYPES)
-        result = self._complete(system, user, temperature=0.0, json_schema=schema)
+        result = self._complete(system, user, json_schema=schema)
         valid_ids = {str(candidate["id"]) for candidate in candidates}
         return self._parse_relations(
             result, "relations", valid_ids, self.LAW_RELATION_TYPES
@@ -1183,7 +1266,7 @@ SOURCE BLOCKS:
         )
         user = f"TARGET REGULATION: {law_title}\n\nCANDIDATE CIRCULARS:\n{blocks}"
         schema = self._relation_schema("actions", self.CIRCULAR_LAW_ACTIONS)
-        result = self._complete(system, user, temperature=0.0, json_schema=schema)
+        result = self._complete(system, user, json_schema=schema)
         valid_ids = {str(circular["id"]) for circular in circulars}
         return self._parse_relations(
             result, "actions", valid_ids, self.CIRCULAR_LAW_ACTIONS
@@ -1242,7 +1325,6 @@ SOURCE BLOCKS:
         result = self._complete(
             system,
             user,
-            temperature=0.0,
             json_schema={
                 "type": "object",
                 "properties": relationship_properties,
@@ -1351,7 +1433,7 @@ SOURCE BLOCKS:
         )
         schema = self._requirements_schema()
         result = self._complete_json(
-            self._REQUIREMENTS_SYSTEM_PROMPT, user, json_schema=schema, temperature=0.0
+            self._REQUIREMENTS_SYSTEM_PROMPT, user, json_schema=schema
         )
         try:
             return self._parse_requirement_items(result)
@@ -1368,7 +1450,7 @@ SOURCE BLOCKS:
                 "schema-compliant JSON object only."
             )
             return self._parse_requirement_items(
-                self._complete_json(retry_system, user, json_schema=schema, temperature=0.0)
+                self._complete_json(retry_system, user, json_schema=schema)
             )
 
     _ALIGNMENT_SYSTEM_PROMPT = (
@@ -1466,7 +1548,7 @@ SOURCE BLOCKS:
         )
         schema = self._alignment_schema()
         result = self._complete_json(
-            self._ALIGNMENT_SYSTEM_PROMPT, user, json_schema=schema, temperature=0.0
+            self._ALIGNMENT_SYSTEM_PROMPT, user, json_schema=schema
         )
         try:
             return self._parse_alignment_changes(result)
@@ -1477,7 +1559,7 @@ SOURCE BLOCKS:
                 "schema-compliant JSON object only."
             )
             return self._parse_alignment_changes(
-                self._complete_json(retry_system, user, json_schema=schema, temperature=0.0)
+                self._complete_json(retry_system, user, json_schema=schema)
             )
 
     def select_superseded(
@@ -1517,7 +1599,6 @@ SOURCE BLOCKS:
         result = self._complete(
             system,
             "\n".join(lines),
-            temperature=0.0,
             json_schema={
                 "type": "object",
                 "properties": {

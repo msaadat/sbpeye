@@ -33,8 +33,6 @@ onMounted(async () => {
           <span class="adm-path">{{ tree.path }}</span>
         </dd>
       </template>
-      <dt>Compliance checklists</dt>
-      <dd>{{ environment.capabilities.checklist_generation ? 'Available' : 'Not available: docling is not installed on this server' }}</dd>
     </dl>
     <p class="adm-note">Only the cache may be deleted. The laws archive holds older editions that SBP no longer publishes.</p>
   </template>

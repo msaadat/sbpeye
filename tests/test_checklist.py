@@ -16,7 +16,6 @@ from sbpeye.ai import (
 from sbpeye.checklist import (
     AnalysisBlock,
     ReferenceUnit,
-    _expand_marker,
     automatic_na_reason,
     build_analysis_blocks,
     build_checklist_corpus,
@@ -25,6 +24,7 @@ from sbpeye.checklist import (
     prepare_reference_chunks,
     segment_document,
 )
+from sbpeye.document_structure import expand_marker
 from sbpeye.scraper.clean_html import clean_sbp_html, extract_sbp_text
 from sbpeye.scraper.circulars import _clean_pdf_pages
 
@@ -100,7 +100,7 @@ def test_pdf_page_cleaning_removes_repeated_furniture_and_dehyphenates():
     assert all("Rules Manual" not in page for page in pages)
 
 
-def test_docling_parsing_preserves_heading_reference_and_source_text():
+def test_parsing_preserves_heading_reference_and_source_text():
     document = {
         "doc_id": "attachment-1",
         "doc_type": "attachment",
@@ -121,9 +121,9 @@ def test_docling_parsing_preserves_heading_reference_and_source_text():
     ]
     assert all(unit.page_start is None for unit in units)
     assert units[0].heading_path == ["CAPITAL REQUIREMENTS"]
-    assert units[0].source_text == "Banks shall maintain capital."
+    assert units[0].source_text == "1. Banks shall maintain capital."
     # Bypassing the cache on purpose: served from it this would assert nothing beyond
-    # "the same file was read twice", where the claim is that Docling segments the same
+    # "the same file was read twice", where the claim is that the parser segments the same
     # bytes into the same unit ids.
     assert units[0].unit_id == segment_document(document, use_cache=False)[0].unit_id
 
@@ -133,7 +133,7 @@ def test_docling_parsing_preserves_heading_reference_and_source_text():
     assert chunks[0]["text"].startswith("rules.pdf. Chunk 1.")
 
 
-def test_docling_parsing_uses_structural_nested_list_paths():
+def test_parsing_uses_structural_nested_list_paths():
     document = {
         "doc_id": "attachment-1",
         "doc_type": "attachment",
@@ -154,12 +154,12 @@ def test_docling_parsing_uses_structural_nested_list_paths():
 
 
 def test_flattened_legal_markers_expand_into_hierarchy():
-    assert _expand_marker("2.3.1") == ["2", "3", "1"]
-    assert _expand_marker("2.3(a)") == ["2", "3", "(a)"]
-    assert _expand_marker("R-2.3") == ["R-2.3"]
+    assert expand_marker("2.3.1") == ["2", "3", "1"]
+    assert expand_marker("2.3(a)") == ["2", "3", "(a)"]
+    assert expand_marker("R-2.3") == ["R-2.3"]
 
 
-def test_docling_parsing_assigns_deterministic_paragraph_references():
+def test_parsing_assigns_deterministic_paragraph_references():
     document = {
         "doc_id": "attachment-1",
         "doc_type": "attachment",
@@ -396,7 +396,7 @@ def test_invalid_block_response_is_recorded_as_coverage_gap(monkeypatch):
 
     result = client.generate_checklist(make_circular("1. Banks shall report."))
     assert result["checklist_items"] == []
-    assert result["source_units"][0]["source_text"] == "Banks shall report."
+    assert result["source_units"][0]["source_text"] == "1. Banks shall report."
     assert result["coverage_gaps"][0]["reason"] == "checklist_extraction_error"
     assert "First: 'not json'" in result["coverage_gaps"][0]["error"]
     assert result["status"] == "completed_with_gaps"
@@ -420,7 +420,7 @@ def test_scanned_pdf_marks_completed_checklist_as_having_gaps(monkeypatch):
     assert result["coverage_gaps"][0]["reason"] == "missing_file"
 
 
-def test_docling_conversion_failure_is_reported_as_coverage_gap(monkeypatch):
+def test_conversion_failure_is_reported_as_coverage_gap(monkeypatch):
     client = AIClient(AIConfig())
     monkeypatch.setattr(
         "sbpeye.checklist.segment_document",
@@ -431,7 +431,7 @@ def test_docling_conversion_failure_is_reported_as_coverage_gap(monkeypatch):
 
     assert result["status"] == "completed_with_gaps"
     assert result["source_units"] == []
-    assert result["coverage_gaps"][0]["reason"] == "docling_conversion_error"
+    assert result["coverage_gaps"][0]["reason"] == "conversion_error"
     assert result["coverage_gaps"][0]["error"] == "conversion failed"
 
 
@@ -530,7 +530,7 @@ def test_build_extraction_batches_isolates_oversized_block():
     ]
 
 
-# --- Docling parse cache ------------------------------------------------------------
+# --- Parse cache --------------------------------------------------------------------
 
 
 def _md_document(doc_id="attachment-1", text="# CAPITAL\n\n1. Banks shall hold capital."):
@@ -548,8 +548,8 @@ def test_second_parse_of_the_same_document_is_served_from_cache(monkeypatch):
     first = segment_document(document)
 
     monkeypatch.setattr(
-        "sbpeye.checklist._convert_document",
-        lambda *args, **kwargs: pytest.fail("Docling ran on a cache hit"),
+        "sbpeye.checklist._read_document",
+        lambda *args, **kwargs: pytest.fail("the parser ran on a cache hit"),
     )
     cached = segment_document(document)
 
@@ -563,7 +563,7 @@ def test_parse_cache_misses_when_the_content_changes():
     changed = _md_document(text="# LIQUIDITY\n\n1. Banks shall hold liquid assets.")
     units = segment_document(changed)
 
-    assert units[0].source_text == "Banks shall hold liquid assets."
+    assert units[0].source_text == "1. Banks shall hold liquid assets."
 
 
 def test_parse_cache_keys_on_doc_id_because_unit_ids_derive_from_it():
@@ -984,30 +984,171 @@ def test_run_entities_batch_propagates_rate_limit(monkeypatch):
         )
 
 
-def test_missing_docling_build_says_so_instead_of_raising_import_error():
-    """Docling is an optional extra and the deployment image builds without it.
+# --- Stalled calls --------------------------------------------------------------------
 
-    A bare ModuleNotFoundError surfacing from a 500 reads like a bug; this has to read
-    like a build without a feature, and name the way to get the feature back.
-    """
-    import builtins
 
-    from sbpeye import checklist
+def _timeout():
+    import httpx
+    from openai import APITimeoutError
 
-    checklist._document_converter.cache_clear()
-    real_import = builtins.__import__
+    return APITimeoutError(request=httpx.Request("POST", "http://provider.test"))
 
-    def without_docling(name, *args, **kwargs):
-        if name.split(".")[0] in {"docling", "docling_core"}:
-            raise ModuleNotFoundError(f"No module named {name!r}")
-        return real_import(name, *args, **kwargs)
 
-    try:
-        builtins.__import__ = without_docling
-        with pytest.raises(checklist.DoclingUnavailable) as excinfo:
-            checklist._document_converter()
-    finally:
-        builtins.__import__ = real_import
-        checklist._document_converter.cache_clear()
+def _stalling_client(monkeypatch, stalls):
+    """A client packing two sections per call. `stalls(text, attempt)` says which hang."""
+    client = AIClient(AIConfig())
+    calls = []
 
-    assert "uv sync --extra checklist" in str(excinfo.value)
+    def complete(system, user, **kwargs):
+        calls.append(user)
+        if stalls(user, len(calls)):
+            raise _timeout()
+        found = re.findall(r"\[SOURCE_ID: ([^]]+)][^\[]*?Banks shall report (\w+)", user, re.S)
+        return json.dumps({"items": [{
+            "requirement": f"Banks shall report {name}.", "classification": "required",
+            "actor": "Banks", "action": "report", "object": name, "conditions": "",
+            "deadline": "", "evidence": "", "applicability": "", "source_unit_ids": [source_id],
+        } for source_id, name in found]})
+
+    monkeypatch.setattr(client, "_complete", complete)
+    monkeypatch.setattr(
+        "sbpeye.checklist.build_extraction_batches",
+        lambda blocks, *_: [blocks[i:i + 2] for i in range(0, len(blocks), 2)],
+    )
+    return client, calls
+
+
+_SIX = "\n\n".join(
+    f"{number}. Section {name.title()}\n\nBanks shall report {name}."
+    for number, name in enumerate(["alpha", "bravo", "charlie", "delta", "echo", "foxtrot"], 1)
+)
+
+
+def _reported(result):
+    return [item["object"] for item in result["checklist_items"]]
+
+
+def test_a_stalled_batch_is_tried_again_and_keeps_its_place(monkeypatch):
+    client, _ = _stalling_client(monkeypatch, lambda text, attempt: attempt == 2)
+    progress = []
+
+    result = client.generate_checklist(
+        make_circular(_SIX), progress_callback=lambda done, total: progress.append((done, total))
+    )
+
+    assert _reported(result) == ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot"]
+    assert result["status"] == "completed"
+    assert progress == [(0, 3), (1, 3), (2, 3), (3, 3)]
+
+
+def test_a_section_that_keeps_stalling_is_a_gap_and_the_rest_is_kept(monkeypatch):
+    client, _ = _stalling_client(monkeypatch, lambda text, attempt: "charlie" in text)
+
+    result = client.generate_checklist(make_circular(_SIX))
+
+    assert _reported(result) == ["alpha", "bravo", "delta", "echo", "foxtrot"]
+    assert result["status"] == "completed_with_gaps"
+    (gap,) = result["coverage_gaps"]
+    assert "Charlie" in gap["ref"]
+    assert "did not answer" in gap["error"]
+
+
+def test_a_provider_that_is_down_fails_after_two_calls(monkeypatch):
+    from openai import APITimeoutError
+
+    client, calls = _stalling_client(monkeypatch, lambda text, attempt: True)
+    with pytest.raises(APITimeoutError):
+        client.generate_checklist(make_circular(_SIX))
+    assert len(calls) == 2
+
+
+def test_values_are_not_stored_when_part_of_the_document_was_lost(monkeypatch):
+    from openai import APITimeoutError
+
+    client = AIClient(AIConfig())
+
+    def complete(system, user, **kwargs):
+        if "charlie" in user:
+            raise _timeout()
+        return json.dumps({"entities": []})
+
+    monkeypatch.setattr(client, "_complete", complete)
+    monkeypatch.setattr(
+        "sbpeye.checklist.build_extraction_batches", lambda blocks, *_: [[b] for b in blocks]
+    )
+    with pytest.raises(APITimeoutError):
+        client.extract_entities(make_circular(_SIX))
+
+
+def test_a_section_recovered_after_a_stall_leaves_no_gap(monkeypatch):
+    """The first try of the batch had already given up on `u1` when `u2` stalled."""
+    client = AIClient(AIConfig())
+    stalled = []
+
+    def extract(*, label, blocks, trace_callback=None):
+        if len(blocks) > 1 or blocks[0].block_id == "u1":
+            raise ValueError("malformed")
+        stalled.append(blocks[0].block_id)
+        raise _timeout()
+
+    monkeypatch.setattr(client, "_extract_checklist_batch", extract)
+    gaps = []
+    with pytest.raises(Exception, match="timed out"):
+        client._run_checklist_batch(
+            label="C", batch=[_make_block("u1"), _make_block("u2")],
+            units_by_id={"u1": _make_unit("u1"), "u2": _make_unit("u2")}, gaps=gaps,
+        )
+    assert stalled == ["u2"]
+    assert gaps == []
+
+
+def test_a_large_window_does_not_make_large_extraction_calls(monkeypatch):
+    client = AIClient(AIConfig())
+    monkeypatch.setattr(client, "resolve_context_budget", lambda: 600_000)
+    assert client._extraction_budget() == 6_000
+    monkeypatch.setattr(client, "resolve_context_budget", lambda: 1_000)
+    assert client._extraction_budget() == 1_000
+
+
+@pytest.mark.parametrize("status, transient", [(None, True), (503, True), (408, True), (401, False), (429, False)])
+def test_which_failures_are_worth_another_try(status, transient):
+    from sbpeye.intelligence.providers import is_transient_error
+
+    error = _timeout()
+    if status:
+        error = Exception("provider said no")
+        error.status_code = status
+    assert is_transient_error(error) is transient
+
+
+def test_requests_carry_a_generation_limit_and_no_temperature():
+    client = AIClient(AIConfig())
+    sent = []
+
+    def create(**kwargs):
+        sent.append(kwargs)
+        return SimpleNamespace(choices=[SimpleNamespace(
+            finish_reason="stop", message=SimpleNamespace(content="Summary.", tool_calls=None),
+        )])
+
+    client._client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    client._complete("system", "user")
+    assert sent[0]["timeout"] == 180.0
+    assert "temperature" not in sent[0]
+
+
+def test_the_native_ollama_client_honours_a_per_request_limit(monkeypatch):
+    from sbpeye.intelligence.providers import OllamaCloudClient
+
+    seen = []
+
+    def request(method, url, **kwargs):
+        seen.append(kwargs)
+        return SimpleNamespace(raise_for_status=lambda: None, json=lambda: {"message": {"content": "ok"}, "done": True})
+
+    monkeypatch.setattr("sbpeye.intelligence.providers.requests.request", request)
+    client = OllamaCloudClient("http://ollama.test/api", "key")
+    client.chat.completions.create(model="m", messages=[], timeout=180.0)
+    client.chat.completions.create(model="m", messages=[])
+    assert [call["timeout"] for call in seen] == [180.0, 120.0]
+    assert "options" not in seen[0]["json"]

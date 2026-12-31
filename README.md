@@ -187,7 +187,7 @@ Jobs live in one server process and use temporary files. An unclaimed archive ex
 | Task | Command |
 |------|---------|
 | Backend server | `python run.py` |
-| Full backend suite including checklist extraction | `uv run --locked --extra checklist pytest tests` |
+| Full backend suite | `uv run --locked pytest tests` |
 | Frontend dev server | `cd frontend && npm run dev` |
 | Frontend build | `cd frontend && npm run build` |
 | Frontend typecheck | `cd frontend && npm run typecheck` |

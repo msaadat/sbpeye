@@ -42,7 +42,7 @@ class AIClientAdapter:
         json_schema: dict[str, Any],
     ) -> dict[str, Any]:
         raw = self._client._complete_json(
-            system_prompt, user_prompt, json_schema=json_schema, temperature=0.0
+            system_prompt, user_prompt, json_schema=json_schema
         )
         parsed = self._client._parse_json_object(raw)
         if not isinstance(parsed, dict):

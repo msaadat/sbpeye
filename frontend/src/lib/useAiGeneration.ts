@@ -50,7 +50,7 @@ export function useAiGeneration(options: {
           severity: hasGaps ? 'warn' : 'success',
           summary: hasGaps ? 'AI analysis completed with gaps' : 'AI analysis complete',
           detail: hasGaps
-            ? 'Some source documents could not be analyzed.'
+            ? 'Some parts could not be analyzed. The Coverage Gaps sheet of the checklist export lists them.'
             : `The ${subject} analysis was updated.`,
           life: hasGaps ? 6000 : 3500,
         })

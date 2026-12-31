@@ -277,6 +277,21 @@ def is_rate_limit_error(exc: Exception) -> bool:
     )
 
 
+def is_transient_error(exc: Exception) -> bool:
+    """True for a stalled, dropped or overloaded request, which may work if sent again."""
+    if is_rate_limit_error(exc):
+        return False
+    if isinstance(exc, ProviderResponseError):
+        return True  # accepted, then answered with nothing; intermittent
+    status = _status_code(exc)
+    if status is not None:
+        return status == 408 or status >= 500
+    # `requests` errors are the native Ollama client's; the SDK wraps its own.
+    return exc.__class__.__name__ in {"APIConnectionError", "APITimeoutError"} or isinstance(
+        exc, (requests.Timeout, requests.ConnectionError)
+    )
+
+
 def get_provider_api_key(provider: str | None) -> tuple[str, str | None]:
     definition = get_provider_definition(provider)
     return resolve_env_value(
@@ -322,13 +337,14 @@ class OllamaCloudClient:
 
     def _request(self, method: str, path: str, **kwargs: Any) -> requests.Response:
         last_exc: Exception | None = None
+        timeout = kwargs.pop("timeout", None) or self.timeout
         for attempt in range(self.max_retries + 1):
             try:
                 response = requests.request(
                     method,
                     f"{self.base_url}{path}",
                     headers=self._headers(),
-                    timeout=self.timeout,
+                    timeout=timeout,
                     **kwargs,
                 )
                 response.raise_for_status()
@@ -423,8 +439,6 @@ class OllamaCloudClient:
             "stream": bool(kwargs.get("stream", False)),
         }
         options: dict[str, Any] = {}
-        if "temperature" in kwargs and kwargs["temperature"] is not None:
-            options["temperature"] = kwargs["temperature"]
         if "max_tokens" in kwargs and kwargs["max_tokens"] is not None:
             options["num_predict"] = kwargs["max_tokens"]
         if options:
@@ -438,7 +452,9 @@ class OllamaCloudClient:
 
     def _chat_completion_create(self, **kwargs: Any) -> Any:
         payload = self._chat_payload(**kwargs)
-        response = self._request("POST", "/chat", json=payload, stream=payload["stream"])
+        response = self._request(
+            "POST", "/chat", json=payload, stream=payload["stream"], timeout=kwargs.get("timeout")
+        )
         if payload["stream"]:
             return self._stream_chat(response)
         body = response.json()

@@ -408,7 +408,7 @@ const analysisBlocker = computed(() => {
   if (fileType === 'manifest') {
     return 'This is a collection with no text of its own. Analyse its parts individually.'
   }
-  // Mirrors laws_ai.PARSEABLE_LAW_FILE_TYPES: pdf reaches Docling as a file, html and txt
+  // Mirrors laws_ai.PARSEABLE_LAW_FILE_TYPES: pdf is parsed as a file, html and txt
   // as text. Anything else is a real file with no parser behind it.
   if (!['pdf', 'html', 'txt'].includes(fileType)) {
     return 'We cannot read this file type.'

@@ -66,13 +66,12 @@ STRUCTURAL_GAPS = frozenset({
     GAP_UNSUPPORTED_FILE_TYPE,
 })
 
-# Docling reads PDFs and Markdown. A law version of any other file type has no path to a
-# parse: `_convert_document` would hand `converter.convert()` a format it never registered
-# and raise, reporting a crash where the truth is "we do not read spreadsheets".
+# What `checklist._read_document` can parse. Any other file type is reported as unreadable
+# here, rather than failing as if something had crashed.
 #
-# `txt` and `html` qualify because neither carries a `local_path` into the corpus payload,
-# so both take `_convert_document`'s text branch and reach Docling as Markdown. `pdf` is
-# the one type handed over as a file, which is what buys real page numbers.
+# `txt` and `html` carry no `local_path` into the corpus payload, so both are read from
+# their extracted text. `pdf` is the one type handed over as a file, which is what buys
+# layout and real page numbers.
 PARSEABLE_LAW_FILE_TYPES = frozenset({"pdf", "html", "txt"})
 
 
@@ -221,9 +220,8 @@ def gap_message(gaps: list[dict[str, Any]]) -> str:
 def _summary_windows(text: str, limit: int) -> list[str]:
     """Split a document into the fewest prompt-sized windows, on paragraph boundaries.
 
-    Word-window splitting rather than the Docling blocks the checklist uses: a summary
-    needs no page-accurate provenance, and going through Docling would make summarising a
-    law cost a multi-minute parse it does not need.
+    Word-window splitting rather than the parsed blocks the checklist uses: a summary
+    needs no page-accurate provenance, so it need not wait for the PDF to be laid out.
     """
     paragraphs = [para for para in re.split(r"\n\s*\n", text) if para.strip()]
     windows: list[str] = []

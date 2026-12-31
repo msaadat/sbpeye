@@ -163,12 +163,12 @@ def isolated_vector_store(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def isolated_parse_cache(monkeypatch, tmp_path):
-    """Point `checklist.segment_document`'s Docling cache at a per-test directory.
+    """Point `checklist.segment_document`'s parse cache at a per-test directory.
 
     Autouse for the same reason as `isolated_vector_store`, and with a sharper failure
     mode: the cache is keyed on the input bytes, not on the code that parsed them, so a
     suite sharing the developer's real `cache/parses/` would serve segmentation results
-    produced by an *older build* of `reference_units_from_docling` and pass while the
+    produced by an *older build* of the parser and pass while the
     change under test never ran.
     """
     import sbpeye.checklist as checklist_module

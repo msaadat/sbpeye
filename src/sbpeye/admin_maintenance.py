@@ -19,6 +19,7 @@ from sqlalchemy.orm import selectinload
 from .models import Circular, SyncStatus, SemanticIndexSource, AIGenerationJob
 from .mirror import now, dumps
 from .circular_ai import GENERATION_FEATURES, run_sync_generation
+from .ocr import ProviderRefused, read_circular, require_model, unread_pages
 
 _cancel_events = {}
 _events_lock = threading.Lock()
@@ -34,7 +35,8 @@ def cancel_job(identity):
 class BatchRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     # "repair" does whichever of body, attachments and index each circular needs.
-    action: Literal["attachments", "ai", "index", "body", "repair"]
+    # "ocr" sends pictures of scanned pages to a paid model, so nothing else includes it.
+    action: Literal["attachments", "ai", "index", "body", "repair", "ocr"]
     # Name the documents, or leave `ids` empty and give `newest`: the server then takes
     # that many of the newest circulars the action applies to, and 0 takes all of them.
     ids: list[str] = Field(default_factory=list, max_length=10000)
@@ -272,12 +274,14 @@ def assess(db, source_job_id=None, ids=None, verify=False, *, include_ai=True):
             record = ledger.get(identity)
             state = "blocked" if not body.strip() else "recorded"
             if body.strip():
-                if not record or record.status != "indexed":
+                # "empty" is as finished as "indexed": a scanned file extracts to page markers
+                # and no words, so there is nothing to embed however often it is repaired.
+                if not record or record.status not in {"indexed", "empty"}:
                     state = "missing" if not record else "stale"
                 elif (record.content_hash != content_hash(body) or record.chunker_version != CHUNKER_VERSION
                       or record.embedding_fingerprint != fp):
                     state = "stale"
-                elif held is not None and identity not in held:
+                elif record.status == "indexed" and held is not None and identity not in held:
                     state = "missing"
                 elif stored is not None:
                     from .scraper.circulars import circular_document, attachment_document
@@ -291,7 +295,9 @@ def assess(db, source_job_id=None, ids=None, verify=False, *, include_ai=True):
         keyword = "missing" if c.id not in fts else "recorded"
         if verify and c.id in fts:
             keyword = "verified" if fts[c.id] == _fts_row(c) else "stale"
+        held_files = {item["id"] for item in details if item["state"] == "ready"}
         result.append({"id": c.id, "reference": c.reference, "title": c.title,
+                       "scanned_pages": sum(len(unread_pages(a)) for a in c.attachments if a.id in held_files),
                        "department": c.department, "year": c.date.year if c.date else None,
                        "date": c.date.date().isoformat() if c.date else None, "url": c.url,
                        "body": "ready" if (c.content_text or "").strip() else "missing",
@@ -311,6 +317,8 @@ def eligible(row, action, features=()):
         return row["body"] == "missing"
     if action == "attachments":
         return row["attachments"] in {"unscanned", "needs_files"}
+    if action == "ocr":
+        return row["scanned_pages"] > 0
     if action == "ai":
         return any(row["ai"].get(f) in {"missing", "failed"} for f in features)
     return not row["index_blocked"] and (row["keyword"] in {"missing", "stale"} or
@@ -322,6 +330,9 @@ def create_job(db, request):
     preflight(db)
     if request.action == "ai" and not request.features:
         raise ValueError("Select at least one AI feature")
+    if request.action == "ocr":
+        from .ai import get_ai_client
+        require_model(get_ai_client(db))
     ids = request.ids
     if request.newest is not None:
         # Assessed without `verify`, which is what the console's counts are made from.
@@ -377,6 +388,10 @@ def perform(db, identity, action, features):
         process_circular(db, title=circular.title, url=circular.url,
                          reference=circular.reference or "", department=circular.department or "Unknown",
                          force_fetch=True, include_attachments=False)
+        return
+    if action == "ocr":
+        from .ai import get_ai_client
+        read_circular(db, get_ai_client(db), circular)
         return
     if action == "ai":
         db.close()
@@ -467,6 +482,7 @@ def run_job(identity, factory):
         last_save = time.monotonic()
 
     pacer = RequestPacer(options["delay"])
+    stopped = None
     with _events_lock:
         cancel = _cancel_events.setdefault(identity, threading.Event())
     try:
@@ -490,6 +506,10 @@ def run_job(identity, factory):
                 item["status"] = "completed"
             except Exception as exc:
                 item["status"], item["error"] = "failed", str(exc)
+                if isinstance(exc, ProviderRefused):
+                    # The rest would be refused too. They stay pending, and still need it.
+                    stopped = str(exc)
+                    break
     finally:
         with factory() as db:
             job = db.query(SyncStatus).filter_by(job_id=identity).one()
@@ -499,7 +519,7 @@ def run_job(identity, factory):
             counts = Counter(i["status"] for i in items)
             job.status = ("success" if counts["completed"] == len(items) else
                           "cancelled" if cancel.is_set() else "failed")
-            job.completed_at = now()
+            job.completed_at, job.error = now(), stopped
             job.processed_count, job.error_count = counts["completed"], counts["failed"]
             job.progress = dumps({**progress, "items": items, "counts": dict(counts), "cancel_requested": cancel.is_set()})
             db.commit()

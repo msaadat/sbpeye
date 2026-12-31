@@ -15,6 +15,7 @@ from ..models import Attachment, Circular, CircularRelationship, SemanticIndexSo
 from ..database import PROJECT_ROOT, collection, embedding_backend
 from ..env import CIRCULAR_FILES_DIR, HTML_CACHE_DIR
 from ..checklist import PAGE_MARKER_RE, prepare_index_chunks, prepare_reference_chunks
+from ..ocr import with_stored_pages
 from ..pdf import open_pdf, page_text
 from ..search import index_circular_fts
 from .clean_html import extract_automation_path, extract_sbp_text
@@ -498,6 +499,7 @@ def process_attachment(
         print(f"    [ATT] {state}: {attachment.filename}")
 
     text, status, error = extract_document_text(local_path, attachment.file_type)
+    text, status, attachment.ocr_state = with_stored_pages(db, local_path, text, status)
     attachment.content_text = text
     attachment.extraction_status = status
     attachment.extraction_error = error
@@ -1392,6 +1394,7 @@ def reextract_circular_from_cache(
                 _delete_document_chunks(attachment_id_value=attachment.id)
             continue
         text, status, error = extract_pdf_text(local_path)
+        text, status, attachment.ocr_state = with_stored_pages(db, local_path, text, status)
         if text != (attachment.content_text or "") or status != attachment.extraction_status:
             attachment.content_text = text or None
             attachment.extraction_status = status

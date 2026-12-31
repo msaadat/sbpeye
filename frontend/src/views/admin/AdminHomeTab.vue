@@ -14,6 +14,7 @@ import {
   getFailedDownloads,
   startCircularSync,
   startFullCheck,
+  startLawsOcr,
   startMaintenance,
   type AdminFailedDownload,
   type AdminJob,
@@ -84,6 +85,8 @@ interface Todo {
   verb?: string
   fix?: () => void
   view?: string
+  /** Something has to be set up before there is anything to fix. */
+  needsModel?: boolean
   show?: () => void
 }
 
@@ -140,6 +143,32 @@ const todos = computed<Todo[]>(() => {
       view: 'search',
     })
   }
+  const scansWhy = `They are pictures, so search and chat can’t see what they say. An AI model can read them${
+    data.ocr_ready ? '.' : ', once you choose one.'}`
+  if (problems.scans) {
+    list.push({
+      key: 'scans',
+      title: `${plural(problems.scans, 'circular has', 'circulars have')} scanned pages nobody has read`,
+      why: scansWhy,
+      needsModel: !data.ocr_ready,
+      ...(data.ocr_ready && {
+        verb: 'Read pages',
+        fix: () => ask('ocr', `Read scanned pages of ${plural(problems.scans, 'circular')}?`,
+          `About ${plural(data.scanned_pages, 'page')} will be sent to your AI provider as pictures, which it charges for. Pages already read are not sent again.`,
+          'Read pages'),
+      }),
+      view: 'scans',
+    })
+  }
+  if (data.scanned_laws) {
+    list.push({
+      key: 'law-scans',
+      title: `${plural(data.scanned_laws, 'law has', 'laws have')} scanned pages nobody has read`,
+      why: scansWhy,
+      needsModel: !data.ocr_ready,
+      ...(data.ocr_ready && { verb: 'Read pages', fix: askLawScans }),
+    })
+  }
   if (problems.no_summary) {
     list.push({
       key: 'summary',
@@ -171,6 +200,17 @@ function ask(action: MaintenanceRequest['action'], header: string, message: stri
   confirm.require({
     header, message, acceptLabel, rejectLabel: 'Not now', rejectClass: 'p-button-secondary p-button-outlined',
     accept: () => void start(() => startMaintenance({ action, newest: 0 })),
+  })
+}
+
+function askLawScans(): void {
+  confirm.require({
+    header: `Read scanned pages of ${plural(summary.value!.scanned_laws, 'law')}?`,
+    message: 'The pages will be sent to your AI provider as pictures, which it charges for. Pages already read are not sent again.',
+    acceptLabel: 'Read pages',
+    rejectLabel: 'Not now',
+    rejectClass: 'p-button-secondary p-button-outlined',
+    accept: () => void start(startLawsOcr),
   })
 }
 
@@ -258,6 +298,9 @@ onUnmounted(() => { disposed = true; clearTimeout(recheck) })
                 <Button as="a" :href="href" label="View list" text @click="navigate" />
               </RouterLink>
               <Button v-if="todo.show" label="See why" text @click="todo.show" />
+              <RouterLink v-if="todo.needsModel" v-slot="{ navigate }" to="/admin/settings?open=provider" custom>
+                <Button label="Choose a model" severity="secondary" outlined @click="navigate" />
+              </RouterLink>
               <Button v-if="todo.fix" :label="todo.verb" severity="secondary" outlined :disabled="busy || blocked" @click="todo.fix" />
             </div>
           </div>

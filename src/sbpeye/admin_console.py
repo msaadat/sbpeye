@@ -18,8 +18,10 @@ from sqlalchemy.orm import Session
 from . import circular_jobs
 from .admin_maintenance import assess, eligible
 from .circular_ai import GENERATION_FEATURES, SYNC_GENERATION_FEATURES
+from .intelligence.providers import AIConfig
 from .mirror_models import MirrorAttempt, MirrorAudit, MirrorGap
 from .models import AIGenerationJob, Circular, RegDocument, SyncStatus
+from .ocr import laws_with_unread_pages
 from .sync_schedule import format_time, load_schedule, next_circular_sync
 
 ACTIVE = ("queued", "running")
@@ -29,6 +31,7 @@ FILTERS = {
     "attachments": lambda row: eligible(row, "attachments"),
     "search": lambda row: eligible(row, "index") or row["index_blocked"],
     "body": lambda row: eligible(row, "body"),
+    "scans": lambda row: eligible(row, "ocr"),
     "no_summary": lambda row: eligible(row, "ai", ["summary"]),
 }
 
@@ -98,6 +101,8 @@ def _build_snapshot(db):
         "rows": [_circular_row(row) for row in rows],
         "counts": counts,
         "departments": sorted({row["department"] for row in rows if row["department"]}),
+        "scanned_pages": sum(row["scanned_pages"] for row in rows),
+        "scanned_laws": len(laws_with_unread_pages(db)),
         "index_blocked": any(row["index_blocked"] for row in rows),
         "blocked": blocked,
         "ai_missing": {feature: sum(1 for row in rows if eligible(row, "ai", [feature]))
@@ -133,6 +138,9 @@ def summary(db: Session, app_db: Session) -> dict:
         "laws": db.query(func.count(RegDocument.id)).filter(
             RegDocument.parent_id.is_(None), RegDocument.delisted_at.is_(None)).scalar() or 0,
         "problems": counts,
+        "scanned_pages": snapshot["scanned_pages"],
+        "scanned_laws": snapshot["scanned_laws"],
+        "ocr_ready": bool((AIConfig.from_db(app_db) or AIConfig.from_env()).ocr_model),
         "search_state": search_state,
         # Jobs refuse to start while pre-migration ids remain, whatever else is wrong.
         "blocked": snapshot["blocked"],
@@ -173,10 +181,11 @@ def circular_list(db: Session, *, show: str = "all", q: str = "", department: st
 def _circular_row(row: dict) -> dict:
     return {
         **{key: row[key] for key in ("id", "reference", "title", "department", "date", "url")},
-        "problems": [name for name in ("body", "attachments", "search") if FILTERS[name](row)],
+        "problems": [name for name in ("body", "attachments", "search", "scans") if FILTERS[name](row)],
         "files": [{"filename": item["filename"], "state": item["state"], "error": item["error"]}
                   for item in row["files"] if item["state"] != "ready"],
         "attachments": row["attachments"],
+        "scanned_pages": row["scanned_pages"],
         "ai": row["ai"],
         "ai_done": sum(1 for feature in GENERATION_FEATURES if row["ai"][feature] == "completed"),
         "ai_total": len(GENERATION_FEATURES),
@@ -219,6 +228,7 @@ def _sync_row(job: SyncStatus) -> dict:
             "index": ("Repair search", "circular", "repaired"),
             "repair": ("Fix circulars", "circular", "fixed"),
             "ai": ("AI analysis", "analysis", "written"),
+            "ocr": ("Read scanned pages", "circular", "read"),
         }.get(options.get("action"), ("Repair", "circular", "fixed"))
         if active:
             done = sum(1 for item in items if item["status"] in {"completed", "failed"})
@@ -238,6 +248,10 @@ def _sync_row(job: SyncStatus) -> dict:
 
     if active and progress.get("total") is not None:
         base["progress"] = {"done": progress.get("done", 0), "total": progress["total"]}
+    if kind == "laws" and operation == "ocr":
+        total = progress.get("total", 0)
+        return _row(**{**base, "title": "Read scanned pages of laws", "can_cancel": active,
+                       "result": _result(job, [f"{done:,} of {_plural(total, 'law')} read"], failed, active)})
     if kind == "laws":
         return _row(**{**base, "title": "Check SBP for law updates", "can_cancel": active,
                        "result": _result(job, [_plural(done, "new edition") if done else "No new editions"], failed, active)})
@@ -350,6 +364,8 @@ def activity_failures(db: Session, job_id: str) -> list[dict] | None:
                 for item in _json(job.progress).get("items", []) if item["status"] == "failed"]
     labels = dict(db.query(Circular.id, func.coalesce(Circular.reference, Circular.title)).filter(
         Circular.id.in_([item["id"] for item in failures])).all())
+    labels.update(db.query(RegDocument.id, RegDocument.title).filter(
+        RegDocument.id.in_([item["id"] for item in failures])).all())
     for item in failures:
         item["label"] = labels.get(item["id"], item["id"])
     for attempt in db.query(MirrorAttempt).filter_by(job_id=job_id).filter(

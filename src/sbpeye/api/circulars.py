@@ -14,6 +14,7 @@ from ..checklist_export import build_checklist_workbook, circular_subject
 from ..database import get_db
 from ..identity_aliases import resolve_id as resolve_identity_id
 from ..models import Attachment, Circular, RegDocumentLink
+from ..ocr import machine_read_pages
 from ..search import search_engine
 from .serializers import (
     _circular_regulations,
@@ -250,6 +251,7 @@ def get_circular_detail(circular_id: str, db: Session = Depends(get_db)):
             Attachment.original_url,
             Attachment.file_type,
             Attachment.extraction_status,
+            Attachment.ocr_state,
             Attachment.is_vectorized,
             (func.length(func.coalesce(Attachment.content_text, "")) > 0).label("has_text"),
         )
@@ -280,6 +282,7 @@ def get_circular_detail(circular_id: str, db: Session = Depends(get_db)):
                 "file_type": attachment.file_type,
                 "extraction_status": attachment.extraction_status,
                 "is_scanned": attachment.extraction_status == "scanned",
+                "machine_read_pages": machine_read_pages(attachment),
                 "is_vectorized": bool(attachment.is_vectorized),
                 "has_text": bool(attachment.has_text),
                 "local_url": f"/documents/open?{urlencode({'id': attachment.id})}",

@@ -36,6 +36,7 @@ from .laws_links import (
     normalize_link,
 )
 from .models import Circular, RegDocument, RegDocumentVersion
+from .ocr import with_stored_pages
 from .scraper.circulars import _content_matches_file_type, extract_document_text
 from .scraper.laws import (
     index_law_document,
@@ -347,6 +348,7 @@ def store_upload(
         last_seen_at=now,
     )
     text, status, error = _extract_upload_text(destination, file_type)
+    text, status, version.ocr_state = with_stored_pages(db, destination, text, status)
     version.content_text = text
     version.extraction_status = status
     version.extraction_error = error

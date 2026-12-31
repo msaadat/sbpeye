@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from ..checklist import compact_required_checklist
 from ..citation_handles import CitationHandles
+from ..ocr import MACHINE_READ_NOTE, machine_read_pages
 
 # An inventory answer is a list, so per-row cost decides how complete it can be. 240
 # characters is enough passage to reject a false match (the measured worst case is a
@@ -107,6 +108,12 @@ MAX_CARD_REFERENCED_LAWS = 3
 _CARD_LAW_LINK_ORDER = {"amends": 0, "implements": 1, "clarifies": 2, "references": 3}
 
 
+def _machine_read(row: Any) -> dict:
+    """The document's scanned pages that a model read, for whoever quotes from them."""
+    pages = machine_read_pages(row)
+    return {"machine_read_pages": pages, "machine_read_note": MACHINE_READ_NOTE} if pages else {}
+
+
 def _card_annexures(
     circular,
     passages: list[dict],
@@ -155,6 +162,7 @@ def _card_annexures(
                 "citation": f"[[attachment:{attachment.id}|{attachment.filename}]]",
                 "chars": chars,
                 "in_this_result": state,
+                **_machine_read(attachment),
             }
             for _, _, attachment, chars, state in readable[:MAX_CARD_ANNEXURES]
         ]
@@ -697,6 +705,7 @@ class CorpusTools:
             if key in result:
                 payload[key] = result[key]
         if passages:
+            scanned = {a.id: set(machine_read_pages(a)) for a in circular.attachments}
             payload["matching_passages"] = [
                 {
                     "passage": item["text"],
@@ -710,6 +719,8 @@ class CorpusTools:
                         else None
                     ),
                     **({"context_for_neighbour": True} if item.get("is_neighbour") else {}),
+                    **({"machine_read": True}
+                       if item.get("source_page") in scanned.get(item.get("attachment_id"), ()) else {}),
                 }
                 for item in passages
             ]
@@ -785,6 +796,7 @@ class CorpusTools:
                 # looks complete and is 2% of the instrument is how an Act gets answered
                 # from a snippet.
                 payload["full_text_chars"] = len(version.content_text)
+                payload.update(_machine_read(version))
             passages = [
                 item
                 for item in (result.get("passages") or [])
@@ -1604,6 +1616,7 @@ class CorpusTools:
             "attachment_citation": f"[[attachment:{attachment.id}|{attachment.filename}]]",
             "filename": attachment.filename,
             "full_text_chars": len(attachment.content_text or ""),
+            **_machine_read(attachment),
             "chunk_count": retriever.chunk_count,
             "pages": (
                 {"first": pages[0], "last": pages[-1], "count": len(pages)}
@@ -1715,6 +1728,7 @@ class CorpusTools:
                 if version.effective_from else None
             ),
             "full_text_chars": len(version.content_text or ""),
+            **_machine_read(version),
             "citation": f"[[law:{document.id}|{document.title}]]",
             "passages": passages,
             "passage_count": len(passages),

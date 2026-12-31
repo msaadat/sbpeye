@@ -6,7 +6,7 @@ law). `read_passages` then works out which heading and which clause numbers each
 under. `checklist.py` turns the result into citable `ReferenceUnit`s.
 
 Nothing here reads scanned pages. `unreadable_pages` names them, so a checklist can say
-what it did not see.
+what it did not see; `ocr.py` has a model read them, and `transcribed_elements` takes its answer.
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ import html
 import re
 from collections import Counter
 from dataclasses import dataclass, field
+from itertools import groupby
 from pathlib import Path
 
 from .pdf import open_pdf
@@ -25,7 +26,8 @@ PAGE_MARKER_RE = re.compile(r"(?m)^\[\[SBPEYE_PAGE:(\d+)\]\]\s*$")
 INDENT_TOLERANCE = 12.0
 # One space of indentation in plain text, in the same unit.
 _TEXT_INDENT = 8.0
-_MIN_PAGE_CHARACTERS = 20
+# Fewer than this and a page has no text to speak of.
+MIN_PAGE_CHARACTERS = 20
 _TITLE_LEVEL = 9
 
 _ROMAN = r"(?=[ivxl])(?:xl|l?x{0,3})(?:ix|iv|v?i{0,3})"
@@ -331,7 +333,7 @@ def unreadable_pages(path: Path) -> list[int]:
         for number, page in enumerate(pdf, start=1):
             characters = len(re.findall(r"\w", page.get_text()))
             # A divider page is a word and a border; a scan is a picture, or outlines alone.
-            if (characters < _MIN_PAGE_CHARACTERS and page.get_images()) or (
+            if (characters < MIN_PAGE_CHARACTERS and page.get_images()) or (
                 not characters and page.get_drawings()
             ):
                 unreadable.append(number)
@@ -398,6 +400,16 @@ def text_elements(text: str) -> list[Element]:
             else:
                 paragraph.text += f" {line}"
             previous = line
+    return elements
+
+
+def transcribed_elements(text: str, page: int) -> list[Element]:
+    """Regions of one scanned page as a model wrote it down: plain lines and Markdown tables."""
+    elements: list[Element] = []
+    for is_table, lines in groupby(text.splitlines(), key=lambda line: line.lstrip().startswith("|")):
+        block = "\n".join(lines)
+        elements += (_table_elements(block, page, 0.0) if is_table
+                     else text_elements(f"[[SBPEYE_PAGE:{page}]]\n{block}"))
     return elements
 
 

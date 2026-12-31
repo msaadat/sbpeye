@@ -473,6 +473,8 @@ export interface CircularAttachment {
   is_scanned: boolean
   is_vectorized: boolean
   has_text: boolean
+  /** Scanned pages whose text an AI model read. */
+  machine_read_pages: number[]
   local_url: string
 }
 
@@ -538,6 +540,9 @@ export interface SettingsPayload {
   model: string
   chat_model: string
   max_context_tokens: number
+  /** Reads scanned pages. Empty until one is chosen; it never falls back to `model`. */
+  ocr_model: string
+  ocr_reasoning: '' | 'off' | 'low' | 'medium' | 'high'
   ai_provider?: string
   ai_base_url?: string
   ai_api_key?: string
@@ -990,7 +995,7 @@ export async function listMcpCalls(limit = 50): Promise<McpToolCall[]> {
  */
 
 /** What a circular can need. The server uses one rule for the count and for the list. */
-export type AdminProblem = 'attachments' | 'search' | 'body' | 'no_summary'
+export type AdminProblem = 'attachments' | 'search' | 'body' | 'scans' | 'no_summary'
 
 export interface AdminSchedule {
   /** `HH:MM` in Pakistan time, or `off`. */
@@ -1003,6 +1008,10 @@ export interface AdminSummary {
   circulars: number
   laws: number
   problems: Record<AdminProblem, number>
+  scanned_pages: number
+  scanned_laws: number
+  /** Whether a model has been chosen to read scanned pages. */
+  ocr_ready: boolean
   search_state: 'outdated' | 'empty' | 'different_model'
   /** Why no circular job can start, when none can. */
   blocked: string | null
@@ -1032,6 +1041,7 @@ export interface AdminCircularRow {
   problems: Array<Exclude<AdminProblem, 'no_summary'>>
   files: Array<{ filename: string | null; state: string; error: string | null }>
   attachments: string
+  scanned_pages: number
   ai: Record<CircularSyncFeature, string>
   ai_done: number
   ai_total: number
@@ -1081,7 +1091,7 @@ export interface AdminFailedDownload {
 }
 
 export interface MaintenanceRequest {
-  action: 'attachments' | 'ai' | 'index' | 'body' | 'repair'
+  action: 'attachments' | 'ai' | 'index' | 'body' | 'repair' | 'ocr'
   ids?: string[]
   /** Instead of ids: the newest circulars that need it, 0 for all of them. */
   newest?: number
@@ -1116,6 +1126,7 @@ export const startMaintenance = (request: MaintenanceRequest) => postJson<unknow
 export const retryJob = (id: string) => postJson<unknown>(`/circulars/maintenance/jobs/${encodeURIComponent(id)}/retry`)
 export const cancelJob = (id: string) => postJson<unknown>(`/circulars/jobs/${encodeURIComponent(id)}/cancel`)
 export const startLawsSync = () => postJson<unknown>('/laws/sync')
+export const startLawsOcr = () => postJson<unknown>('/laws/ocr')
 
 export interface AdminIndexStatus {
   generated_at: string
@@ -1925,6 +1936,8 @@ export interface LawVersion {
   pinned?: boolean
   uploaded_by?: string | null
   original_filename?: string | null
+  /** Scanned pages whose text an AI model read. */
+  machine_read_pages: number[]
 }
 
 export interface LawSummary {

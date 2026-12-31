@@ -43,6 +43,25 @@ Whether search entries exist comes from the ledger: text hash, embedding fingerp
 version against the current ones, and the ledger's total against the store's. Settings →
 Advanced → Search index compares every entry and changes nothing.
 
+## Scanned pages
+
+Some annexures and laws are pictures of paper, so there is no text in them to search. Home counts
+the ones nobody has read, and **Read pages** sends those pages to a vision model as pictures. Choose
+the model first in Settings → AI provider → Scanned pages; it uses the same provider and token, and
+must accept images. The provider charges for every page, so this never runs by itself and "Fix
+problems" does not include it. Circulars and laws are two separate jobs.
+
+What comes back is saved page by page, added to the document's text and put in both search indexes.
+Pages already read are never sent again, even if the file is downloaded again, unless SBP replaces
+it. A page that fails is left for the next run; Activity says why. If the provider refuses outright
+(bad key, no credit, a limit reached, a model that takes no images) the job stops there.
+
+A model can misread a figure. The document's page, chat and MCP all say which pages were read this
+way, regulatory values are not taken from them, and a scanned list of withdrawn circulars withdraws
+nothing. To compare models, change the setting and run `sbpeye circulars ocr --url … --force`.
+
+An analysis written before the pages were read does not include them; generate it again if it matters.
+
 ## AI analysis
 
 Started from Home (newest 50, newest 500, or all that need it) or from a selection in Content.

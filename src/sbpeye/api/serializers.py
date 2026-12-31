@@ -28,6 +28,7 @@ from ..models import (
     ResearchWorkspace,
     WorkspaceCircular,
 )
+from ..ocr import machine_read_pages
 from ..scraper.laws import split_law_title
 
 DEFAULT_WORKSPACE_ID = "default"
@@ -138,6 +139,8 @@ def _law_version_payload(version: RegDocumentVersion | None, include_text: bool 
         "pending": bool(effective_from and effective_from > datetime.utcnow()),
         "is_current": bool(version.is_current),
         "extraction_status": version.extraction_status,
+        # Pages whose text a model read off a scan, so the reader can be told.
+        "machine_read_pages": machine_read_pages(version),
         "source": version.source,
         "first_seen_at": _isoformat(version.first_seen_at),
         "last_seen_at": _isoformat(version.last_seen_at),
@@ -800,6 +803,8 @@ def _settings_payload(
         "model": config.model,
         "chat_model": config.chat_model,
         "max_context_tokens": config.max_context_tokens,
+        "ocr_model": config.ocr_model,
+        "ocr_reasoning": config.ocr_reasoning,
         "ai_provider": config.provider,
         "ai_base_url": config.base_url,
         "ai_api_key": "",

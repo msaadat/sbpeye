@@ -243,6 +243,8 @@ def sanitize(value: Any, *, parent_key: str | None = None) -> Any:
     if isinstance(converted, list):
         return [sanitize(item, parent_key=parent_key) for item in converted]
     if isinstance(converted, str):
+        if converted.startswith("data:image/"):
+            return f"[image, {len(converted):,} characters]"
         if parent_key in {"url", "request_url", "base_url"}:
             return _safe_url(converted)
         if parent_key in {"body", "provider_body"}:

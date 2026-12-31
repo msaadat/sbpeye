@@ -5,6 +5,16 @@ from sqlalchemy.orm import Session
 from .. import economic_data
 from ..corpus.values import VALUES_TOOL_MIN_COVERAGE, values_coverage
 
+# Sent with the picture of one scanned page (`AIClient.read_page_image`).
+OCR_PROMPT = (
+    "Transcribe this scanned page exactly as printed. Output only the text of the page, in "
+    "reading order. Keep the original language and spelling. Write tables as Markdown tables "
+    "and use no other formatting. Copy every number, date and code digit for digit. Mark "
+    "anything you cannot read as [illegible] and never guess. Leave out signatures, stamps, "
+    "emblems and logos, and do not describe pictures or the page itself. If the page has no "
+    "text, output [no text]."
+)
+
 # Human-readable activity labels for the chat status stream. The first three keys are
 # the tool function names declared in ``TOOLS`` below; the rest are the names those
 # replaced (R5a), kept because a model can still call one from replayed history and

@@ -45,6 +45,7 @@ const SHOW = [
   { value: 'attachments', label: 'Missing attachments' },
   { value: 'search', label: 'Outdated search entries' },
   { value: 'body', label: 'No text' },
+  { value: 'scans', label: 'Unread scanned pages' },
   { value: 'no_summary', label: 'No AI summary' },
 ] as const
 const showOptions = computed(() => SHOW.map((option) => ({
@@ -99,7 +100,9 @@ onMounted(load)
 
 const rows = computed(() => data.value?.items ?? [])
 const pickedRows = computed(() => rows.value.filter((row) => picked.value.includes(row.id)))
-const broken = computed(() => pickedRows.value.filter((row) => row.problems.length))
+// Reading scans costs money, so "Fix problems" leaves it to its own button.
+const broken = computed(() => pickedRows.value.filter((row) => row.problems.some((problem) => problem !== 'scans')))
+const scanned = computed(() => pickedRows.value.filter((row) => row.problems.includes('scans')))
 const allPicked = computed({
   get: () => rows.value.length > 0 && pickedRows.value.length === rows.value.length,
   set: (all: boolean) => { picked.value = all ? rows.value.map((row) => row.id) : [] },
@@ -111,7 +114,7 @@ const missing = computed(() => Object.fromEntries(FEATURES.map((feature) => [
   feature, pickedRows.value.filter((row) => ['missing', 'failed'].includes(row.ai[feature])).length,
 ])) as Record<CircularSyncFeature, number>)
 
-const PROBLEM = { body: 'No text', attachments: 'Missing attachments', search: 'Outdated search entry' }
+const PROBLEM = { body: 'No text', attachments: 'Missing attachments', search: 'Outdated search entry', scans: 'Unread scanned pages' }
 function statusOf(row: AdminCircularRow): string {
   return row.problems.map((problem) => PROBLEM[problem]).join(', ') || 'Good'
 }
@@ -128,6 +131,11 @@ function aiNote(row: AdminCircularRow): string {
 async function fixPicked(): Promise<void> {
   const ids = broken.value.map((row) => row.id)
   if (await start(() => startMaintenance({ action: 'repair', ids }))) picked.value = []
+}
+
+async function readPicked(): Promise<void> {
+  const ids = scanned.value.map((row) => row.id)
+  if (await start(() => startMaintenance({ action: 'ocr', ids }))) picked.value = []
 }
 </script>
 
@@ -163,6 +171,7 @@ async function fixPicked(): Promise<void> {
           <span class="adm-note">{{ pickedRows.length ? `${pickedRows.length} selected` : 'Select circulars to act on them' }}</span>
           <div class="adm-actions">
             <Button label="Fix problems" severity="secondary" outlined :disabled="busy || !broken.length" @click="fixPicked" />
+            <Button label="Read scanned pages" severity="secondary" outlined :disabled="busy || !scanned.length" @click="readPicked" />
             <Button label="Run AI analysis" severity="secondary" outlined :disabled="busy || !pickedRows.length" @click="aiOpen = true" />
           </div>
         </div>

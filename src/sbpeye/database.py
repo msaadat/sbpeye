@@ -316,6 +316,7 @@ def _ensure_columns(bind=None):
             new_columns = [
                 ("extraction_status", "VARCHAR DEFAULT 'pending'"),
                 ("extraction_error", "TEXT"),
+                ("ocr_state", "TEXT"),
                 ("is_vectorized", "INTEGER DEFAULT 0"),
                 ("created_at", "DATETIME"),
             ]
@@ -472,6 +473,7 @@ def _ensure_columns(bind=None):
                 ("content_text", "TEXT"),
                 ("extraction_status", "VARCHAR DEFAULT 'pending'"),
                 ("extraction_error", "TEXT"),
+                ("ocr_state", "TEXT"),
                 ("is_vectorized", "INTEGER DEFAULT 0"),
                 ("is_current", "INTEGER DEFAULT 1"),
                 ("effective_from", "DATETIME"),
@@ -533,6 +535,17 @@ def _ensure_columns(bind=None):
             "ON reg_document_relationships (target_document_id)",
         ):
             conn.execute(text(statement))
+
+        # Scanned pages as a model read them (ocr.py). Here for the same reason.
+        conn.execute(text(
+            "CREATE TABLE IF NOT EXISTS ocr_pages ("
+            "content_hash VARCHAR NOT NULL, "
+            "page INTEGER NOT NULL, "
+            "text TEXT NOT NULL, "
+            "model VARCHAR NOT NULL, "
+            "created_at DATETIME NOT NULL, "
+            "PRIMARY KEY (content_hash, page))"
+        ))
 
         # LLM trace tables are deliberately absent here: they live in the debug
         # database now, and `llm_debug` creates them there on import. Recreating them

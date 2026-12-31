@@ -76,6 +76,7 @@ function stateOf(row: LawSummary): { text: string; warn?: boolean; needsText?: b
       : { text: 'No text held', warn: true, needsText: true }
   }
   if (version.file_type === 'manifest') return { text: 'Searchable by its parts' }
+  if (version.extraction_status === 'scanned') return { text: 'Not searchable: scanned pages not read', warn: true, needsText: true }
   if (version.extraction_status !== 'extracted') return { text: 'Not searchable: no text could be read', warn: true, needsText: true }
   return { text: version.pinned ? 'Searchable, using your uploaded copy' : 'Searchable' }
 }

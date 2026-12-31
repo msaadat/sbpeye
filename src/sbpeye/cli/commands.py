@@ -166,6 +166,61 @@ def reextract(url, dept, year, limit, reindex, verbose):
         db.close()
 
 
+def _run_ocr(db, documents, read, verbose, delay):
+    """Read scanned pages of circulars or laws, stopping if the provider refuses."""
+    from sbpeye.ai import get_ai_client as client_for
+    from sbpeye.ocr import ProviderRefused, require_model
+
+    client = client_for(db)
+    try:
+        require_model(client)
+    except ValueError as exc:
+        raise click.ClickException(f"{exc} Or set AI_OCR_MODEL.")
+    print(f"Reading scanned pages of {len(documents)} document(s) with {client.config.ocr_model}...")
+    failed = 0
+    for index, document in enumerate(documents, start=1):
+        label = getattr(document, "reference", None) or document.title[:60]
+        try:
+            changed = read(db, client, document)
+            if verbose:
+                print(f"  [{index}/{len(documents)}] {label}: {changed} file(s) updated")
+        except ProviderRefused as exc:
+            raise click.ClickException(f"Stopped at {label}. {exc}")
+        except Exception as exc:
+            db.rollback()
+            failed += 1
+            print(f"  [{index}/{len(documents)}] {label}: {exc}")
+        if delay > 0 and index < len(documents):
+            time.sleep(delay)
+    print(f"Done: {len(documents) - failed} read, {failed} with problems")
+
+
+@circulars.command("ocr")
+@click.option("--url", help="Process a single circular by URL")
+@click.option("--dept", "-d", multiple=True, help="Filter by department substring")
+@click.option("--year", "-y", multiple=True, help="Filter by year")
+@click.option("--limit", "-l", type=int, default=0, help="Max circulars (0=unlimited)")
+@click.option("--force", is_flag=True, help="Read pages again that were read before, to try another model")
+@click.option("--delay", type=float, default=0.0, show_default=True, help="Delay between circulars in seconds")
+@click.option("--verbose", "-v", is_flag=True, help="Print per-circular progress")
+def circulars_ocr(url, dept, year, limit, force, delay, verbose):
+    """Read scanned annexure pages with the model chosen for them, and index the text."""
+    from sbpeye.ocr import machine_read_pages, read_circular, unread_pages
+
+    db = SessionLocal()
+    try:
+        query = _year_filter(_dept_filter(_url_filter(db.query(Circular), url), dept), year)
+        query = query.filter(Circular.attachments.any(Attachment.file_type == "pdf"))
+        selected = [
+            circular for circular in query.order_by(Circular.date.desc())
+            if any(unread_pages(item) or (force and machine_read_pages(item)) for item in circular.attachments)
+        ]
+        _run_ocr(db, selected[:limit] if limit > 0 else selected,
+                 lambda *args: read_circular(*args, force=force), verbose, delay)
+    finally:
+        db.close()
+
+
 @cli.group()
 def attachments():
     """Fetch and vectorize circular attachments."""

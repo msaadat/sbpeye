@@ -1,4 +1,4 @@
-"""One recorded laws & regulations sync, shared by the CLI and the admin console."""
+"""Recorded laws & regulations jobs: the sync, shared by the CLI and the console, and scans."""
 
 import json
 import threading
@@ -6,7 +6,8 @@ import time
 import uuid
 from datetime import datetime
 
-from .models import SyncStatus
+from .models import RegDocument, SyncStatus
+from .ocr import ProviderRefused, laws_with_unread_pages, read_law, require_model
 
 
 def create_laws_sync(db, **options) -> SyncStatus:
@@ -62,3 +63,59 @@ def run_laws_sync(db, job: SyncStatus | None = None, cancel: threading.Event | N
     job.error_count = counts["errors"]
     db.commit()
     return counts
+
+
+def create_laws_ocr(db) -> SyncStatus:
+    """Record a run that reads the scanned pages of every law in force that has some."""
+    from .ai import get_ai_client
+
+    require_model(get_ai_client(db))
+    selected = laws_with_unread_pages(db)
+    if not selected:
+        raise ValueError("No law has scanned pages waiting to be read.")
+    job = SyncStatus(
+        job_id=str(uuid.uuid4()),
+        kind="laws",
+        status="running",
+        started_at=datetime.utcnow(),
+        parameters=json.dumps({"kind": "laws", "operation": "ocr"}),
+        selection=json.dumps(selected),
+        progress=json.dumps({"done": 0, "total": len(selected)}),
+    )
+    db.add(job)
+    db.commit()
+    return job
+
+
+def run_laws_ocr(db, job: SyncStatus, cancel: threading.Event) -> None:
+    from .ai import get_ai_client
+
+    selected = json.loads(job.selection)
+    failures: list[dict] = []
+    done, stopped = 0, None
+    try:
+        client = get_ai_client(db)
+        for position, identity in enumerate(selected):
+            if cancel.is_set():
+                break
+            try:
+                read_law(db, client, db.get(RegDocument, identity))
+                done += 1
+            except Exception as exc:
+                db.rollback()
+                failures.append({"id": identity, "status": "failed", "error": str(exc)})
+                if isinstance(exc, ProviderRefused):
+                    stopped = str(exc)
+            job.progress = json.dumps({"done": position + 1, "total": len(selected), "items": failures})
+            db.commit()
+            if stopped:
+                break
+    except Exception as exc:
+        db.rollback()
+        stopped = str(exc)
+    job.status = ("success" if done == len(selected) else
+                  "cancelled" if cancel.is_set() and not stopped else "failed")
+    job.error = stopped
+    job.completed_at = datetime.utcnow()
+    job.processed_count, job.error_count = done, len(failures)
+    db.commit()

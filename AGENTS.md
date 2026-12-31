@@ -12,7 +12,7 @@ SBPEye is an independent indexer and search engine for State Bank of Pakistan (S
 - **Vector DB**: ChromaDB (persistent, at `chroma_db/`)
 - **Search**: Hybrid engine combining a persistent, incrementally-updated SQLite FTS5 keyword index with ChromaDB vector similarity, fused via Reciprocal Rank Fusion (RRF) with title/department match bonuses
 - **Scraping**: BeautifulSoup4, requests
-- **PDFs**: PyMuPDF for text, tables and previews, always through `pdf.open_pdf`, which holds the lock it needs; PyMuPDF4LLM for checklist headings and clause numbers. AGPL-3.0 or commercial; no OCR
+- **PDFs**: PyMuPDF for text, tables and previews, always through `pdf.open_pdf`, which holds the lock it needs; PyMuPDF4LLM for checklist headings and clause numbers. AGPL-3.0 or commercial. Scanned pages are read by a vision model, on request (`ocr.py`)
 - **AI Engine**: Flexible OpenAI-compatible client supporting LM Studio (local), OpenAI API, and Google Gemini. Configured via Settings page or environment variables.
 - **CLI**: Click-based command-line interface for syncing, tagging, summarization, etc.
 - **Entry point**: `run.py` - runs `uvicorn sbpeye.main:app` on host `0.0.0.0:8000` with reload enabled
@@ -48,6 +48,7 @@ SBPEye/
 │   ├── ai.py                       # AI client module (LM Studio, OpenAI, Google Gemini); CorpusTools base class
 │   ├── checklist.py                # Checklist corpus, citable reference units, batching, parse cache
 │   ├── pdf.py                      # Opening PDFs: the one place PyMuPDF is opened, and its lock
+│   ├── ocr.py                      # Scanned pages read by a vision model: stored per file, merged into content_text
 │   ├── document_structure.py       # Headings, clause numbers and tables from a PDF or plain text
 │   ├── corpus_tools.py             # Provider-free corpus reads for MCP: CorpusSession, analysis, relationships, files
 │   ├── mcp_server.py               # MCP server mounted at /mcp (read-only tools, audit, rate limits)
@@ -56,7 +57,7 @@ SBPEye/
 │   ├── sync_schedule.py            # When the daily circular sync runs (Pakistan time), saved or from env
 │   ├── admin_console.py            # What the admin console shows: counts, lists and activity (reads only)
 │   ├── admin_maintenance.py        # Per-circular repair and AI batches, and what each circular needs
-│   ├── laws_jobs.py                # Laws sync as a job, shared by the CLI and the console
+│   ├── laws_jobs.py                # Laws sync (shared by the CLI and the console) and scanned pages of laws, as jobs
 │   ├── api_tokens.py               # Bearer tokens for /mcp and the file routes it links to
 │   ├── api/
 │   │   ├── __init__.py
@@ -86,6 +87,7 @@ SBPEye/
 - **RegDocument** (`reg_documents`): a law/regulation/guideline from SBP's `/laws-regulations` listing. `id` (UUID5 from normalized title), `normalized_title` (identity basis, version suffixes stripped), `doc_type` (law/regulation/guideline/gazette/licensing), `parent_id` (self-referencing — FE Manual chapters and appendices), `part_label`/`part_order`, `circular_id` (set when the listing row is really an indexed circular), `is_external`, `delisted_at` (rows are never deleted). See `docs/LAWS_REGULATIONS_PLAN.md`
 - **RegDocumentVersion** (`reg_document_versions`): one captured state per `content_hash` — SBP replaces PDFs in place and keeps no history, so hashes are the only change detector and every fetched file is archived immutably under `attachments/laws/<document_id>/`. `is_current` is decided per document per sync from `effective_from` (parallel editions), not by recency; `source` is live/wayback
 - **RegDocumentLink** (`reg_document_links`): circular ↔ regulation edge; `link_type` (amends/annexure_of/references/implements/listing), `detected_via` (url_scan/ai/listing), `confidence`
+- **OcrPage** (`ocr_pages`): one scanned page as a vision model read it, keyed by the file's sha256 and the page number; `text` (empty means the page has none), `model`, `created_at`. `Attachment` and `RegDocumentVersion` carry `ocr_state`, JSON `{"read": [pages], "blank": [pages]}`
 - **ApiToken** (`api_tokens`, app DB): bearer token for the MCP server — `token_hash` (SHA-256; the secret is shown once), `prefix`, `user_id`, `scopes`, `last_used_at`, `revoked_at` (revocation is a timestamp, never a delete)
 - **McpToolCall** (`mcp_tool_calls`, debug DB): one audited MCP tool call — token, session, tool, arguments, result size, `max_chars_used`, `truncated`, latency, error
 - **ChatSession** (`chat_sessions`): `id` (UUID), `title`, `created_at`
@@ -248,6 +250,7 @@ sbpeye circulars tags               # Assign tags from taxonomy
 sbpeye circulars checklist          # Generate compliance checklists
 sbpeye circulars relationships      # Extract circular relationships
 sbpeye circulars consolidate        # Consolidate amendment chains (merged requirement views)
+sbpeye circulars ocr --limit 10 -v  # Read scanned annexure pages (--force to try another model)
 sbpeye circulars status             # Recompute status from relationships
 
 # Run full pipeline
@@ -257,6 +260,7 @@ sbpeye circulars all --dept bprd --year 2025
 sbpeye laws sync --type regulation -v   # Scrape the listing; new content hash = new version
 sbpeye laws backlink [--rescan]         # Link circulars to the regulations they cite (no LLM)
 sbpeye laws reindex [--force]           # Rebuild the laws FTS5 + ChromaDB indexes
+sbpeye laws ocr [--id ID [--force]]     # Read scanned pages of the editions in force
 sbpeye laws status                      # Counts by type, versions, pending extractions
 
 # AI analysis of laws & regulations (docs/LAWS_AI_PLAN.md). Same options as the circular
@@ -354,7 +358,7 @@ shown above all four, from `useAdminJobs.ts`. How it works: `docs/ADMIN_MAINTENA
 | Method | Path | Description |
 |--------|------|-------------|
 | GET | `/api/admin/summary` | Home: circulars needing each repair, missing AI analyses, what is new on SBP, the schedule, and why jobs are blocked if they are |
-| GET | `/api/admin/circulars` | One page of circulars with their problems. Query: `show` (all/attachments/search/body/no_summary), `q`, `department`, `page`, `per_page` |
+| GET | `/api/admin/circulars` | One page of circulars with their problems. Query: `show` (all/attachments/search/body/scans/no_summary), `q`, `department`, `page`, `per_page` |
 | GET | `/api/admin/activity` | Every job from both corpora, one row each, with its result in words. Query: `limit` |
 | GET | `/api/admin/activity/running` | The job running now, or null. Cheap; the console polls it |
 | GET | `/api/admin/activity/{job_id}/failures` | Which items failed in a job, and why |
@@ -377,10 +381,11 @@ The writes behind the console's buttons (admin only, in `main.py`):
 | POST | `/api/circulars/sync/check` | Look at SBP's newest page now |
 | POST | `/api/circulars/sync/schedule` | Save the daily download. Body `{time_of_day: "HH:MM"\|"off", run_ai}` |
 | POST | `/api/circulars/mirror/audit` | Full check: compare SBP's whole list with what is held. Downloads nothing |
-| POST | `/api/circulars/maintenance/jobs` | Repair or analyse. Body `{action, ids}` or `{action, newest}` (0 for all that need it); actions `repair`, `body`, `attachments`, `index`, `ai` |
+| POST | `/api/circulars/maintenance/jobs` | Repair or analyse. Body `{action, ids}` or `{action, newest}` (0 for all that need it); actions `repair`, `body`, `attachments`, `index`, `ai`, `ocr` |
 | POST | `/api/circulars/maintenance/jobs/{id}/retry` | Run a job's failures again |
 | POST | `/api/circulars/jobs/{id}/cancel` | Stop any running job after its current item |
 | POST | `/api/laws/sync` | Check SBP's laws listing for new editions |
+| POST | `/api/laws/ocr` | Read the scanned pages of every law in force that has some |
 
 ## Running the Project
 
@@ -419,8 +424,18 @@ cd frontend && npm run typecheck  # TypeScript type checking
   annexure's title sits above all of its sections, because the title can carry the rule: under
   BPRD Circular 06 of 2019's "Not to Be Performed By Third Party Employees", a section read
   without it turns a ban into a duty. Bump `PARSE_CACHE_VERSION` when its output changes. Scanned
-  pages are not read; they are reported as a `scanned_pages` coverage gap. Pinned by
-  `tests/test_document_structure.py`
+  pages nobody has read are reported as a `scanned_pages` coverage gap; ones a model has read
+  come from `content_text` (`transcribed_elements`). Pinned by `tests/test_document_structure.py`
+- Scanned pages are read by the model in `ai_ocr_model` (Admin → Settings → AI provider, or
+  `AI_OCR_MODEL`), through the deployment's provider and key. It has no fallback, because the
+  default model may not accept images. Reading costs money, so it starts only from Admin or the CLI:
+  no sync, "Fix problems" or repair includes it. The text goes into `content_text` under the page's
+  marker, and **any code that extracts a PDF into a row must pass the result through
+  `ocr.with_stored_pages`**, or extracting it again drops what was read. An answer that is empty or
+  cut off is a failure, never a blank page; a refusal by the provider (key, credit, limit, no image
+  support) stops the job. `ocr_state` says which pages a model read, and whatever shows that text
+  says so. Regulatory values are not extracted from those pages and a scanned withdrawal list
+  withdraws nothing, because one misread digit would be stored as fact. Pinned by `tests/test_ocr.py`
 - Checklist and value extraction run a document in batches of at most `_MAX_EXTRACTION_INPUT_TOKENS`
   (6,000), whatever the model's window, because the answer is longer than the input. Generation
   calls are streamed, so the 120 s client timeout measures silence rather than length: a healthy call
@@ -441,7 +456,7 @@ cd frontend && npm run typecheck  # TypeScript type checking
 - FastAPI serves the built SPA from `frontend/dist/` at the root route
 - PDF links automatically get preview buttons injected by the SPA
 - Navigational content from SBP pages is stripped via `clean_sbp_html()` helper in main.py
-- AI config: Settings DB takes priority over env vars. Env vars: `AI_PROVIDER`, `AI_BASE_URL`, `AI_API_KEY`, `AI_MODEL`, `AI_CHAT_MODEL`
+- AI config: Settings DB takes priority over env vars. Env vars: `AI_PROVIDER`, `AI_BASE_URL`, `AI_API_KEY`, `AI_MODEL`, `AI_CHAT_MODEL`, `AI_OCR_MODEL`, `AI_OCR_REASONING` (off/low/medium/high)
 - Circular scraping runs from the CLI (`sbpeye circulars sync`), from the sidebar button, from
   Admin → Home, and **daily at 09:00 Pakistan time** from `_circular_schedule_loop` in the web
   process. All but the CLI go through `/api/circulars/sync` or `_launch_circular_sync`; a scheduled

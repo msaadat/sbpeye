@@ -3,6 +3,7 @@ from typing import Literal, NotRequired, TypedDict
 
 from .env import DATA_ROOT, HTML_CACHE_DIR
 from .models import Attachment, Circular
+from .ocr import machine_read_text
 
 
 class Document(TypedDict):
@@ -12,6 +13,8 @@ class Document(TypedDict):
     text: str
     file_type: str
     local_path: NotRequired[str]
+    # Scanned pages a model read, by page. The file itself has no text on them.
+    ocr_text: NotRequired[dict[int, str]]
 
 
 def document_from_circular(circular: Circular) -> Document:
@@ -47,6 +50,8 @@ def document_from_attachment(attachment: Attachment) -> Document:
         if not path.is_absolute():
             path = DATA_ROOT / path
         document["local_path"] = str(path)
+    if ocr_text := machine_read_text(attachment):
+        document["ocr_text"] = ocr_text
     return document
 
 

@@ -348,7 +348,8 @@ duplicate returns the existing version; the response carries the searchability v
 - Multi-file documents, uploaded chapters, or attaching an uploaded part to an SBP
   container (decision 4).
 - HTML or DOCX uploads.
-- OCR for scanned uploads. The upload reports the gap; it does not close it.
+- OCR for scanned uploads. The upload reports the gap; it does not close it. (Since built as a
+  separate step: `docs/ADMIN_MAINTENANCE.md`, "Scanned pages".)
 - Hard deletion of anything under `files/laws/`.
 - Merging two databases. §6 is the rule instead.
 - Non-admin uploads or a review queue.

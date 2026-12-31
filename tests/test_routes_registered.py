@@ -84,6 +84,7 @@ EXPECTED_ROUTES = {
     ("POST", "/api/circulars/maintenance/jobs/{job_id}/retry"),
     ("POST", "/api/circulars/sync/check"),
     ("POST", "/api/circulars/sync/schedule"),
+    ("POST", "/api/laws/ocr"),
     ("POST", "/api/laws/sync"),
     ("POST", "/api/chat/stream"),
     ("POST", "/api/circulars/batch_download"),

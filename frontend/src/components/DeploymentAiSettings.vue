@@ -8,7 +8,7 @@ import InputText from 'primevue/inputtext'
 import Message from 'primevue/message'
 import Password from 'primevue/password'
 import Select from 'primevue/select'
-import { adoptMyProviderForDeployment, getProviderModels, getSettings, saveSettings, testEmbeddingConnection, testSettingsConnection } from '@/lib/api'
+import { adoptMyProviderForDeployment, getProviderModels, getSettings, saveSettings, testEmbeddingConnection, testSettingsConnection, type SettingsPayload } from '@/lib/api'
 import { useLlmDebugState } from '@/lib/useLlmDebugState'
 
 type ProviderOption = {
@@ -44,6 +44,8 @@ const clearApiKey = ref(false)
 const model = ref('local-model')
 const chatModel = ref('')
 const maxContextTokens = ref(4000)
+const ocrModel = ref('')
+const ocrReasoning = ref<SettingsPayload['ocr_reasoning'] | null>(null)
 
 const embeddingProvider = ref('fastembed')
 const embeddingModel = ref('BAAI/bge-base-en-v1.5')
@@ -75,6 +77,13 @@ const embeddingProviderOptions = [
   { name: 'LM Studio', value: 'lmstudio' },
 ]
 
+const reasoningOptions = [
+  { name: 'Off', value: 'off' },
+  { name: 'Low', value: 'low' },
+  { name: 'Medium', value: 'medium' },
+  { name: 'High', value: 'high' },
+]
+
 const providerMeta = Object.fromEntries(providerOptions.map((option) => [option.value, option])) as Record<string, ProviderOption>
 
 const selectedProviderMeta = computed(() => providerMeta[provider.value] ?? providerMeta.custom)
@@ -85,8 +94,8 @@ const modelOptions = computed<ModelSelectOption[]>(() => {
   for (const option of discoveredModels.value) {
     options.set(option.value, option)
   }
-  for (const value of [model.value, chatModel.value]) {
-    const trimmed = value.trim()
+  for (const value of [model.value, chatModel.value, ocrModel.value]) {
+    const trimmed = (value ?? '').trim()
     if (trimmed && !options.has(trimmed)) {
       options.set(trimmed, { label: trimmed, value: trimmed })
     }
@@ -153,6 +162,8 @@ async function loadSettings() {
     model.value = settings.model
     chatModel.value = settings.chat_model || ''
     maxContextTokens.value = settings.max_context_tokens
+    ocrModel.value = settings.ocr_model
+    ocrReasoning.value = settings.ocr_reasoning || null
     embeddingProvider.value = settings.embedding_provider
     embeddingModel.value = settings.embedding_model
     embeddingBaseUrl.value = settings.embedding_base_url
@@ -264,6 +275,8 @@ async function handleSave() {
       model: model.value,
       chat_model: chatModel.value,
       max_context_tokens: maxContextTokens.value,
+      ocr_model: ocrModel.value ?? '',
+      ocr_reasoning: ocrReasoning.value ?? '',
       embedding_provider: embeddingProvider.value,
       embedding_model: embeddingModel.value,
       embedding_base_url: embeddingBaseUrl.value,
@@ -511,6 +524,35 @@ onMounted(() => {
             @click="markApiKeyForRemoval"
           />
         </div>
+      </template>
+    </Card>
+
+    <Card class="glass-panel">
+      <template #title>Scanned pages</template>
+      <template #content>
+        <div class="settings-grid">
+          <label>
+            <span>Model for scanned pages</span>
+            <Select
+              v-model="ocrModel"
+              :options="modelOptions"
+              option-label="label"
+              option-value="value"
+              editable
+              show-clear
+              placeholder="None chosen, so scans are not read"
+              :loading="loadingModels"
+              :disabled="loading"
+            />
+          </label>
+          <label>
+            <span>Reasoning</span>
+            <Select v-model="ocrReasoning" :options="reasoningOptions" option-label="name" option-value="value" show-clear placeholder="Leave to the provider" :disabled="loading" />
+          </label>
+        </div>
+        <Message severity="secondary" :closable="false">
+          It must accept images, and uses the provider and token above. Nothing is read until you start it from Home or Content. More reasoning can be slower and cost more; a model that does not support the setting is asked without it.
+        </Message>
       </template>
     </Card>
 

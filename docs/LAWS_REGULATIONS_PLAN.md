@@ -488,7 +488,7 @@ phases 5–8 are largely independent of each other and can be re-prioritized.
 ## 6. Explicit non-goals (for now)
 
 - Frontend (views, routes, badges) — separate plan once phase 5's API is stable.
-- OCR for image-only PDFs.
+- OCR for image-only PDFs. (Since built: `docs/ADMIN_MAINTENANCE.md`, "Scanned pages".)
 - Splitting Appendix III into per-notification documents (start with one HTML document).
 - The `/notifications` section of the SBP site.
 - Version-diff AI summaries (noted in phase 7 as deferred).

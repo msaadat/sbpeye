@@ -1,6 +1,8 @@
 """Model calls and chat orchestration. Existing AI imports remain available here."""
 
+import base64
 import json
+import re
 import threading
 import time
 import uuid
@@ -47,6 +49,7 @@ from .intelligence.generation import (
 from .intelligence.prompts import (
     _ANSWER_CONTRACT,
     _CITATION_RULES,
+    OCR_PROMPT,
     TOOL_LABELS as TOOL_LABELS,
     TOOLS as TOOLS,
     chat_system_prompt,
@@ -62,6 +65,7 @@ from .intelligence.providers import (
     ProviderDefinition as ProviderDefinition,
     ProviderResponseError,
     _is_response_format_error,
+    _status_code,
     classify_provider_state,
     encrypt_key_for_storage as encrypt_key_for_storage,
     friendly_chat_error as friendly_chat_error,
@@ -101,6 +105,12 @@ _DEFAULT_CONTEXT_WINDOW = 8_192
 # checklist call writes 9,000 tokens, which took 103 s on a good day and over 180 on a busy
 # one. This is only the stop for an answer that never ends.
 _GENERATION_CEILING_SECONDS = 900.0
+# A scanned page is one call. The densest took about a minute and 3,000 tokens in trials; a
+# model that writes past this is looping, or has spent it all on reasoning.
+_OCR_MAX_TOKENS = 8_000
+_OCR_PAGE_SECONDS = 240.0
+_NO_TEXT_RE = re.compile(r"\W*no text\W*", re.IGNORECASE)
+_FENCE_RE = re.compile(r"\A```\w*\n(.*?)\n?```\Z", re.DOTALL)
 # Providers known to accept `stream_options`; others may reject the request over it.
 _STREAMED_USAGE_PROVIDERS = {"openai", "google", "openrouter", "groq", "lmstudio"}
 # Fraction of the context window reserved for prompt input; the remainder covers
@@ -258,6 +268,8 @@ class AIClient(GenerationMixin, CorpusTools):
             if self.config.provider in {"openai", "google", "ollama"}
             else "json_object"
         )
+        # Set once a model has turned down the reasoning setting for scanned pages.
+        self._ocr_reasoning_refused = False
         self._context_budget: int | None = None
         # Which text-bearing payload keys this turn has already sent, per document id.
         # Reset at the top of each chat loop; spent by `_withhold_repeated_text`. One
@@ -640,6 +652,63 @@ class AIClient(GenerationMixin, CorpusTools):
             if time.monotonic() > deadline:
                 raise TimeoutError("The AI provider's answer did not end in time.")
         return "".join(parts)
+
+    def _ocr_reasoning_kwargs(self) -> dict[str, Any]:
+        effort = self.config.ocr_reasoning
+        if not effort or self._ocr_reasoning_refused:
+            return {}
+        if self.config.provider == "openrouter":
+            return {"extra_body": {"reasoning": (
+                {"enabled": False} if effort == "off" else {"effort": effort})}}
+        return {"reasoning_effort": "none" if effort == "off" else effort}
+
+    def read_page_image(self, jpeg: bytes) -> str:
+        """The text on a picture of one page, or "" when the page has none.
+
+        Anything short of a whole answer raises: a cut-off page would pass for a complete
+        one, and an empty answer for a blank page. Called from several threads (`ocr.py`).
+        """
+        picture = "data:image/jpeg;base64," + base64.b64encode(jpeg).decode("ascii")
+        limit = "max_completion_tokens" if self.config.provider == "openai" else "max_tokens"
+        request: dict[str, Any] = {
+            "model": self.config.ocr_model,
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": OCR_PROMPT},
+                {"type": "image_url", "image_url": {"url": picture}},
+            ]}],
+            limit: _OCR_MAX_TOKENS,
+        }
+        with trace_operation(
+            "ocr.page", "ocr", provider=self.config.provider, model=self.config.ocr_model,
+        ):
+            reasoning = self._ocr_reasoning_kwargs()
+            try:
+                stream = self._create_traced_completion(stage="ocr", stream=True, **request, **reasoning)
+            except Exception as exc:
+                if not reasoning or _status_code(exc) not in {400, 422} or "reason" not in str(exc).lower():
+                    raise
+                # Some models cannot have it turned off, others have none to turn down.
+                self._ocr_reasoning_refused = True
+                stream = self._create_traced_completion(stage="ocr", stream=True, **request)
+            deadline = time.monotonic() + _OCR_PAGE_SECONDS
+            parts: list[str] = []
+            finish = None
+            for chunk in stream:
+                for choice in getattr(chunk, "choices", None) or []:
+                    parts.append(getattr(getattr(choice, "delta", None), "content", None) or "")
+                    finish = getattr(choice, "finish_reason", None) or finish
+                if time.monotonic() > deadline:
+                    raise TimeoutError("The AI provider's answer did not end in time.")
+        if finish in {"length", "content_filter", "error"}:
+            raise ProviderResponseError(
+                "The answer was cut off at the length limit." if finish == "length"
+                else f"The answer was stopped by the provider ({finish}).")
+        text = "".join(parts).strip()
+        if not text:
+            raise _empty_response_error(self.config.provider, self.config.ocr_model)
+        if fenced := _FENCE_RE.match(text):
+            text = fenced.group(1).strip()
+        return "" if _NO_TEXT_RE.fullmatch(text) else text
 
     def _complete(
         self,

@@ -249,4 +249,4 @@ into the hierarchy now (`LAWS_FRONTEND_MVP.md` §6), which §4.1 did not anticip
    Suggestion: hidden by default, `include_delisted` behind a filter, shown with a
    "removed from SBP's listing on <date>" banner — that is a genuinely interesting fact.
 3. For the 12 **scanned** current versions there is no text to show, only the PDF. Is the
-   viewer enough, or do we want an explicit "no text layer" note? (No OCR is planned.)
+   viewer enough, or do we want an explicit "no text layer" note? (Since built: `docs/ADMIN_MAINTENANCE.md`, "Scanned pages".)

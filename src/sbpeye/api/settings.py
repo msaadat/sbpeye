@@ -19,6 +19,7 @@ from ..ai import (
 from ..auth_routes import require_admin
 from ..database import get_app_db, get_db
 from ..embeddings import EmbeddingConfig, create_embedding_backend
+from ..intelligence.providers import normalize_ocr_reasoning
 from ..llm_debug import trace_operation
 from ..models import upsert_settings
 from .serializers import _save_ai_secret, _save_embedding_secret, _settings_payload
@@ -82,6 +83,9 @@ def adopt_my_provider(request: Request, db: Session = Depends(get_app_db)):
         # Carried over rather than re-detected: detection calls the provider, and this
         # route should not fail because the vendor is briefly unreachable.
         max_context_tokens=(existing.max_context_tokens if existing else 4000),
+        # A model name belongs to its provider.
+        ocr_model=(existing.ocr_model if existing and existing.provider == provider else ""),
+        ocr_reasoning=(existing.ocr_reasoning if existing else ""),
     )
     config.api_key, _ = get_provider_api_key(provider)
     config.save_to_db(db)
@@ -93,6 +97,7 @@ def adopt_my_provider(request: Request, db: Session = Depends(get_app_db)):
 def save_settings(data: dict = Body(...), db: Session = Depends(get_app_db)):
     provider = normalize_provider(data.get("provider", data.get("ai_provider", "lmstudio")))
     provider_definition = get_provider_definition(provider)
+    saved = AIConfig.from_db(db) or AIConfig.from_env()
     config = AIConfig(
         provider=provider,
         base_url=(
@@ -101,6 +106,9 @@ def save_settings(data: dict = Body(...), db: Session = Depends(get_app_db)):
             or provider_definition.default_base_url
         ),
         api_key="",
+        # A caller that does not know these settings leaves them as they are.
+        ocr_model=str(data.get("ocr_model", saved.ocr_model) or "").strip(),
+        ocr_reasoning=normalize_ocr_reasoning(data.get("ocr_reasoning", saved.ocr_reasoning)),
         model=data.get("model", data.get("ai_model", provider_definition.default_model)),
         chat_model=data.get("chat_model", data.get("ai_chat_model", "")),
         max_context_tokens=int(data.get("max_context_tokens", data.get("ai_max_context_tokens", 4000))),

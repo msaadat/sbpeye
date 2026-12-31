@@ -1539,20 +1539,30 @@ def retry_maintenance_job(job_id: str, db: Session = Depends(get_db)):
 @app.post("/api/laws/sync", dependencies=[Depends(require_admin)], status_code=202)
 def start_laws_sync(db: Session = Depends(get_db)):
     """Check SBP's laws & regulations listing for new documents and new editions."""
+    return _start_laws_job(db, laws_jobs.create_laws_sync, laws_jobs.run_laws_sync)
+
+
+@app.post("/api/laws/ocr", dependencies=[Depends(require_admin)], status_code=202)
+def start_laws_ocr(db: Session = Depends(get_db)):
+    """Have the model for scanned pages read those of every law in force."""
+    return _start_laws_job(db, laws_jobs.create_laws_ocr, laws_jobs.run_laws_ocr)
+
+
+def _start_laws_job(db: Session, create, run) -> dict:
     if not _CIRCULAR_SYNC_LOCK.acquire(blocking=False):
         raise _mirror_busy()
     job_id = None
     try:
-        job_id = laws_jobs.create_laws_sync(db).job_id
+        job_id = create(db).job_id
         cancel = mirror_jobs.cancel_event(job_id)
 
         def worker():
             try:
                 with SessionLocal() as session:
                     job = session.query(SyncStatus).filter_by(job_id=job_id).one()
-                    laws_jobs.run_laws_sync(session, job, cancel)
+                    run(session, job, cancel)
             except Exception:
-                logging.exception("Laws sync %s failed", job_id)
+                logging.exception("Laws job %s failed", job_id)
             finally:
                 mirror_jobs.release(job_id)
                 _CIRCULAR_SYNC_LOCK.release()

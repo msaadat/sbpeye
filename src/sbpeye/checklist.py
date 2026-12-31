@@ -16,6 +16,7 @@ from .document_structure import (
     pdf_elements,
     read_passages,
     text_elements,
+    transcribed_elements,
     unreadable_pages,
 )
 from .documents import document_from_attachment, document_from_circular
@@ -155,7 +156,14 @@ def _read_document(document: dict[str, Any]) -> list[Passage]:
         path = Path(local_path)
         if not path.is_file():
             raise FileNotFoundError(f"Cached document is missing: {path}")
-        return read_passages(pdf_elements(path))
+        ocr_text = document.get("ocr_text") or {}
+        elements = pdf_elements(path)
+        if ocr_text:
+            elements = [element for element in elements if element.page not in ocr_text]
+            for page, page_text in ocr_text.items():
+                elements += transcribed_elements(page_text, page)
+            elements.sort(key=lambda element: element.page)
+        return read_passages(elements)
     text = str(document.get("text") or "")
     if not PAGE_MARKER_RE.sub("", text).strip():
         raise ValueError("Document has no content to parse.")
@@ -210,7 +218,8 @@ def scanned_page_gap(document: dict[str, Any]) -> dict[str, Any] | None:
     local_path = document.get("local_path")
     if not local_path:
         return None
-    pages = unreadable_pages(Path(local_path))
+    ocr_text = document.get("ocr_text") or {}
+    pages = [page for page in unreadable_pages(Path(local_path)) if page not in ocr_text]
     if not pages:
         return None
     ranges: list[list[int]] = []
@@ -263,6 +272,8 @@ def _parse_cache_key(document: dict[str, Any]) -> str | None:
         except OSError:
             # Missing or unreadable file: let the real parse raise the honest error.
             return None
+        if ocr_text := document.get("ocr_text"):
+            payload += json.dumps(sorted(ocr_text.items())).encode("utf-8")
     else:
         payload = str(document.get("text") or "").strip().encode("utf-8")
         if not payload:

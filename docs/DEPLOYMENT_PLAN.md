@@ -529,8 +529,8 @@ economic data tables and previews too, so nothing reads PDFs without it. Two con
 
 - **Licence.** PyMuPDF is AGPL-3.0 or commercial. This repository is public but carries no
   licence of its own; settle that before relying on the AGPL option for a hosted service.
-- **No OCR.** Scanned pages are not read. A checklist names them in its coverage gaps
-  (`scanned_pages`) instead of passing over them.
+- **Scanned pages** are read by a vision model, on request (`docs/ADMIN_MAINTENANCE.md`). Until
+  then a checklist names them in its coverage gaps (`scanned_pages`) instead of passing over them.
 
 **3.12 An unmigrated checkout needs `cache migrate-layout`, which no longer exists.** The
 command was removed after the local corpus was migrated. A checkout that pulls the migrated

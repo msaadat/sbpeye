@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { buildLawTree, byAuthority, SERIES_BY_TITLE, seriesKey } from '@/lib/lawSeries'
 import { displayTitle } from '@/lib/displayTitle'
+import { machineReadNote } from '@/lib/machineRead'
 import { formatDate as formatCalendarDate, formatMonth } from '@/lib/formatDate'
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
@@ -232,6 +233,8 @@ const statusLine = computed(() => {
     const verb = currentVersion.value?.source === 'upload' ? 'uploaded' : 'captured'
     parts.push(`${verb} ${formatDate(captured)}`)
   }
+  // The footer names the pages; this is what a reader sees without opening it.
+  if (currentVersion.value?.machine_read_pages.length) parts.push('scan read by AI')
   return parts.join(' · ')
 })
 
@@ -264,6 +267,11 @@ const custodyLine = computed(() => {
     return `${doc.version_count} editions seen. The one in force was captured ${first}; last checked ${last}.`
   }
   return `One edition seen. First captured ${first}, and unchanged at the last check on ${last}.`
+})
+
+const scanNote = computed(() => {
+  const pages = currentVersion.value?.machine_read_pages ?? []
+  return pages.length ? machineReadNote(pages) : ''
 })
 
 /** One line per edition held, said in terms of where it came from. */
@@ -1435,6 +1443,7 @@ onBeforeUnmount(() => {
             <div>
               <h3>Custody</h3>
               <p>{{ custodyLine || 'No file has been archived for this document.' }}</p>
+              <p v-if="scanNote">{{ scanNote }}</p>
             </div>
             <div v-if="editionLines.length > 1">
               <h3>Editions held</h3>

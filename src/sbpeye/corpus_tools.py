@@ -34,6 +34,7 @@ from sqlalchemy.orm import Session, defer, joinedload, selectinload
 from .corpus.readers import CorpusTools
 from .corpus.values import VALUES_TOOL_MIN_COVERAGE, values_coverage
 from .citation_handles import TOKEN_PATTERN, CitationHandles
+from .ocr import machine_read_pages
 
 # What a caller may ask for. Below the floor a search row is a title and nothing else;
 # the ceiling is the largest `search_corpus` response measured (~75k) with headroom.
@@ -591,6 +592,11 @@ def circular_ref(circular) -> dict:
     return ref
 
 
+def _machine_read(row) -> dict:
+    pages = machine_read_pages(row)
+    return {"machine_read_pages": pages} if pages else {}
+
+
 def law_ref(document) -> dict:
     current = document.current_version
     return {
@@ -606,6 +612,7 @@ def law_ref(document) -> dict:
                 "id": current.id,
                 "content_hash": current.content_hash,
                 "effective_from": _day(current.effective_from),
+                **_machine_read(current),
             }
             if current else None
         ),
@@ -621,6 +628,7 @@ def attachment_ref(attachment) -> dict:
         "filename": attachment.filename,
         "file_type": attachment.file_type,
         "extraction_status": attachment.extraction_status,
+        **_machine_read(attachment),
         "sbp_url": attachment.original_url,
     }
 

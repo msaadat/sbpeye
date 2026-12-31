@@ -45,6 +45,31 @@ def laws_sync(doc_types, limit, force, delay, skip_subpages, skip_indexing, verb
     _show_laws_status()
 
 
+@laws.command("ocr")
+@click.option("--id", "document_id", help="Only this document")
+@click.option("--limit", "-l", type=int, default=0, help="Max documents (0=unlimited)")
+@click.option("--force", is_flag=True, help="With --id: read pages again that were read before")
+@click.option("--delay", type=float, default=0.0, show_default=True, help="Delay between documents in seconds")
+@click.option("--verbose", "-v", is_flag=True, help="Print per-document progress")
+def laws_ocr(document_id, limit, force, delay, verbose):
+    """Read scanned pages of the editions in force with the model chosen for them."""
+    from sbpeye.cli.commands import _run_ocr
+    from sbpeye.models import RegDocument
+    from sbpeye.ocr import laws_with_unread_pages, read_law
+
+    if force and not document_id:
+        raise click.UsageError("--force needs --id")
+    db = SessionLocal()
+    try:
+        ids = [document_id] if document_id else laws_with_unread_pages(db)
+        documents = [db.get(RegDocument, identity) for identity in (ids[:limit] if limit > 0 else ids)]
+        if None in documents:
+            raise click.ClickException(f"No document with id {document_id}")
+        _run_ocr(db, documents, lambda *args: read_law(*args, force=force), verbose, delay)
+    finally:
+        db.close()
+
+
 @laws.command("backlink")
 @click.option("--limit", "-l", type=int, default=0, help="Max circulars to scan (0=unlimited)")
 @click.option("--rescan", is_flag=True, help="Include circulars that already have scanned links")

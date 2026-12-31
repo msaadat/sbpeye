@@ -1079,7 +1079,9 @@ SOURCE BLOCKS:
         document_units: list[tuple[dict[str, Any], list]] = []
         for document in documents:
             try:
-                units = segment_document(document)
+                # Values are looked up and quoted as numbers, away from the page they came
+                # from, so none are taken from text a model read off a scan.
+                units = segment_document({**document, "ocr_text": None})
             except Exception:
                 units = []
             document_units.append((document, units))

@@ -278,6 +278,14 @@ def is_rate_limit_error(exc: Exception) -> bool:
     )
 
 
+def provider_refused(exc: Exception) -> bool:
+    """True when the next request would fail the same way: a bad key, no credit, a limit
+    reached, or a model that is missing or takes no pictures."""
+    status = _status_code(exc)
+    return is_rate_limit_error(exc) or status in {401, 402, 404} or (
+        status in {400, 415, 422} and "image" in str(exc).lower())
+
+
 def is_transient_error(exc: Exception) -> bool:
     """True for a stalled, dropped or overloaded request, which may work if sent again."""
     if is_rate_limit_error(exc):
@@ -401,6 +409,7 @@ class OllamaCloudClient:
             choices=[
                 SimpleNamespace(
                     delta=cls._message_to_namespace(message),
+                    finish_reason=body.get("done_reason"),
                 )
             ]
         )
@@ -410,6 +419,12 @@ class OllamaCloudClient:
         normalized = []
         for message in messages:
             item = dict(message)
+            if isinstance(item.get("content"), list):
+                # Ollama takes text and bare base64 pictures side by side, not a list of parts.
+                parts = item["content"]
+                item["content"] = "\n".join(part["text"] for part in parts if part["type"] == "text")
+                item["images"] = [part["image_url"]["url"].split(",", 1)[1]
+                                  for part in parts if part["type"] == "image_url"]
             if isinstance(item.get("tool_calls"), list):
                 converted = []
                 for tool_call in item["tool_calls"]:
@@ -491,6 +506,14 @@ class OllamaCloudClient:
         ]
         return SimpleNamespace(data=models)
 
+OCR_REASONING = ("off", "low", "medium", "high")
+
+
+def normalize_ocr_reasoning(value: str | None) -> str:
+    value = (value or "").strip().lower()
+    return value if value in OCR_REASONING else ""
+
+
 @dataclass
 class AIConfig:
     # Kept in step with PROVIDER_DEFINITIONS["mistral"]. Mistral rather than LM Studio
@@ -503,6 +526,11 @@ class AIConfig:
     model: str = "mistral-small-latest"
     chat_model: str = ""
     max_context_tokens: int = 4000
+    # Reads scanned pages (`ocr.py`). It has to accept images, which the default model may
+    # not, so there is no fallback: empty means nobody has chosen one.
+    ocr_model: str = ""
+    # "" leaves reasoning to the provider; else one of OCR_REASONING.
+    ocr_reasoning: str = ""
 
     @property
     def effective_chat_model(self) -> str:
@@ -553,6 +581,8 @@ class AIConfig:
             model=os.getenv("AI_MODEL", definition.default_model),
             chat_model=os.getenv("AI_CHAT_MODEL", ""),
             max_context_tokens=int(os.getenv("AI_MAX_CONTEXT_TOKENS", "4000")),
+            ocr_model=os.getenv("AI_OCR_MODEL", ""),
+            ocr_reasoning=normalize_ocr_reasoning(os.getenv("AI_OCR_REASONING")),
         )
 
     @staticmethod
@@ -575,6 +605,8 @@ class AIConfig:
                 model=kv.get("ai_model", env_config.model),
                 chat_model=kv.get("ai_chat_model", ""),
                 max_context_tokens=int(kv.get("ai_max_context_tokens", str(env_config.max_context_tokens))),
+                ocr_model=kv.get("ai_ocr_model", env_config.ocr_model),
+                ocr_reasoning=normalize_ocr_reasoning(kv.get("ai_ocr_reasoning", env_config.ocr_reasoning)),
             )
         except Exception:
             return None
@@ -587,6 +619,8 @@ class AIConfig:
             "ai_model": self.model,
             "ai_chat_model": self.chat_model,
             "ai_max_context_tokens": str(self.max_context_tokens),
+            "ai_ocr_model": self.ocr_model,
+            "ai_ocr_reasoning": self.ocr_reasoning,
         })
 
     @classmethod

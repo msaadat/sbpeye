@@ -806,7 +806,7 @@ def console_summary(db: Session = Depends(get_db), app_db: Session = Depends(get
 
 
 @router.get("/circulars")
-def console_circulars(show: Literal["all", "attachments", "search", "body", "no_summary"] = "all",
+def console_circulars(show: Literal["all", "attachments", "search", "body", "scans", "no_summary"] = "all",
                       q: str = Query("", max_length=200), department: str = Query("", max_length=200),
                       page: int = Query(1, ge=1), per_page: int = Query(25, ge=1, le=100),
                       db: Session = Depends(get_db)) -> dict:

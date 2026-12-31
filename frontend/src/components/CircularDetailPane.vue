@@ -26,6 +26,7 @@ import {
 import { useResizablePane } from '@/lib/useResizablePane'
 import { circularStanding, standingLabel } from '@/lib/circularStatus'
 import { displayTitle } from '@/lib/displayTitle'
+import { machineReadNote } from '@/lib/machineRead'
 import { formatDate } from '@/lib/formatDate'
 import { useAiGeneration } from '@/lib/useAiGeneration'
 import { ADMIN_ONLY_EMPTY_HINT, adminOnlyHint, adminOnlyLabel } from '@/lib/adminOnly'
@@ -173,6 +174,10 @@ function regulationPartLabel(document: LawSummary): string {
   const label = document.part_label
   return !label || label === document.display_title ? '' : label
 }
+
+const scanNotes = computed(() => (circular.value?.attachments ?? [])
+  .filter((item) => item.machine_read_pages.length)
+  .map((item) => machineReadNote(item.machine_read_pages, item.filename)))
 
 function openAttachment(attachment: PreviewAttachment) {
   if (attachment.file_type?.toLowerCase() === 'pdf') {
@@ -664,6 +669,7 @@ watch(() => props.id, () => void loadCircular())
                 <span>{{ attachment.filename }}</span>
               </button>
             </div>
+            <p v-for="line in scanNotes" :key="line" class="scan-note">{{ line }}</p>
           </section>
           </template>
 
@@ -730,6 +736,13 @@ watch(() => props.id, () => void loadCircular())
 </template>
 
 <style scoped>
+.scan-note {
+  margin: 0.6rem 0 0;
+  color: var(--sbp-muted);
+  font-size: var(--sbp-fs-sm);
+  line-height: 1.45;
+}
+
 
 .regulation-list {
   list-style: none;

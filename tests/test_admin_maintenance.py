@@ -174,6 +174,27 @@ def test_index_repair_populates_both_indexes_and_verifies(db_factory, monkeypatc
         assert not service.eligible(row, "index")
 
 
+def test_a_scanned_attachment_with_no_words_is_finished_once_indexed(db_factory, monkeypatch):
+    from sbpeye.scraper import circulars as scraper
+    monkeypatch.setattr(scraper.embedding_backend, "embed_documents", lambda rows: [[0.1, 0.2, 0.3] for _ in rows])
+    with db_factory() as db:
+        c = add_circular(db, "one")
+        db.add(Attachment(id="scan", circular_id=c.id, filename="scan.pdf",
+                          original_url="https://www.sbp.org.pk/scan.pdf", extraction_status="scanned",
+                          content_text="[[SBPEYE_PAGE:1]]\n\n\n[[SBPEYE_PAGE:2]]\n"))
+        db.commit()
+        service.perform(db, "one", "index", [])
+        # Both readings: the console's counts, and the check a repair ends with.
+        for verify in (False, True):
+            assert not service.eligible(service.assess(db, verify=verify)[0], "index")
+        # Words arriving later are still work to do.
+        db.get(Attachment, "scan").content_text = "[[SBPEYE_PAGE:1]]\nThe rate is 9 percent."
+        db.commit()
+        assert service.eligible(service.assess(db)[0], "index")
+        service.perform(db, "one", "index", [])
+        assert not service.eligible(service.assess(db, verify=True)[0], "index")
+
+
 def test_attachment_followup_adds_text_to_fts_and_vectors(db_factory, monkeypatch):
     from datetime import datetime
     from types import SimpleNamespace

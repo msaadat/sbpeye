@@ -370,7 +370,7 @@ def recover_jobs(session):
     for audit in session.query(MirrorAudit).filter(MirrorAudit.status.in_(["queued", "running"])):
         audit.status, audit.error_code = "failed", "interrupted"
     for job in session.query(SyncStatus).filter(SyncStatus.status.in_(["queued", "running"])):
-        if json.loads(job.parameters or "{}").get("operation") == "mirror_backfill":
+        if json.loads(job.parameters or "{}").get("operation") in {"mirror_backfill", "ocr"}:
             job.status, job.error = "failed", "Interrupted; start a new job to handle remaining items"
             job.progress = dumps({**json.loads(job.progress or "{}"), "terminal_reason": "interrupted"})
     session.commit()

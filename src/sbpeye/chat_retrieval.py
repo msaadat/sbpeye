@@ -11,6 +11,7 @@ from .database import collection, embedding_backend
 from .checklist import prepare_index_chunks
 from .documents import build_corpus, document_from_attachment
 from .models import Attachment, Circular, RegDocument
+from .ocr import MACHINE_READ_NOTE, machine_read_pages
 from .search import (
     _HEADING_SCAN,
     REFERENCE_PATTERN,
@@ -22,6 +23,12 @@ from .search import (
 
 
 logger = logging.getLogger(__name__)
+
+
+def _machine_read(attachment: Attachment) -> str:
+    pages = ", ".join(map(str, machine_read_pages(attachment)))
+    return f"machine_read_pages={pages} ({MACHINE_READ_NOTE}); " if pages else ""
+
 
 RRF_K = 60
 DEFAULT_RESULT_LIMIT = 5
@@ -343,6 +350,7 @@ class ScopedChatRetriever:
                     f"source_url={attachment.original_url}; "
                     f"extraction_status={attachment.extraction_status or 'unknown'}; "
                     f"text_available={'yes' if attachment.content_text else 'no'}; "
+                    f"{_machine_read(attachment)}"
                     f"indexed={'yes' if attachment.is_vectorized else 'no'}"
                 )
             sections.append("\n".join(lines))

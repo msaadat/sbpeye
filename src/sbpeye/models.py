@@ -142,10 +142,30 @@ class Attachment(Base):
     content_text = Column(Text, nullable=True)
     extraction_status = Column(String, nullable=False, default="pending")
     extraction_error = Column(Text, nullable=True)
+    # JSON {"read": [pages], "blank": [pages]}: scanned pages whose text in `content_text` a
+    # model wrote, and pages with nothing on them. See `ocr.py`.
+    ocr_state = Column(Text, nullable=True)
     is_vectorized = Column(Integer, nullable=False, default=0)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
 
     circular = relationship("Circular", back_populates="attachments")
+
+
+class OcrPage(Base):
+    """One scanned page as a vision model read it, kept by the hash of the file it is in.
+
+    By file rather than by document, so extracting, downloading or re-attaching the same
+    bytes finds it again, and a replaced file does not. An empty `text` is a finished
+    result: the page has nothing written on it.
+    """
+
+    __tablename__ = "ocr_pages"
+
+    content_hash = Column(String, primary_key=True)
+    page = Column(Integer, primary_key=True)
+    text = Column(Text, nullable=False, default="")
+    model = Column(String, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
 
 
 class RegDocument(Base):
@@ -278,6 +298,8 @@ class RegDocumentVersion(Base):
     content_text = Column(Text, nullable=True)
     extraction_status = Column(String, nullable=False, default="pending")
     extraction_error = Column(Text, nullable=True)
+    # As `Attachment.ocr_state`.
+    ocr_state = Column(Text, nullable=True)
     is_vectorized = Column(Integer, nullable=False, default=0)
     is_current = Column(Integer, nullable=False, default=1, index=True)
     # AI analysis of *this edition*, not of the document (docs/LAWS_AI_PLAN.md §4). SBP

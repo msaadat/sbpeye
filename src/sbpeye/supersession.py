@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session
 
 from .link_routing import iter_circular_references, normalize_reference, resolve_reference_parts
 from .models import Circular, CircularRelationship
+from .ocr import machine_read_pages
 from .search import tokenize
 
 # Confidence recorded on auto-detected blanket supersessions.
@@ -220,6 +221,14 @@ def apply_annexure_supersession(
     label = (rels.get("attachment_list_label") or "").strip()
 
     attachments = _annexure_attachments(circular, label)
+    # One misread digit in a scanned list would withdraw a circular that is still in force.
+    scans = [attachment for attachment in attachments if machine_read_pages(attachment)]
+    if scans:
+        warn(f"  [review] the withdrawal list in {[a.filename for a in scans]} was read from a scan; "
+             "not applied, check it against the original.")
+        attachments = [attachment for attachment in attachments if attachment not in scans]
+        if not attachments:
+            return []
     if not attachments:
         warn(
             f"  [review] circular references an attachment list ({label or 'unlabelled'}) but no "

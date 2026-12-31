@@ -29,6 +29,7 @@ from ..env import LAWS_ARCHIVE_DIR
 from ..laws_links import law_label, link_document_to_circular
 from ..link_routing import DOCUMENT_EXTENSIONS, find_circular_by_url, is_allowed_sbp_url
 from ..models import RegDocument, RegDocumentVersion
+from ..ocr import machine_read_text, with_stored_pages
 from .circulars import (
     ATTACHMENTS_DIR,
     BASE_URL,
@@ -708,6 +709,7 @@ def sync_document_version(
     version.is_vectorized = 0
 
     text, status, extraction_error = extract_document_text(local_path, version.file_type)
+    text, status, version.ocr_state = with_stored_pages(db, local_path, text, status)
     version.content_text = text
     version.extraction_status = status
     version.extraction_error = extraction_error
@@ -1044,6 +1046,8 @@ def law_document(document: RegDocument, version: RegDocumentVersion) -> dict:
         if not path.is_absolute():
             path = PROJECT_ROOT / path
         payload["local_path"] = str(path)
+    if ocr_text := machine_read_text(version):
+        payload["ocr_text"] = ocr_text
     return payload
 
 

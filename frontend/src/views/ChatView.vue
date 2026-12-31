@@ -918,13 +918,11 @@ function useExamplePrompt(text: string) {
 }
 
 function saveEditedMessage(message: LocalMessage, draft: string) {
+  // Unchanged text is sent too: the button says it regenerates, and Cancel is beside it.
   const text = draft.trim()
-  if (!text || text === message.content) {
-    editingMessageId.value = null
-    return
-  }
+  if (!text) return
   confirm.require({
-    message: 'Editing this message will replace all responses after it. Continue?',
+    message: 'Sending this message again will replace all responses after it. Continue?',
     header: 'Edit conversation history',
     icon: 'pi pi-pencil',
     rejectProps: { label: 'Cancel', severity: 'secondary', outlined: true },

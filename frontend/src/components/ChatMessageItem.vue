@@ -5,7 +5,7 @@
  * A component rather than a block in ChatView's template, so a token, a timer tick or a
  * keystroke re-renders the message it belongs to instead of every message in the thread.
  */
-import { computed, ref, watch } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import Button from 'primevue/button'
 import Textarea from 'primevue/textarea'
 import ChatChart from '@/components/ChatChart.vue'
@@ -58,8 +58,16 @@ const emit = defineEmits<{
 }>()
 
 const editDraft = ref('')
-watch(() => props.editing, (editing) => {
-  if (editing) editDraft.value = props.message.content
+const editor = ref<HTMLDivElement | null>(null)
+watch(() => props.editing, async (editing) => {
+  if (!editing) return
+  editDraft.value = props.message.content
+  await nextTick()
+  // Not `autofocus`: browsers ignore it once anything has had focus, and what was typed
+  // went into the composer.
+  const field = editor.value?.querySelector('textarea')
+  field?.focus()
+  field?.setSelectionRange(field.value.length, field.value.length)
 }, { immediate: true })
 
 // Computed, so the once-a-second elapsed timer does not re-parse a streaming answer.
@@ -288,11 +296,11 @@ async function openStep(index: number, event: Event) {
       </ol>
     </details>
 
-    <div v-if="editing" class="message-editor">
-      <Textarea v-model="editDraft" rows="3" auto-resize autofocus />
+    <div v-if="editing" ref="editor" class="message-editor">
+      <Textarea v-model="editDraft" rows="3" auto-resize aria-label="Edit message text" />
       <div class="message-editor-actions">
         <Button label="Cancel" size="small" text severity="secondary" @click="emit('cancel-edit')" />
-        <Button label="Save and regenerate" size="small" @click="emit('save-edit', editDraft)" />
+        <Button label="Save and regenerate" size="small" :disabled="!editDraft.trim()" @click="emit('save-edit', editDraft)" />
       </div>
     </div>
     <div

@@ -518,7 +518,10 @@ def exception_payload(exc: BaseException | None) -> dict[str, Any]:
     body = getattr(exc, "body", None)
     if body is None and response is not None:
         body = getattr(response, "text", None)
-    request = getattr(exc, "request", None)
+    try:
+        request = getattr(exc, "request", None)
+    except RuntimeError:  # httpx raises this when no request was attached
+        request = None
     url = getattr(request, "url", None) if request is not None else None
     if isinstance(body, str):
         try:

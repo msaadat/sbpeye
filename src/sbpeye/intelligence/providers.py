@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import requests
 
 from ..env import resolve_env_value
@@ -286,9 +287,14 @@ def is_transient_error(exc: Exception) -> bool:
     status = _status_code(exc)
     if status is not None:
         return status == 408 or status >= 500
-    # `requests` errors are the native Ollama client's; the SDK wraps its own.
+    # The SDK wraps errors up to the first byte; one that cuts a stream short is httpx's own.
+    # `requests` is the native Ollama client's.
     return exc.__class__.__name__ in {"APIConnectionError", "APITimeoutError"} or isinstance(
-        exc, (requests.Timeout, requests.ConnectionError)
+        exc,
+        (
+            TimeoutError, httpx.TransportError, requests.Timeout, requests.ConnectionError,
+            requests.exceptions.ChunkedEncodingError,
+        ),
     )
 
 
@@ -337,14 +343,13 @@ class OllamaCloudClient:
 
     def _request(self, method: str, path: str, **kwargs: Any) -> requests.Response:
         last_exc: Exception | None = None
-        timeout = kwargs.pop("timeout", None) or self.timeout
         for attempt in range(self.max_retries + 1):
             try:
                 response = requests.request(
                     method,
                     f"{self.base_url}{path}",
                     headers=self._headers(),
-                    timeout=timeout,
+                    timeout=self.timeout,
                     **kwargs,
                 )
                 response.raise_for_status()
@@ -452,9 +457,7 @@ class OllamaCloudClient:
 
     def _chat_completion_create(self, **kwargs: Any) -> Any:
         payload = self._chat_payload(**kwargs)
-        response = self._request(
-            "POST", "/chat", json=payload, stream=payload["stream"], timeout=kwargs.get("timeout")
-        )
+        response = self._request("POST", "/chat", json=payload, stream=payload["stream"])
         if payload["stream"]:
             return self._stream_chat(response)
         body = response.json()

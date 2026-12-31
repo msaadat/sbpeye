@@ -229,13 +229,13 @@ def test_provider_gateway_records_exact_kwargs_and_returns_original(tmp_path, mo
 
 def test_structured_fallback_stays_in_one_logical_trace(tmp_path, monkeypatch):
     factory = _debug_database(tmp_path, monkeypatch)
-    response = SimpleNamespace(
+    response = [SimpleNamespace(
         id="req_ok", model="fake-model", usage=None,
         choices=[SimpleNamespace(
             finish_reason="stop",
-            message=SimpleNamespace(content='{"items": []}', role="assistant", tool_calls=[]),
+            delta=SimpleNamespace(content='{"items": []}', role="assistant", tool_calls=[]),
         )],
-    )
+    )]
     calls = 0
 
     def create(**kwargs):

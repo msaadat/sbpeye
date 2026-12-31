@@ -97,9 +97,12 @@ _PROVIDER_CONTEXT_WINDOW: dict[str, int] = {
     "custom": 8_192,
 }
 _DEFAULT_CONTEXT_WINDOW = 8_192
-# Per request, for generation; chat keeps the client's own shorter limit, since someone is
-# waiting. Extraction calls that succeeded took up to 100 s against a limit of 120.
-_GENERATION_TIMEOUT_SECONDS = 180.0
+# Generation is streamed, so the client's timeout measures silence and not length: a healthy
+# checklist call writes 9,000 tokens, which took 103 s on a good day and over 180 on a busy
+# one. This is only the stop for an answer that never ends.
+_GENERATION_CEILING_SECONDS = 900.0
+# Providers known to accept `stream_options`; others may reject the request over it.
+_STREAMED_USAGE_PROVIDERS = {"openai", "google", "openrouter", "groq", "lmstudio"}
 # Fraction of the context window reserved for prompt input; the remainder covers
 # the system prompt and the JSON response.
 _CONTEXT_INPUT_FRACTION = 0.6
@@ -626,6 +629,18 @@ class AIClient(GenerationMixin, CorpusTools):
         close_implicit_trace(handle, owns_trace, context_token)
         return response
 
+    @staticmethod
+    def _read_stream(stream: Any) -> str:
+        """The whole text of a streamed completion."""
+        deadline = time.monotonic() + _GENERATION_CEILING_SECONDS
+        parts: list[str] = []
+        for chunk in stream:
+            for choice in getattr(chunk, "choices", None) or []:
+                parts.append(getattr(getattr(choice, "delta", None), "content", None) or "")
+            if time.monotonic() > deadline:
+                raise TimeoutError("The AI provider's answer did not end in time.")
+        return "".join(parts)
+
     def _complete(
         self,
         system_prompt: str,
@@ -661,10 +676,11 @@ class AIClient(GenerationMixin, CorpusTools):
                 mode=mode,
             )
             try:
-                response = self._create_traced_completion(
-                    stage="completion", structured_mode=mode,
-                    timeout=_GENERATION_TIMEOUT_SECONDS, **kwargs
-                )
+                if self.config.provider in _STREAMED_USAGE_PROVIDERS:
+                    kwargs["stream_options"] = {"include_usage": True}
+                content = self._read_stream(self._create_traced_completion(
+                    stage="completion", structured_mode=mode, stream=True, **kwargs
+                ))
             except Exception as exc:
                 if json_schema and mode != "text" and _is_response_format_error(exc):
                     # Provider rejected this structured-output tier; drop down and
@@ -681,8 +697,7 @@ class AIClient(GenerationMixin, CorpusTools):
                     continue
                 raise
 
-            content = _first_choice_content(response)
-            if content is not None:
+            if content:
                 return content
 
             # Retry the *same* tier rather than downgrading. The tier cache is a

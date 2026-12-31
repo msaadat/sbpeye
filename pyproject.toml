@@ -17,9 +17,9 @@ dependencies = [
     "openai>=2.38.0",
     "openpyxl>=3.1.5",
     "pandas>=3.0.3",
-    "pdfplumber>=0.11.9",
-    # PDF headings, lists and tables for checklists. AGPL-3.0 or commercial: see
+    # All PDF reading: text, tables, previews, and headings for checklists. AGPL-3.0 or commercial: see
     # docs/DEPLOYMENT_PLAN.md 3.11.
+    "pymupdf>=2.2,<3",
     "pymupdf4llm>=2.2,<3",
     "python-dotenv>=1.0.0",
     "python-multipart>=0.0.29",

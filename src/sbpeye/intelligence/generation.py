@@ -15,9 +15,9 @@ from .providers import (
     is_transient_error,
 )
 
-# Source text per extraction call, however large the model's window. The answer grows with
-# the input: on a reasoning model 5,000 tokens took up to 100 s and 20,000 never finished
-# in 120. A circular letter is well under this, so it still travels whole.
+# Source text per extraction call, however large the model's window. The answer is longer
+# than the input (6,700 tokens in, 9,000 out), so a larger batch runs into the model's own
+# output limit and loses more when it fails. A circular letter still travels whole.
 _MAX_EXTRACTION_INPUT_TOKENS = 6_000
 
 TAG_TAXONOMY = [

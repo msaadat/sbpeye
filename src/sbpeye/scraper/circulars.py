@@ -15,6 +15,7 @@ from ..models import Attachment, Circular, CircularRelationship, SemanticIndexSo
 from ..database import PROJECT_ROOT, collection, embedding_backend
 from ..env import CIRCULAR_FILES_DIR, HTML_CACHE_DIR
 from ..checklist import PAGE_MARKER_RE, prepare_index_chunks, prepare_reference_chunks
+from ..pdf import open_pdf, page_text
 from ..search import index_circular_fts
 from .clean_html import extract_automation_path, extract_sbp_text
 from ..link_routing import normalize_reference, normalize_sbp_url
@@ -372,20 +373,8 @@ def _clean_pdf_pages(raw_pages: list[str]) -> list[str]:
 def extract_pdf_text(pdf_path: Path) -> tuple[str, str, str | None]:
     """Extract page-aware PDF text and classify image-only documents."""
     try:
-        import pdfplumber
-
-        raw_pages: list[str] = []
-        with pdfplumber.open(str(pdf_path)) as pdf:
-            for page in pdf.pages:
-                try:
-                    raw_pages.append(page.extract_text() or "")
-                finally:
-                    # pdfplumber caches every parsed object of a page on the Page, and
-                    # `pdf.pages` holds each Page for the life of this block — so without
-                    # this the whole document's char objects stay resident. A 130-page,
-                    # 11.8 MB circular attachment cost +245 MB of RSS that way, against
-                    # +8 MB with the page released, for identical extracted text.
-                    page.close()
+        with open_pdf(pdf_path) as pdf:
+            raw_pages = [page_text(page) for page in pdf]
 
         cleaned_pages = _clean_pdf_pages(raw_pages)
         pages_text = [
@@ -401,7 +390,7 @@ def extract_pdf_text(pdf_path: Path) -> tuple[str, str, str | None]:
         status = "scanned" if average_chars < 50 else "extracted"
         return full_text, status, None
     except Exception as exc:
-        logging.warning("pdfplumber failed on %s: %s", pdf_path, exc)
+        logging.warning("Could not read the text of %s: %s", pdf_path, exc)
         return "", "error", str(exc)
 
 

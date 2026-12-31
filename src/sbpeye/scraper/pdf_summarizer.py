@@ -1,10 +1,11 @@
+from datetime import datetime, timedelta
+from itertools import islice
+
 import requests
-import pdfplumber
-from io import BytesIO
-from datetime import datetime
 from sqlalchemy.orm import Session
 from markdown_it import MarkdownIt
 from ..models import EcoDataCache
+from ..pdf import open_pdf, page_tables, page_text
 
 md = MarkdownIt().enable("table")
 
@@ -24,6 +25,11 @@ SUMMARY_KINDS = {
     "gdp_table": "gdp",
     "qgdp": "qgdp",
 }
+
+
+_SUMMARY_PAGES = 3
+# SBP replaces these files in place, some of them daily.
+_CACHE_LIFETIME = timedelta(days=1)
 
 
 def _summary_kind(url: str) -> str:
@@ -76,93 +82,40 @@ def _table_to_markdown(table: list[list]) -> str:
     return "\n".join(md_lines)
 
 def _generic_summarize(url: str) -> str:
-    pdf_bytes = _download_pdf(url)
-    pdf = pdfplumber.open(BytesIO(pdf_bytes))
-
     sections = []
-    max_pages = min(3, len(pdf.pages))
-
-    for i in range(max_pages):
-        page = pdf.pages[i]
-        text = page.extract_text() or ""
-
-        tables = page.extract_tables()
-
-        if tables:
-            for j, table in enumerate(tables):
-                md_table = _table_to_markdown(table)
-                if md_table:
-                    sections.append(f"### Page {i + 1} - Table {j + 1}\n\n{md_table}")
-        elif text.strip():
-            lines = text.strip().split("\n")[:20]
-            sections.append(f"### Page {i + 1}\n\n" + "\n".join(lines))
-
-    pdf.close()
+    with open_pdf(_download_pdf(url)) as pdf:
+        for number, page in enumerate(islice(pdf, _SUMMARY_PAGES), start=1):
+            tables = page_tables(page)
+            if tables:
+                for index, table in enumerate(tables, start=1):
+                    md_table = _table_to_markdown(table)
+                    if md_table:
+                        sections.append(f"### Page {number} - Table {index}\n\n{md_table}")
+            elif text := page_text(page).strip():
+                sections.append(f"### Page {number}\n\n" + "\n".join(text.split("\n")[:20]))
 
     if not sections:
         return "No extractable content found in this PDF."
-
     return "\n\n".join(sections)
 
-def _parse_gdp(url: str) -> str:
-    pdf_bytes = _download_pdf(url)
-    pdf = pdfplumber.open(BytesIO(pdf_bytes))
 
+def _titled_tables(url: str) -> str:
+    """Each page's first line as a heading, then its tables. For the GDP releases."""
     sections = []
+    with open_pdf(_download_pdf(url)) as pdf:
+        for page in islice(pdf, _SUMMARY_PAGES):
+            if text := page_text(page).strip():
+                sections.append(f"### {text.splitlines()[0]}\n")
+            for table in page_tables(page):
+                if md_table := _table_to_markdown(table):
+                    sections += [md_table, ""]
 
-    for i, page in enumerate(pdf.pages[:3]):
-        text = page.extract_text() or ""
-        if text.strip():
-            lines = text.strip().split("\n")
-            title_line = lines[0] if lines else "GDP Data"
-            sections.append(f"### {title_line}\n")
+    return "\n".join(sections) if sections else _generic_summarize(url)
 
-        tables = page.extract_tables()
-        for table in tables:
-            if table and len(table) > 1:
-                md_table = _table_to_markdown(table)
-                if md_table:
-                    sections.append(md_table)
-                    sections.append("")
-
-    pdf.close()
-
-    if not sections:
-        return _generic_summarize(url)
-
-    return "\n".join(sections)
-
-def _parse_qgdp(url: str) -> str:
-    pdf_bytes = _download_pdf(url)
-    pdf = pdfplumber.open(BytesIO(pdf_bytes))
-
-    sections = []
-
-    for i, page in enumerate(pdf.pages[:3]):
-        text = page.extract_text() or ""
-        if text.strip():
-            lines = text.strip().split("\n")
-            title_line = lines[0] if lines else "Quarterly GDP Data"
-            sections.append(f"### {title_line}\n")
-
-        tables = page.extract_tables()
-        for table in tables:
-            if table and len(table) > 1:
-                md_table = _table_to_markdown(table)
-                if md_table:
-                    sections.append(md_table)
-                    sections.append("")
-
-    pdf.close()
-
-    if not sections:
-        return _generic_summarize(url)
-
-    return "\n".join(sections)
 
 SPECIALIZED_PARSERS = {
-    "gdp": _parse_gdp,
-    "qgdp": _parse_qgdp,
+    "gdp": _titled_tables,
+    "qgdp": _titled_tables,
 }
 
 def summarize_pdf(url: str, db: Session) -> str:
@@ -170,22 +123,23 @@ def summarize_pdf(url: str, db: Session) -> str:
         return "This document is not configured for summarization."
 
     cached = db.query(EcoDataCache).filter(EcoDataCache.url == url).first()
-    if cached:
+    if cached and datetime.now() - cached.created_at < _CACHE_LIFETIME:
         return md.render(cached.summary_markdown)
 
     parser_type = _summary_kind(url)
 
-    if parser_type in SPECIALIZED_PARSERS:
-        summary = SPECIALIZED_PARSERS[parser_type](url)
-    else:
-        summary = _generic_summarize(url)
+    try:
+        summary = SPECIALIZED_PARSERS.get(parser_type, _generic_summarize)(url)
+    except Exception:
+        if cached:
+            return md.render(cached.summary_markdown)  # SBP is down; last known is better
+        raise
 
-    cache_entry = EcoDataCache(
-        url=url,
-        summary_markdown=summary,
-        created_at=datetime.now()
-    )
-    db.add(cache_entry)
+    if cached is None:
+        cached = EcoDataCache(url=url)
+        db.add(cached)
+    cached.summary_markdown = summary
+    cached.created_at = datetime.now()
     db.commit()
 
     return md.render(summary)

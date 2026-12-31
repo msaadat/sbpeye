@@ -11,8 +11,8 @@ SBPEye is an independent indexer and search engine for State Bank of Pakistan (S
 - **Database**: SQLite via SQLAlchemy ORM (file `sbpeye.db` at project root); also hosts the `circulars_fts` FTS5 virtual table used for keyword search
 - **Vector DB**: ChromaDB (persistent, at `chroma_db/`)
 - **Search**: Hybrid engine combining a persistent, incrementally-updated SQLite FTS5 keyword index with ChromaDB vector similarity, fused via Reciprocal Rank Fusion (RRF) with title/department match bonuses
-- **Scraping**: BeautifulSoup4, requests, pdfplumber (PDF text for search)
-- **Checklist parsing**: PyMuPDF4LLM (headings, clause numbers, tables; AGPL-3.0 or commercial, no OCR)
+- **Scraping**: BeautifulSoup4, requests
+- **PDFs**: PyMuPDF for text, tables and previews, always through `pdf.open_pdf`, which holds the lock it needs; PyMuPDF4LLM for checklist headings and clause numbers. AGPL-3.0 or commercial; no OCR
 - **AI Engine**: Flexible OpenAI-compatible client supporting LM Studio (local), OpenAI API, and Google Gemini. Configured via Settings page or environment variables.
 - **CLI**: Click-based command-line interface for syncing, tagging, summarization, etc.
 - **Entry point**: `run.py` - runs `uvicorn sbpeye.main:app` on host `0.0.0.0:8000` with reload enabled
@@ -47,6 +47,7 @@ SBPEye/
 │   ├── search.py                   # Hybrid search engine (SQLite FTS5 + ChromaDB + RRF)
 │   ├── ai.py                       # AI client module (LM Studio, OpenAI, Google Gemini); CorpusTools base class
 │   ├── checklist.py                # Checklist corpus, citable reference units, batching, parse cache
+│   ├── pdf.py                      # Opening PDFs: the one place PyMuPDF is opened, and its lock
 │   ├── document_structure.py       # Headings, clause numbers and tables from a PDF or plain text
 │   ├── corpus_tools.py             # Provider-free corpus reads for MCP: CorpusSession, analysis, relationships, files
 │   ├── mcp_server.py               # MCP server mounted at /mcp (read-only tools, audit, rate limits)
@@ -406,9 +407,9 @@ cd frontend && npm run typecheck  # TypeScript type checking
   pages are not read; they are reported as a `scanned_pages` coverage gap. Pinned by
   `tests/test_document_structure.py`
 - Checklist and value extraction run a document in batches of at most `_MAX_EXTRACTION_INPUT_TOKENS`
-  (6,000), whatever the model's window, because the answer grows with the input and larger calls did
-  not finish. Generation calls get `_GENERATION_TIMEOUT_SECONDS` (180); chat keeps 120. A batch that
-  stalls is run again in halves after the rest (`_run_batches`); for a checklist, what still fails
+  (6,000), whatever the model's window, because the answer is longer than the input. Generation
+  calls are streamed, so the 120 s client timeout measures silence rather than length: a healthy call
+  can write for minutes. A batch that stalls is run again in halves after the rest (`_run_batches`); for a checklist, what still fails
   becomes a coverage gap and the finished parts are kept, while values fail as a whole, having
   nowhere to record a gap. If the first two calls both stall, the provider is taken to be down
 - No request sends `temperature`: reasoning models reject it, and one rejected call failed the run

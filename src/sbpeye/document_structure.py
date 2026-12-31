@@ -13,10 +13,11 @@ from __future__ import annotations
 
 import html
 import re
-import threading
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from .pdf import open_pdf
 
 PAGE_MARKER_RE = re.compile(r"(?m)^\[\[SBPEYE_PAGE:(\d+)\]\]\s*$")
 
@@ -26,8 +27,6 @@ INDENT_TOLERANCE = 12.0
 _TEXT_INDENT = 8.0
 _MIN_PAGE_CHARACTERS = 20
 _TITLE_LEVEL = 9
-# PyMuPDF is not thread-safe, and checklist jobs and requests share this process.
-_PDF_LOCK = threading.Lock()
 
 _ROMAN = r"(?=[ivxl])(?:xl|l?x{0,3})(?:ix|iv|v?i{0,3})"
 _MARKER_RE = re.compile(
@@ -256,10 +255,9 @@ def _missed_blocks(page, markdown: str) -> list[tuple[float, float, str]]:
 
 def pdf_elements(path: Path) -> list[Element]:
     """Regions of a PDF with a text layer. Image-only pages contribute nothing."""
-    import pymupdf
     import pymupdf4llm
 
-    with _PDF_LOCK, pymupdf.open(str(path)) as pdf:
+    with open_pdf(path) as pdf:
         pages = pymupdf4llm.to_markdown(
             pdf, page_chunks=True, use_ocr=False, show_progress=False
         )
@@ -328,10 +326,8 @@ def pdf_elements(path: Path) -> list[Element]:
 
 def unreadable_pages(path: Path) -> list[int]:
     """Pages that show something but hold no text: scans, mostly."""
-    import pymupdf
-
     unreadable = []
-    with _PDF_LOCK, pymupdf.open(str(path)) as pdf:
+    with open_pdf(path) as pdf:
         for number, page in enumerate(pdf, start=1):
             characters = len(re.findall(r"\w", page.get_text()))
             # A divider page is a word and a border; a scan is a picture, or outlines alone.

@@ -595,7 +595,8 @@ class _FakeBadRequest(Exception):
 
 
 def _fake_response(content):
-    return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=content))])
+    """One completion, as the stream of chunks generation reads."""
+    return [SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content=content))])]
 
 
 def _install_fake_client(client, create):
@@ -655,7 +656,7 @@ def test_complete_retries_an_empty_provider_response_without_downgrading():
     def create(**kwargs):
         calls.append((kwargs.get("response_format") or {}).get("type"))
         if len(calls) == 1:
-            return SimpleNamespace(choices=None)
+            return [SimpleNamespace(choices=None)]
         return _fake_response('{"items": []}')
 
     _install_fake_client(client, create)
@@ -673,7 +674,7 @@ def test_complete_raises_a_named_error_when_the_provider_never_answers():
 
     def create(**kwargs):
         calls.append(kwargs)
-        return SimpleNamespace(choices=[])
+        return [SimpleNamespace(choices=[])]
 
     _install_fake_client(client, create)
     with pytest.raises(ProviderResponseError) as excinfo:
@@ -688,9 +689,9 @@ def test_complete_treats_a_reasoning_only_response_as_no_answer():
     client = AIClient(AIConfig())
 
     def create(**kwargs):
-        return SimpleNamespace(choices=[SimpleNamespace(
-            message=SimpleNamespace(content=None, reasoning="I should answer with JSON.")
-        )])
+        return [SimpleNamespace(choices=[SimpleNamespace(
+            delta=SimpleNamespace(content=None, reasoning="I should answer with JSON.")
+        )])]
 
     _install_fake_client(client, create)
     with pytest.raises(ProviderResponseError):
@@ -1121,34 +1122,61 @@ def test_which_failures_are_worth_another_try(status, transient):
     assert is_transient_error(error) is transient
 
 
-def test_requests_carry_a_generation_limit_and_no_temperature():
-    client = AIClient(AIConfig())
-    sent = []
+def _streaming(*texts, error=None):
+    """A provider client that streams each call's text in two pieces, then maybe fails."""
+    sent, answers = [], list(texts)
 
     def create(**kwargs):
         sent.append(kwargs)
-        return SimpleNamespace(choices=[SimpleNamespace(
-            finish_reason="stop", message=SimpleNamespace(content="Summary.", tool_calls=None),
-        )])
+        text = answers.pop(0) if answers else ""
 
-    client._client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+        def chunks():
+            for piece in (text[:4], text[4:]):
+                yield SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content=piece))])
+            if error:
+                raise error
+            yield SimpleNamespace(choices=[], usage=SimpleNamespace(total_tokens=9))
+
+        return chunks()
+
+    return SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create))), sent
+
+
+def test_generation_is_streamed_and_sends_no_temperature():
+    client = AIClient(AIConfig(provider="openai"))
+    client._client, sent = _streaming("Summary of it.")
+    assert client._complete("system", "user") == "Summary of it."
+    assert sent[0]["stream"] is True
+    assert sent[0]["stream_options"] == {"include_usage": True}
+    assert "temperature" not in sent[0] and "timeout" not in sent[0]
+
+
+def test_an_unknown_provider_is_not_sent_stream_options():
+    client = AIClient(AIConfig(provider="custom"))
+    client._client, sent = _streaming("Summary.")
     client._complete("system", "user")
-    assert sent[0]["timeout"] == 180.0
-    assert "temperature" not in sent[0]
+    assert "stream_options" not in sent[0]
 
 
-def test_the_native_ollama_client_honours_a_per_request_limit(monkeypatch):
-    from sbpeye.intelligence.providers import OllamaCloudClient
+def test_a_stream_cut_short_is_a_failure_and_not_a_short_answer():
+    import httpx
 
-    seen = []
+    from sbpeye.intelligence.providers import is_transient_error
 
-    def request(method, url, **kwargs):
-        seen.append(kwargs)
-        return SimpleNamespace(raise_for_status=lambda: None, json=lambda: {"message": {"content": "ok"}, "done": True})
+    client = AIClient(AIConfig())
+    client._client, _ = _streaming("Half an ans", error=httpx.ReadTimeout("silent"))
+    with pytest.raises(httpx.ReadTimeout) as failure:
+        client._complete("system", "user")
+    assert is_transient_error(failure.value)
 
-    monkeypatch.setattr("sbpeye.intelligence.providers.requests.request", request)
-    client = OllamaCloudClient("http://ollama.test/api", "key")
-    client.chat.completions.create(model="m", messages=[], timeout=180.0)
-    client.chat.completions.create(model="m", messages=[])
-    assert [call["timeout"] for call in seen] == [180.0, 120.0]
-    assert "options" not in seen[0]["json"]
+
+def test_an_answer_that_never_ends_is_stopped(monkeypatch):
+    from sbpeye import ai
+    from sbpeye.intelligence.providers import is_transient_error
+
+    monkeypatch.setattr(ai, "_GENERATION_CEILING_SECONDS", -1.0)
+    client = AIClient(AIConfig())
+    client._client, _ = _streaming("     ")
+    with pytest.raises(TimeoutError) as failure:
+        client._complete("system", "user")
+    assert is_transient_error(failure.value)

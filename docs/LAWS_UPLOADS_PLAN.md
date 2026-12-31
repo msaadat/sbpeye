@@ -70,7 +70,7 @@ listing row already has.
 
 ### 1.4 Extraction
 
-`scraper.circulars.extract_document_text()` handles `pdf` (pdfplumber, with the `scanned`
+`scraper.circulars.extract_document_text()` handles `pdf` (PyMuPDF, with the `scanned`
 status) and `xlsx`. HTML laws are a separate path (`sync_html_version`, scoped to SBP's
 `div.border-box`), which does not apply to arbitrary uploaded HTML. Nine of SBP's own law
 PDFs are scanned with no text layer; uploads from other sources may be too.

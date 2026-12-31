@@ -21,7 +21,7 @@ It scrapes SBP pages, stores circulars and economic datasets, and provides a mod
 - PrimeVue Aura (SBP green/gold accents, light/dark support)
 - SQLite via SQLAlchemy
 - ChromaDB for embeddings
-- BeautifulSoup4, requests, pdfplumber for scraping
+- BeautifulSoup4, requests for scraping; PyMuPDF for PDFs
 - Click for CLI
 
 ## Getting Started

@@ -208,7 +208,7 @@ def test_parse_ecodata_index():
 # The daily report: one two-column table, one row, SBP's "20-AUG-26" date style.
 DAILY_REPO_TABLES = [[["As on (Date)", "Repo Rate (%)"], ["20-AUG-26", "11.68"]]]
 
-# The archive: pdfplumber returns each of the three side-by-side date/rate pairs as its
+# The archive: the table finder can return each of the three side-by-side date/rate pairs as its
 # own table, and the date column's format drifts year by year.
 ARCHIVE_REPO_TABLES = [
     [["As on (Date)", "Rate (%)"], ["25-May, 2015", "6.58"], ["9-October, 2015", "6.18"]],

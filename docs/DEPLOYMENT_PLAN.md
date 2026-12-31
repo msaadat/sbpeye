@@ -524,7 +524,8 @@ per deploy.
 **3.11 Checklists use PyMuPDF4LLM, not `docling`.** Docling was the sole path to torch, CUDA,
 triton, transformers and opencv — 19.3 GB of image — so the image was built without it and could
 not generate checklists or extract regulatory values. PyMuPDF4LLM is an ordinary dependency of
-about 120 MB, so the image now does both. Two consequences:
+about 120 MB, so the image now does both. PyMuPDF has since replaced `pdfplumber` for search text,
+economic data tables and previews too, so nothing reads PDFs without it. Two consequences:
 
 - **Licence.** PyMuPDF is AGPL-3.0 or commercial. This repository is public but carries no
   licence of its own; settle that before relying on the AGPL option for a hosted service.

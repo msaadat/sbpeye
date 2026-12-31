@@ -152,9 +152,8 @@ def document_content(attachment_id: str, db: Session = Depends(get_db)):
 @router.get("/api/pdf_preview")
 def pdf_preview(url: str):
     import base64
-    import io
 
-    import pdfplumber
+    from ..pdf import open_pdf, page_text
 
     if not is_allowed_sbp_url(url):
         return {"error": "Only SBP PDFs are supported."}
@@ -163,16 +162,14 @@ def pdf_preview(url: str):
         resp = requests.get(url, headers=HEADERS, timeout=20)
         resp.raise_for_status()
 
-        with pdfplumber.open(io.BytesIO(resp.content)) as pdf:
-            page_count = len(pdf.pages)
+        with open_pdf(resp.content) as pdf:
+            page_count = len(pdf)
             if page_count == 1:
-                text = pdf.pages[0].extract_text() or ""
+                text = page_text(pdf[0])
                 return {"type": "text", "content": text.strip(), "pages": page_count}
 
-            image = pdf.pages[0].to_image(resolution=150)
-            buf = io.BytesIO()
-            image.original.save(buf, format="PNG")
-            b64 = base64.b64encode(buf.getvalue()).decode()
+            image = pdf[0].get_pixmap(dpi=150).tobytes("png")
+            b64 = base64.b64encode(image).decode()
             return {"type": "image", "content": b64, "pages": page_count}
     except Exception as e:
         return {"error": str(e)}

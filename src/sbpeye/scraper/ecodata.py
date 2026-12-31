@@ -3,21 +3,20 @@
 The July-2026 redesign moved every economic-data document out of `/ecodata/*.pdf`
 into the shared flat asset store under `/assets/document/`. The old
 `/ecodata/overnightsreporates2.pdf` still answers HTTP 200, but with the generic
-site page as `text/html` — no `%PDF` marker anywhere in the body — so pdfplumber
-fails with "No /Root object!". The URLs below are the ones `/economic-data`
+site page as `text/html` — no `%PDF` marker anywhere in the body — so there is
+no PDF to open. The URLs below are the ones `/economic-data`
 itself links to for the "Overnight Repo Rates" row (see `ecodata_index.py`).
 """
 
 import logging
 import re
 from datetime import datetime
-from io import BytesIO
 
-import pdfplumber
 import requests
 from sqlalchemy.orm import Session
 
 from ..models import EcoDataSeries
+from ..pdf import open_pdf, page_tables
 from .circulars import HEADERS
 
 logger = logging.getLogger(__name__)
@@ -73,7 +72,7 @@ def _parse_rate(text: str | None) -> float | None:
 
 
 def extract_repo_rates(tables: list[list[list]]) -> list[tuple[datetime, float]]:
-    """Pull (date, rate) pairs out of pdfplumber tables.
+    """Pull (date, rate) pairs out of a PDF's tables.
 
     Walks each row left to right and pairs any cell that reads as a date with the
     next cell that reads as a rate, so the daily report's single two-column table
@@ -97,8 +96,8 @@ def extract_repo_rates(tables: list[list[list]]) -> list[tuple[datetime, float]]
 
 
 def parse_repo_rate_pdf(content: bytes) -> list[tuple[datetime, float]]:
-    with pdfplumber.open(BytesIO(content)) as pdf:
-        tables = [table for page in pdf.pages for table in page.extract_tables()]
+    with open_pdf(content) as pdf:
+        tables = [table for page in pdf for table in page_tables(page)]
     return extract_repo_rates(tables)
 
 

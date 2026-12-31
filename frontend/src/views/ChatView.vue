@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { displayTitle } from '@/lib/displayTitle'
 import { formatDate, formatTime } from '@/lib/formatDate'
-import { computed, defineAsyncComponent, nextTick, onActivated, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, markRaw, nextTick, onActivated, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useConfirm } from 'primevue/useconfirm'
 import { useToast } from 'primevue/usetoast'
@@ -54,7 +54,6 @@ const sessionFilter = ref('')
 const sessionsLoading = ref(false)
 const sessionLoading = ref(false)
 const searchLoading = ref(false)
-const sending = ref(false)
 const editingMessageId = ref<string | null>(null)
 const renamingSessionId = ref<string | null>(null)
 const renameDraft = ref('')
@@ -68,24 +67,42 @@ const attachmentDialogVisible = ref(false)
 const selectedAttachment = ref<ResolvedDocument | null>(null)
 const { cacheCircularCitation, preloadCircularCitations, messageToPlainText, normalizeCitationTokens, renderMarkdown } = useChatMarkdown()
 
-// Live progress for the turn in flight.
-const activityLabel = ref('')
-const turnSteps = ref<TurnStep[]>([])
-const turnStepsSessionId = ref<string | null>(null)
-const elapsedSeconds = ref(0)
+/** One answer being written. It belongs to the conversation that asked, not to the one on
+    screen: the reader can open another chat or start a new one while it runs, so nothing
+    a stream delivers may go through `messages` or `currentSessionId`. */
+interface Turn {
+  /** Null for a new chat until the server names it. */
+  sessionId: string | null
+  /** The conversation as asked, for putting it back on screen. */
+  messages: LocalMessage[]
+  circulars: CircularSummary[]
+  answer: LocalMessage
+  steps: TurnStep[]
+  activity: string
+  startedAt: number
+  running: boolean
+  /** Its conversation was deleted, so there is nothing to reconcile. */
+  discarded: boolean
+  controller: AbortController
+  // A fast model emits tokens faster than the screen refreshes. Appending each one
+  // straight into the message meant a render, and a markdown parse, per token. They are
+  // buffered here and applied once per animation frame instead.
+  buffer: string
+  frame: number
+}
+
+const runningTurns = shallowRef<Turn[]>([])
+// The turn of the conversation on screen: the one running there, or the one that just
+// finished, whose steps stay under its answer until the saved message carries its own.
+const shownTurn = shallowRef<Turn | null>(null)
+const sending = computed(() => Boolean(shownTurn.value?.running))
+const now = ref(Date.now())
 let elapsedTimer: number | undefined
 
 let searchTimer: number | undefined
 let contextSearchController: AbortController | null = null
 let sessionLoadEpoch = 0
-let streamController: AbortController | null = null
-// A fast model emits tokens faster than the screen refreshes. Appending each one
-// straight into `messages` meant a render — and a markdown parse per bubble, and a
-// deep watch over the whole thread — per token. Tokens are buffered here and applied
-// once per animation frame instead.
-let streamingMessageId: string | null = null
-let streamBuffer = ''
-let streamFrame = 0
+let loadingSessionId: string | null = null
 const hasContext = computed(() => selectedCirculars.value.length > 0)
 const activeSession = computed(() => sessions.value.find((session) => session.id === currentSessionId.value) || null)
 const activeSessionIsWorkspace = computed(() => activeSession.value?.session_type === 'workspace')
@@ -99,7 +116,7 @@ const contextModeHint = computed(() =>
     : 'Answers search every circular and the laws & regulations. Attach documents to narrow the scope.',
 )
 const elapsedLabel = computed(() => {
-  const total = elapsedSeconds.value
+  const total = Math.max(0, Math.floor((now.value - (shownTurn.value?.startedAt ?? now.value)) / 1000))
   if (total < 60) return `${total}s`
   return `${Math.floor(total / 60)}m ${String(total % 60).padStart(2, '0')}s`
 })
@@ -260,33 +277,64 @@ function keepPinnedToBottom() {
   })
 }
 
-function flushStreamTokens() {
-  streamFrame = 0
-  if (!streamBuffer) return
-  const buffered = streamBuffer
-  streamBuffer = ''
+function flushStreamTokens(turn: Turn) {
+  turn.frame = 0
+  if (!turn.buffer) return
   // Mutated in place rather than rebuilt: replacing the array allocated a fresh object
   // for every message in the thread on every token, and the bubbles that did not change
   // have no business being touched.
-  const message = messages.value.find((item) => item.id === streamingMessageId)
-  if (!message) return
-  message.content += buffered
-  keepPinnedToBottom()
+  turn.answer.content += turn.buffer
+  turn.buffer = ''
+  if (shownTurn.value === turn) keepPinnedToBottom()
 }
 
-function queueStreamTokens(content: string) {
-  streamBuffer += content
-  if (!streamFrame) streamFrame = window.requestAnimationFrame(flushStreamTokens)
+function queueStreamTokens(turn: Turn, content: string) {
+  turn.buffer += content
+  if (!turn.frame) turn.frame = window.requestAnimationFrame(() => flushStreamTokens(turn))
 }
 
-/** Apply whatever is buffered now, so the turn does not end mid-frame. */
-function endStreaming() {
-  if (streamFrame) {
-    window.cancelAnimationFrame(streamFrame)
-    streamFrame = 0
-  }
-  flushStreamTokens()
-  streamingMessageId = null
+/** Take a turn off the running list, applying whatever is buffered so it does not end
+    mid-frame. */
+function endTurn(turn: Turn) {
+  if (turn.frame) window.cancelAnimationFrame(turn.frame)
+  flushStreamTokens(turn)
+  turn.running = false
+  runningTurns.value = runningTurns.value.filter((item) => item !== turn)
+}
+
+function runningTurnFor(sessionId: string): Turn | undefined {
+  return runningTurns.value.find((turn) => turn.sessionId === sessionId)
+}
+
+/** Take the shown turn off screen. If it is still running, it keeps what it needs to be
+    shown again. */
+function leaveTurn() {
+  if (shownTurn.value?.running) shownTurn.value.circulars = selectedCirculars.value
+  shownTurn.value = null
+}
+
+/** Drop a conversation load in flight, so it cannot land on what is shown next. */
+function cancelSessionLoad() {
+  sessionLoadEpoch += 1
+  loadingSessionId = null
+  sessionLoading.value = false
+}
+
+/** Put a conversation that is still being answered back on screen. The server has the
+    question but not the answer in progress, so it comes from the turn itself. */
+async function showTurn(turn: Turn) {
+  cancelSessionLoad()
+  leaveTurn()
+  shownTurn.value = turn
+  currentSessionId.value = turn.sessionId
+  messages.value = turn.messages
+  selectedCirculars.value = turn.circulars
+  errorMessage.value = ''
+  stoppedNotice.value = false
+  editingMessageId.value = null
+  renamingSessionId.value = null
+  clearContextSearch()
+  await scrollToBottom(true)
 }
 
 function focusComposer() {
@@ -312,14 +360,18 @@ async function loadSessions() {
   }
 }
 
-// No `sending` guard here: this is the reconciliation step that runs at the end of
-// a turn, while `sending` is still true. Guarding it left every freshly generated
-// message stuck on its client-side id with `pending` never cleared, which is why
-// finished answers read "Sending" and had no regenerate/delete actions.
+// `silent` is the reconciliation at the end of a turn: it swaps the client-side ids of the
+// conversation already on screen for the saved ones.
 async function loadSession(sessionId: string, options: { silent?: boolean } = {}) {
-  const epoch = ++sessionLoadEpoch
   const silent = Boolean(options.silent)
+  const running = silent ? undefined : runningTurnFor(sessionId)
+  if (running) {
+    if (running !== shownTurn.value) await showTurn(running)
+    return
+  }
+  const epoch = ++sessionLoadEpoch
   if (!silent) {
+    loadingSessionId = sessionId
     sessionLoading.value = true
   }
   errorMessage.value = ''
@@ -328,6 +380,11 @@ async function loadSession(sessionId: string, options: { silent?: boolean } = {}
   try {
     const data = await getChatSession(sessionId)
     if (epoch !== sessionLoadEpoch) return
+    if (!silent) {
+      leaveTurn()
+      stoppedNotice.value = false
+      editingMessageId.value = null
+    }
     currentSessionId.value = data.id
     if (silent && messages.value.length) {
       // Preserve existing DOM keys so reconciliation patches the finished bubble in place
@@ -353,6 +410,7 @@ async function loadSession(sessionId: string, options: { silent?: boolean } = {}
     errorMessage.value = error instanceof Error ? error.message : 'Unable to load chat session.'
   } finally {
     if (!silent && epoch === sessionLoadEpoch) {
+      loadingSessionId = null
       sessionLoading.value = false
     }
   }
@@ -367,21 +425,19 @@ async function loadSession(sessionId: string, options: { silent?: boolean } = {}
 }
 
 function openSession(session: ChatSession) {
-  if (sending.value) return
   railOpen.value = false
-  if (session.id === currentSessionId.value) return
   void router.push(`/chat/${encodeURIComponent(session.id)}`)
 }
 
 function newSession() {
-  if (sending.value) return
+  cancelSessionLoad()
+  leaveTurn()
   currentSessionId.value = null
   messages.value = []
   selectedCirculars.value = []
   composerRef.value?.clear()
   errorMessage.value = ''
   stoppedNotice.value = false
-  turnSteps.value = []
   editingMessageId.value = null
   renamingSessionId.value = null
   railOpen.value = false
@@ -475,6 +531,12 @@ function confirmDeleteSession(session: ChatSession) {
 
 async function removeSession(session: ChatSession) {
   const sessionId = session.id
+  const running = runningTurnFor(sessionId)
+  if (running) {
+    running.discarded = true
+    running.controller.abort()
+    endTurn(running)
+  }
   try {
     await deleteChatSession(sessionId)
     await loadSessions()
@@ -670,49 +732,40 @@ async function awaitPersistedTurn(sessionId: string, expectedAssistants: number)
   }
 }
 
-function startElapsedTimer() {
-  elapsedSeconds.value = 0
+watch(runningTurns, (turns) => {
   window.clearInterval(elapsedTimer)
+  if (!turns.length) return
+  now.value = Date.now()
   elapsedTimer = window.setInterval(() => {
-    elapsedSeconds.value += 1
+    now.value = Date.now()
   }, 1000)
-}
-
-function stopElapsedTimer() {
-  window.clearInterval(elapsedTimer)
-  elapsedTimer = undefined
-}
+})
 
 async function generateMessage(
   textValue: string,
   replaceMessage?: LocalMessage,
 ) {
   const text = textValue.trim()
-  if (!text || sending.value) {
+  if (!text || sending.value || sessionLoading.value) {
     return
   }
 
+  // A reconciliation still in flight from the last turn would replace what follows.
+  cancelSessionLoad()
   errorMessage.value = ''
   stoppedNotice.value = false
-  activityLabel.value = 'Thinking'
-  turnSteps.value = []
-  turnStepsSessionId.value = currentSessionId.value
-  sending.value = true
-  startElapsedTimer()
   editingMessageId.value = null
   const circularIds = replaceMessage?.circular_ids?.length
     && !activeSessionIsWorkspace.value
     ? replaceMessage.circular_ids
     : selectedCirculars.value.map((item) => item.id)
 
-  if (replaceMessage) {
-    const targetIndex = messages.value.findIndex((message) => message.id === replaceMessage.id)
-    messages.value = [
-      ...messages.value.slice(0, targetIndex),
+  const asked: LocalMessage[] = replaceMessage
+    ? [
+      ...messages.value.slice(0, messages.value.findIndex((message) => message.id === replaceMessage.id)),
       { ...replaceMessage, content: text, pending: false },
     ]
-  } else {
-    messages.value = [
+    : [
       ...messages.value,
       {
         id: `local-${Date.now()}`,
@@ -722,40 +775,48 @@ async function generateMessage(
         pending: false,
       },
     ]
-  }
-  await scrollToBottom(true)
+  const turn: Turn = reactive({
+    sessionId: currentSessionId.value,
+    messages: [],
+    circulars: selectedCirculars.value,
+    answer: { id: `assistant-${Date.now()}`, role: 'assistant', content: '', pending: true },
+    steps: [],
+    activity: 'Thinking',
+    startedAt: Date.now(),
+    running: true,
+    discarded: false,
+    controller: markRaw(new AbortController()),
+    buffer: '',
+    frame: 0,
+  })
+  turn.messages = [...asked, turn.answer]
+  messages.value = turn.messages
+  shownTurn.value = turn
+  runningTurns.value = [...runningTurns.value, turn]
+  void scrollToBottom(true)
 
-  const assistantId = `assistant-${Date.now()}`
-  streamingMessageId = assistantId
-  streamBuffer = ''
+  let turnError = ''
+  let stopped = false
   try {
-    messages.value = [
-      ...messages.value,
-      {
-        id: assistantId,
-        role: 'assistant',
-        content: '',
-        pending: true,
-      },
-    ]
-    await scrollToBottom(true)
-
-    streamController = new AbortController()
     await streamChatMessage(
       {
         message: text,
-        session_id: currentSessionId.value,
+        session_id: turn.sessionId,
         circular_ids: circularIds,
         replace_message_id: replaceMessage?.id,
       },
       {
         onSession: (sessionId) => {
-          currentSessionId.value = sessionId
-          turnStepsSessionId.value = sessionId
-          // The turn keeps running after the user leaves; it must not bring them back.
-          if (isHeadingTo('/chat') && route.params.sessionId !== sessionId) {
-            void router.replace(`/chat/${encodeURIComponent(sessionId)}`)
+          turn.sessionId = sessionId
+          if (shownTurn.value === turn) {
+            currentSessionId.value = sessionId
+            // The turn keeps running after the user leaves; it must not bring them back.
+            if (!sessionLoading.value && isHeadingTo('/chat') && route.params.sessionId !== sessionId) {
+              void router.replace(`/chat/${encodeURIComponent(sessionId)}`)
+            }
           }
+          // A new chat joins the list now, or there would be no way back to it.
+          if (!sessions.value.some((session) => session.id === sessionId)) void loadSessions()
         },
         onStatus: (status) => {
           if (status.phase === 'tools' && status.tools?.length) {
@@ -763,78 +824,79 @@ async function generateMessage(
             // not answer text, so it becomes a step rather than being spliced into
             // the reply (which is how answers used to acquire "…and reportingLet me
             // fetch the specific circular" run-ons).
-            turnSteps.value = [...turnSteps.value, { tools: status.tools, note: status.note || '' }]
-            activityLabel.value = status.tools.join(' · ')
+            turn.steps.push({ tools: status.tools, note: status.note || '' })
+            turn.activity = status.tools.join(' · ')
             // The narration that has already been streamed is discarded with it.
-            streamBuffer = ''
-            const drafted = messages.value.find((message) => message.id === assistantId)
-            if (drafted) drafted.content = ''
+            turn.buffer = ''
+            turn.answer.content = ''
           } else if (status.phase === 'thinking') {
-            activityLabel.value = turnSteps.value.length ? 'Reading results' : 'Thinking'
+            turn.activity = turn.steps.length ? 'Reading results' : 'Thinking'
           }
-          keepPinnedToBottom()
+          if (shownTurn.value === turn) keepPinnedToBottom()
         },
         onToken: (content) => {
-          activityLabel.value = 'Writing answer'
-          queueStreamTokens(content)
+          turn.activity = 'Writing answer'
+          queueStreamTokens(turn, content)
         },
         onError: (message) => {
-          errorMessage.value = message
-        },
-        onDone: (sessionId) => {
-          if (sessionId) {
-            currentSessionId.value = sessionId
-          }
+          turnError = message
         },
       },
-      streamController.signal,
+      turn.controller.signal,
     )
   } catch (error) {
     if (error instanceof DOMException && error.name === 'AbortError') {
-      stoppedNotice.value = true
+      stopped = true
     } else {
-      errorMessage.value = error instanceof Error ? error.message : 'Unable to send message.'
+      turnError = error instanceof Error ? error.message : 'Unable to send message.'
     }
-  } finally {
-    endStreaming()
-    streamController = null
-    sending.value = false
-    activityLabel.value = ''
-    stopElapsedTimer()
+  }
 
-    // loadSession clears the error banner as part of a clean load, so a failure
-    // reported by the stream has to be carried across the reconciliation.
-    const turnError = errorMessage.value
+  endTurn(turn)
+  if (!turn.discarded) await settleTurn(turn, turnError, stopped)
+}
 
-    if (currentSessionId.value) {
-      // Only Stop races the server: on the success and error paths the write has
-      // already happened by the time the stream ends.
-      if (stoppedNotice.value) {
-        await awaitPersistedTurn(
-          currentSessionId.value,
-          messages.value.filter((message) => message.role === 'assistant').length,
-        )
-      }
-      await loadSession(currentSessionId.value, { silent: true })
-    } else {
-      messages.value = messages.value.filter((message) => message.id !== assistantId)
+/** Swap a finished turn for what the server saved, if its conversation is still on
+    screen. If it is not, opening it loads the saved thread anyway. */
+async function settleTurn(turn: Turn, turnError: string, stopped: boolean) {
+  if (shownTurn.value === turn) {
+    stoppedNotice.value = stopped
+    // Only Stop races the server: on the success and error paths the write has
+    // already happened by the time the stream ends.
+    if (stopped && turn.sessionId) {
+      await awaitPersistedTurn(
+        turn.sessionId,
+        turn.messages.filter((message) => message.role === 'assistant').length,
+      )
     }
+  }
 
+  // Asked again after each wait: the reader may have moved on meanwhile.
+  if (shownTurn.value === turn && !sessionLoading.value && turn.sessionId) {
+    await loadSession(turn.sessionId, { silent: true })
+  }
+
+  if (shownTurn.value === turn) {
     // Nothing is in flight any more, whatever happened. A successful reconcile
     // returns fresh server rows with no pending flag; a failed one leaves the
     // local placeholder behind, and it must not keep claiming to be working.
     messages.value = messages.value
       .filter((message) => !(message.pending && message.role === 'assistant' && !message.content.trim()))
       .map((message) => (message.pending ? { ...message, pending: false } : message))
-
     preloadCircularCitations(messages.value)
-
-    if (turnError) {
-      errorMessage.value = turnError
-    }
-    void loadSessions()
+    // Set after loadSession, which clears the banner as part of a clean load.
+    if (turnError) errorMessage.value = turnError
     keepPinnedToBottom()
+  } else if (turnError) {
+    const title = sessions.value.find((session) => session.id === turn.sessionId)?.title
+    toast.add({
+      severity: 'error',
+      summary: title ? `No answer in “${title}”` : 'No answer',
+      detail: turnError,
+      life: 8000,
+    })
   }
+  void loadSessions()
 }
 
 const examplePrompts = computed(() => (hasContext.value
@@ -902,7 +964,7 @@ function retryLastTurn() {
 }
 
 function stopGeneration() {
-  streamController?.abort()
+  shownTurn.value?.controller.abort()
 }
 
 function isUnansweredUser(index: number): boolean {
@@ -911,12 +973,11 @@ function isUnansweredUser(index: number): boolean {
 }
 
 /** Steps belong to the turn that just ran, so they render under the last answer
-    of the session they were produced in and nowhere else. Only until it is saved:
-    a message that came back with `steps` renders those instead, which is the same
-    list, named the same way, and outlives the page. */
+    of its conversation and nowhere else. Only until it is saved: a message that came
+    back with `steps` renders those instead, which is the same list, named the same
+    way, and outlives the page. */
 function showsTurnSteps(index: number): boolean {
-  return turnSteps.value.length > 0
-    && turnStepsSessionId.value === currentSessionId.value
+  return Boolean(shownTurn.value?.steps.length)
     && messages.value[index].role === 'assistant'
     && index === messages.value.length - 1
 }
@@ -939,7 +1000,11 @@ watch(() => route.params.sessionId, (raw) => {
   const sessionId = Array.isArray(raw) ? raw[0] : raw
   if (!sessionId) return
   const decoded = decodeURIComponent(sessionId)
-  if (decoded === currentSessionId.value || sending.value) return
+  if (decoded === currentSessionId.value) {
+    // Back to the one still on screen, before another had finished loading.
+    if (loadingSessionId && loadingSessionId !== decoded) cancelSessionLoad()
+    return
+  }
   void loadSession(decoded)
 })
 
@@ -986,11 +1051,14 @@ onActivated(async () => {
 })
 
 onBeforeUnmount(() => {
-  stopElapsedTimer()
+  window.clearInterval(elapsedTimer)
   window.clearTimeout(searchTimer)
   contextSearchController?.abort()
-  if (streamFrame) window.cancelAnimationFrame(streamFrame)
-  streamController?.abort()
+  runningTurns.value.forEach((turn) => {
+    turn.discarded = true
+    turn.controller.abort()
+    window.cancelAnimationFrame(turn.frame)
+  })
 })
 </script>
 <template>
@@ -1007,7 +1075,6 @@ onBeforeUnmount(() => {
         size="small"
         fluid
         outlined
-        :disabled="sending"
         @click="newSession"
       />
 
@@ -1028,7 +1095,7 @@ onBeforeUnmount(() => {
         ><i class="pi pi-times" /></button>
       </div>
 
-      <p v-if="sessionsLoading" class="sbp-note">Loading sessions…</p>
+      <p v-if="sessionsLoading && !sessions.length" class="sbp-note">Loading sessions…</p>
       <p v-else-if="!sessions.length" class="sbp-note">No saved chat sessions.</p>
       <p v-else-if="!visibleSessionCount" class="sbp-note">No conversations match “{{ sessionFilter }}”.</p>
 
@@ -1061,16 +1128,16 @@ onBeforeUnmount(() => {
               <button
                 type="button"
                 class="sbp-row session-open"
-                :disabled="sending"
                 :aria-current="session.id === currentSessionId ? 'true' : undefined"
                 @click="openSession(session)"
               >
                 <span class="sbp-row-title session-name">
-                  <i class="pi" :class="sessionIconClass(session)" />
+                  <i class="pi" :class="runningTurnFor(session.id) ? 'pi-spin pi-spinner' : sessionIconClass(session)" />
                   <span>{{ session.title || 'New chat' }}</span>
                 </span>
                 <span class="sbp-row-sub">
-                  <template v-if="isWorkspaceSession(session)">
+                  <template v-if="runningTurnFor(session.id)">Thinking…</template>
+                  <template v-else-if="isWorkspaceSession(session)">
                     {{ (session.pinned_count || 0).toLocaleString() }} pinned
                   </template>
                   <template v-else>
@@ -1251,8 +1318,8 @@ onBeforeUnmount(() => {
             :sending="sending"
             :editing="editingMessageId === message.id"
             :unanswered="isUnansweredUser(index)"
-            :live-steps="message.pending || showsTurnSteps(index) ? turnSteps : undefined"
-            :activity="message.pending ? activityLabel || 'Working' : ''"
+            :live-steps="message.pending || showsTurnSteps(index) ? shownTurn?.steps : undefined"
+            :activity="message.pending ? shownTurn?.activity || 'Working' : ''"
             :elapsed="message.pending ? elapsedLabel : ''"
             :render-markdown="renderMarkdown"
             :normalize-citations="normalizeCitationTokens"
@@ -1329,6 +1396,7 @@ onBeforeUnmount(() => {
       <ChatComposer
         ref="composerRef"
         :sending="sending"
+        :loading="sessionLoading"
         :placeholder="hasContext ? 'Ask about the attached circulars' : 'Ask about SBP circulars and regulations'"
         @send="generateMessage($event)"
         @stop="stopGeneration"

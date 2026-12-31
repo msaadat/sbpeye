@@ -9,14 +9,19 @@ import { ref } from 'vue'
 import Button from 'primevue/button'
 import Textarea from 'primevue/textarea'
 
-const props = defineProps<{ sending: boolean; placeholder: string }>()
+const props = defineProps<{
+  sending: boolean
+  /** Another conversation is loading: a message sent now would go to the one it replaces. */
+  loading: boolean
+  placeholder: string
+}>()
 const emit = defineEmits<{ send: [text: string]; stop: [] }>()
 
 const draft = ref('')
 const shellEl = ref<HTMLElement | null>(null)
 
 function send() {
-  if (props.sending || !draft.value.trim()) return
+  if (props.sending || props.loading || !draft.value.trim()) return
   const text = draft.value
   draft.value = ''
   emit('send', text)
@@ -59,7 +64,7 @@ defineExpose({
           label="Send"
           type="submit"
           size="small"
-          :disabled="!draft.trim()"
+          :disabled="loading || !draft.trim()"
         />
       </div>
     </div>

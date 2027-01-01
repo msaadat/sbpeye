@@ -67,7 +67,7 @@ def check(db, answer, *, text=None, passages=None, listed=(), selected=()):
         sent_text_keys=everything if text is None else text,
         sent_passages=passages or {},
         listed_documents=set(listed),
-        selected_circular_ids=selected,
+        selected_ids=selected,
     )
 
 

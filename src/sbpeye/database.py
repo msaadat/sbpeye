@@ -614,6 +614,8 @@ def _ensure_app_columns(bind=None):
                 conn.execute(text(
                     "ALTER TABLE chat_sessions ADD COLUMN circular_ids TEXT"
                 ))
+            if "law_ids" not in existing:
+                conn.execute(text("ALTER TABLE chat_sessions ADD COLUMN law_ids TEXT"))
             if "updated_at" not in existing:
                 conn.execute(text(
                     "ALTER TABLE chat_sessions ADD COLUMN updated_at DATETIME"
@@ -638,6 +640,8 @@ def _ensure_app_columns(bind=None):
             # Added with the research-step record. Turns written before it stay NULL:
             # the tool payloads they were built from are long gone, and a step list
             # cannot be reconstructed after the fact.
+            if "law_ids" not in existing:
+                conn.execute(text("ALTER TABLE chat_messages ADD COLUMN law_ids TEXT"))
             if "steps_json" not in existing:
                 conn.execute(text(
                     "ALTER TABLE chat_messages ADD COLUMN steps_json TEXT"

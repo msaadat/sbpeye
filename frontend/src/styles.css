@@ -1028,6 +1028,11 @@ textarea {
 }
 
 /* ---- Chat rail: sessions ---- */
+/* The rail scrolls; nothing in it gives way. A long list used to squash "New chat" flat. */
+.chat-rail > * {
+  flex-shrink: 0;
+}
+
 .rail-search-field {
   flex: 0 0 auto;
 }
@@ -1053,6 +1058,32 @@ textarea {
 
 .session-group-label:first-child {
   margin-top: 0;
+}
+
+/* What a search matched in the conversation: two lines, enough to recognise it by. */
+.session-snippet {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  white-space: normal;
+}
+
+.session-older {
+  margin-top: 0.4rem;
+  padding: 0.4rem;
+  border: 0;
+  border-radius: var(--sbp-radius);
+  color: var(--sbp-muted);
+  font: inherit;
+  font-size: var(--sbp-fs-meta);
+  background: transparent;
+  cursor: pointer;
+}
+
+.session-older:hover:not(:disabled) {
+  color: var(--sbp-text);
+  background: var(--sbp-subtle);
 }
 
 .session-item {
@@ -1245,11 +1276,21 @@ a.context-chip:hover {
   grid-template-columns: minmax(0, 1fr);
   gap: 0;
   min-height: 0;
-  max-height: 14rem;
+  max-height: min(20rem, 42vh);
   border: 1px solid var(--sbp-border);
   border-radius: var(--sbp-radius);
   overflow: auto;
   overscroll-behavior: contain;
+}
+
+.context-results-label {
+  margin: 0;
+  padding: 0.45rem 0.7rem 0.2rem;
+  color: var(--sbp-muted);
+  font-size: var(--sbp-fs-eyebrow);
+  font-weight: 700;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
 }
 
 .context-results .circular-result-item:last-child {

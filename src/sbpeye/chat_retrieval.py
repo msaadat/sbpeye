@@ -1,7 +1,7 @@
 import hashlib
 import logging
 import re
-from collections.abc import Collection
+from collections.abc import Collection, Iterator
 from dataclasses import dataclass
 
 from rank_bm25 import BM25Okapi
@@ -167,9 +167,30 @@ def passage_key(document_id: str, chunk_index: int | None, text: str = "") -> st
     return f"{document_id}__text_{digest}"
 
 
+def attached_laws(db: Session, law_ids: Collection[str]) -> list[RegDocument]:
+    """The laws attached to a chat, in the order they were attached."""
+    unique_ids = list(dict.fromkeys(value for value in law_ids if value))
+    rows = db.query(RegDocument).filter(RegDocument.id.in_(unique_ids)).all() if unique_ids else []
+    by_id = {row.id: row for row in rows}
+    return [by_id[value] for value in unique_ids if value in by_id]
+
+
+def law_with_parts(document: RegDocument) -> list[RegDocument]:
+    """A law and everything inside it, in SBP's order.
+
+    The FE Manual is a page listing 26 chapters, with no text of its own: attaching it has
+    to mean attaching the chapters.
+    """
+    found = [document]
+    for child in sorted(document.children, key=lambda item: (item.part_order or 0, item.title or "")):
+        found.extend(law_with_parts(child))
+    return found
+
+
 @dataclass(frozen=True)
 class ScopedChunk:
     chunk_id: str
+    # What the turn's ledger files the chunk under: its circular, or the law itself.
     circular_id: str
     document_id: str
     document_type: str
@@ -180,8 +201,7 @@ class ScopedChunk:
 
     @property
     def citation(self) -> str:
-        kind = "attachment" if self.document_type == "attachment" else "circular"
-        return f"[[{kind}:{self.document_id}|{self.label}]]"
+        return f"[[{self.document_type}:{self.document_id}|{self.label}]]"
 
     def payload(self) -> dict:
         item = {
@@ -210,9 +230,9 @@ class ScopedChunk:
 
 
 class ScopedChatRetriever:
-    """Retrieve passages only from circulars explicitly selected for a chat."""
+    """Retrieve passages only from the circulars and laws explicitly selected for a chat."""
 
-    def __init__(self, db: Session, circular_ids: list[str]):
+    def __init__(self, db: Session, circular_ids: list[str], law_ids: Collection[str] = ()):
         unique_ids = list(dict.fromkeys(value for value in circular_ids if value))
         rows = (
             db.query(Circular)
@@ -225,7 +245,16 @@ class ScopedChatRetriever:
         by_id = {row.id: row for row in rows}
         self.circulars = [by_id[value] for value in unique_ids if value in by_id]
         self.circular_ids = [row.id for row in self.circulars]
-        self._chunks = self._build_chunks()
+        self.laws = attached_laws(db, law_ids)
+        # Each readable law once, even when a manual and one of its chapters are both attached.
+        self._law_readers = [
+            reader
+            for document in {
+                part.id: part for law in self.laws for part in law_with_parts(law)
+            }.values()
+            if (reader := ScopedLawRetriever(db, document))._chunks
+        ]
+        self._chunks = self._build_chunks() + self._build_law_chunks()
         self._chunk_by_id = {chunk.chunk_id: chunk for chunk in self._chunks}
         # Chunk ids the most recent `search` put on the wire, for the caller's ledger.
         self.last_sent_chunk_ids: list[str] = []
@@ -324,6 +353,85 @@ class ScopedChatRetriever:
                     )
         return chunks
 
+    @property
+    def owner_ids(self) -> list[str]:
+        """What the turn's passage ledger files these documents under."""
+        return self.circular_ids + [reader.document.id for reader in self._law_readers]
+
+    def _build_law_chunks(self) -> list[ScopedChunk]:
+        return [
+            ScopedChunk(
+                chunk_id=passage_key(reader.version.id, chunk.chunk_index),
+                circular_id=reader.document.id,
+                document_id=reader.document.id,
+                document_type="law",
+                label=reader.document.title,
+                text=chunk.text,
+                chunk_index=chunk.chunk_index,
+                page=chunk.page,
+            )
+            for reader in self._law_readers
+            for chunk in reader._chunks
+        ]
+
+    def _vector_scopes(self) -> list[tuple]:
+        """Each store holding selected documents, with the filter that keeps to them."""
+        scopes = []
+        for store, key, ids in (
+            (circular_store, "circular_id", self.circular_ids),
+            (law_store, "document_id", [reader.document.id for reader in self._law_readers]),
+        ):
+            if ids:
+                scopes.append((store(collection), {key: ids[0] if len(ids) == 1 else {"$in": ids}}))
+        return scopes
+
+    def _documents(self) -> Iterator[tuple[str, str, str]]:
+        """``(id, citation, text)`` of every selected document that has text.
+
+        A part is not one unless it was attached itself: handing over whichever chapters of
+        a manual are short would spend the budget on their length, not on the question.
+        """
+        for circular in self.circulars:
+            for document in build_corpus(circular):
+                yield (
+                    document["doc_id"],
+                    f"[[{document['doc_type']}:{document['doc_id']}|{document['doc_label']}]]",
+                    document["text"],
+                )
+        attached = {law.id for law in self.laws}
+        for reader in self._law_readers:
+            law = reader.document
+            if law.id not in attached:
+                continue
+            yield law.id, f"[[law:{law.id}|{law.title}]]", reader.version.content_text
+
+    def law_manifest(self) -> str:
+        """The selected laws: which edition is held, and the parts of one that has parts."""
+        readers = {reader.document.id: reader for reader in self._law_readers}
+
+        def describe(document: RegDocument) -> str:
+            reader = readers.get(document.id)
+            part = f"{document.part_label}: " if document.part_label else ""
+            text = f"{part}[[law:{document.id}|{document.title}]]"
+            if reader is None:
+                return f"{text}; text_available=no"
+            edition = reader.version.version_label or (
+                reader.version.effective_from.strftime("%Y-%m-%d") if reader.version.effective_from else "")
+            pages = f"; pages={reader.pages[0]}-{reader.pages[-1]}" if reader.pages else ""
+            return f"{text}{f'; edition={edition}' if edition else ''}{pages}"
+
+        sections = []
+        for law in self.laws:
+            parts = law_with_parts(law)[1:]
+            lines = [f"Law ({law.doc_type or 'law'}): {describe(law)}" if law.id in readers or not parts
+                     else f"Law ({law.doc_type or 'law'}): [[law:{law.id}|{law.title}]]; its text is in its parts"]
+            if law.parent is not None:
+                lines.append(f"Part of: {law.parent.title}")
+            if parts:
+                lines += ["Parts:", *(f"- {describe(part)}" for part in parts)]
+            sections.append("\n".join(lines))
+        return "\n\n".join(sections)
+
     def attachment_manifest(self) -> str:
         sections: list[str] = []
         for circular in self.circulars:
@@ -381,25 +489,20 @@ class ScopedChatRetriever:
         chunks_by_document: dict[str, set[str]] = {}
         for chunk in self._chunks:
             chunks_by_document.setdefault(chunk.document_id, set()).add(chunk.chunk_id)
-        for circular in self.circulars:
-            for document in build_corpus(circular):
-                kind = document["doc_type"]
-                citation = f"[[{kind}:{document['doc_id']}|{document['doc_label']}]]"
-                chunk_ids = chunks_by_document.get(document["doc_id"]) or set()
-                if document["doc_id"] in held_document_ids or (
-                    chunk_ids and chunk_ids <= sent_chunk_ids
-                ):
-                    self.held_documents.append(citation)
-                    self.held_document_ids.add(document["doc_id"])
-                    continue
-                token_count = estimate_tokens(document["text"])
-                if token_count > remaining:
-                    continue
-                included.append(
-                    f"Source: {citation}\nFull extracted text:\n{document['text']}"
-                )
-                included_ids.add(document["doc_id"])
-                remaining -= token_count
+        for document_id, citation, text in self._documents():
+            chunk_ids = chunks_by_document.get(document_id) or set()
+            if document_id in held_document_ids or (
+                chunk_ids and chunk_ids <= sent_chunk_ids
+            ):
+                self.held_documents.append(citation)
+                self.held_document_ids.add(document_id)
+                continue
+            token_count = estimate_tokens(text)
+            if token_count > remaining:
+                continue
+            included.append(f"Source: {citation}\nFull extracted text:\n{text}")
+            included_ids.add(document_id)
+            remaining -= token_count
         return included, included_ids
 
     def chunk_ids_of(self, document_ids: set[str]) -> list[str]:
@@ -415,7 +518,7 @@ class ScopedChatRetriever:
         excluded_document_ids: set[str] | None = None,
         sent_chunk_ids: set[str] | None = None,
     ) -> list[dict]:
-        """Ranked passages from the selected circulars, under a token budget.
+        """Ranked passages from the selected documents, under a token budget.
 
         `sent_chunk_ids` is the turn's passage ledger. A hit this turn has already handed
         the model comes back as a pointer — citation, index, `provided_earlier` — and is
@@ -454,19 +557,20 @@ class ScopedChatRetriever:
                 scores[chunk_id] = scores.get(chunk_id, 0.0) + 1.0 / (RRF_K + rank)
 
         try:
-            where = (
-                {"circular_id": self.circular_ids[0]}
-                if len(self.circular_ids) == 1
-                else {"circular_id": {"$in": self.circular_ids}}
-            )
-            vector_results = circular_store(collection).query(
-                query_embeddings=embedding_backend.embed_queries([query]),
-                n_results=max(limit * 4, 20),
-                where=where,
-                include=["metadatas"],
-            )
-            vector_ids = vector_results.get("ids", [[]])[0]
-            for rank, chunk_id in enumerate(vector_ids, start=1):
+            embedded = embedding_backend.embed_queries([query])
+            # One ranking over both stores: the same embedding, so distances compare.
+            nearest: list[tuple[float, str]] = []
+            for store, where in self._vector_scopes():
+                found = store.query(
+                    query_embeddings=embedded,
+                    n_results=max(limit * 4, 20),
+                    where=where,
+                    include=["metadatas", "distances"],
+                )
+                ids = found.get("ids", [[]])[0]
+                distances = (found.get("distances") or [[]])[0] or range(len(ids))
+                nearest.extend(zip(distances, ids))
+            for rank, (_, chunk_id) in enumerate(sorted(nearest), start=1):
                 chunk = self._chunk_by_id.get(chunk_id)
                 if not chunk or chunk.document_id in excluded_document_ids:
                     continue
@@ -925,10 +1029,11 @@ def build_chat_context(
     query: str,
     max_context_tokens: int,
     *,
+    law_ids: Collection[str] = (),
     sent_chunk_ids: set[str] | None = None,
     held_document_ids: set[str] | None = None,
 ) -> tuple[str, ScopedChatRetriever]:
-    """The selected circulars as the model reads them: manifest, short texts, passages.
+    """The selected documents as the model reads them: manifest, short texts, passages.
 
     `sent_chunk_ids` is the turn's passage ledger (see `ScopedChatRetriever.search`).
     `held_document_ids` names documents the turn already sent whole by other means (a
@@ -937,9 +1042,9 @@ def build_chat_context(
     of it. What went out is left on `retriever.last_sent_chunk_ids` (passages) and
     `retriever.last_direct_ids` (whole documents) for the caller to record.
     """
-    retriever = ScopedChatRetriever(db, circular_ids)
+    retriever = ScopedChatRetriever(db, circular_ids, law_ids)
     retriever.last_direct_ids = set()
-    if not retriever.circulars:
+    if not retriever.circulars and not retriever.laws:
         return "No circulars selected for context.", retriever
 
     grounding_budget = max(1, max_context_tokens // 4)
@@ -957,7 +1062,11 @@ def build_chat_context(
         sent_chunk_ids=sent_chunk_ids,
     )
 
-    sections = ["Selected circular and attachment manifest:", retriever.attachment_manifest()]
+    sections = []
+    if retriever.circulars:
+        sections += ["Selected circular and attachment manifest:", retriever.attachment_manifest()]
+    if retriever.laws:
+        sections += ["Selected laws and regulations:", retriever.law_manifest()]
     if direct:
         sections.extend(["Small documents included in full:", "\n\n".join(direct)])
     if retriever.held_documents:

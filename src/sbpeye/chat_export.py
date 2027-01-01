@@ -177,6 +177,12 @@ def linkify_citations(content: str | None, index: CitationIndex, *, is_assistant
     return linked.strip()
 
 
+def plain_text(content: str | None) -> str:
+    """A message as its reader sees it, on one line: citations as their names, no markup."""
+    text = charts_as_text(TOKEN_PATTERN.sub(lambda match: (match.group(3) or "").strip(), content or ""))
+    return " ".join(re.sub(r"[*`#|>]+|(?<!\w)_+|_+(?!\w)|-{3,}", " ", text).split())
+
+
 def _format_timestamp(value: datetime | None) -> str | None:
     # Chat rows are written with datetime.utcnow(), so the zone is stated rather than
     # implied — a transcript is read somewhere else, often much later.

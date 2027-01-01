@@ -95,8 +95,8 @@ SBPEye/
 - **OcrPage** (`ocr_pages`): one scanned page as a vision model read it, keyed by the file's sha256 and the page number; `text` (empty means the page has none), `model`, `created_at`. `Attachment` and `RegDocumentVersion` carry `ocr_state`, JSON `{"read": [pages], "blank": [pages]}`
 - **ApiToken** (`api_tokens`, app DB): bearer token for the MCP server — `token_hash` (SHA-256; the secret is shown once), `prefix`, `user_id`, `scopes`, `last_used_at`, `revoked_at` (revocation is a timestamp, never a delete)
 - **McpToolCall** (`mcp_tool_calls`, debug DB): one audited MCP tool call — token, session, tool, arguments, result size, `max_chars_used`, `truncated`, latency, error
-- **ChatSession** (`chat_sessions`): `id` (UUID), `title`, `created_at`
-- **ChatMessage** (`chat_messages`): `id` (UUID), `session_id`, `role`, `content`, `circular_ids` (JSON), `created_at`
+- **ChatSession** (`chat_sessions`): `id` (UUID), `title`, `circular_ids` and `law_ids` (JSON, what is attached), `created_at`
+- **ChatMessage** (`chat_messages`): `id` (UUID), `session_id`, `role`, `content`, `circular_ids` and `law_ids` (JSON), `created_at`
 - **EcoRate** (`eco_rates`): one headline rate from SBP's homepage, latest value only: `key` (`kibor_6m_offer`), `value` or `value_text` ("Bids Rejected"), `unit`, `as_of` (null where SBP prints no date, as for the policy rate), `checked_at`
 - **EasyDataSeries** (`easydata_series`): one series copied from EasyData: `key` (SBP's own), `name`, `unit`, `synced_at`, `error`
 - **EcoDataSeries** (`ecodata_series`): every dated observation, from both. `name` is the `EcoRate` or `EasyDataSeries` key
@@ -132,7 +132,7 @@ turn.
 
 | Tool | Reaches | Notes |
 |---|---|---|
-| `search_corpus` | circulars **and** laws | Default search. Returns `lexical_results` / `semantic_results` (circulars, unfused, both ranks visible), `reference_matches`, and `law_results` (laws, RRF-fused, ranked separately — a rank among laws is not comparable with a rank among circulars). Department, tag and year (`start_year`/`end_year`) filters are circular-only and drop the law arm. `scope: "selected"` searches only the pinned circulars (was `search_selected_documents`); the parameter is withheld from the schema on a turn with no selection, and refused by `_execute_tool` if called anyway. |
+| `search_corpus` | circulars **and** laws | Default search. Returns `lexical_results` / `semantic_results` (circulars, unfused, both ranks visible), `reference_matches`, and `law_results` (laws, RRF-fused, ranked separately — a rank among laws is not comparable with a rank among circulars). Department, tag and year (`start_year`/`end_year`) filters are circular-only and drop the law arm. `scope: "selected"` searches only the attached circulars and laws (was `search_selected_documents`); the parameter is withheld from the schema on a turn with no selection, and refused by `_execute_tool` if called anyway. |
 | `open_document` | one circular, attachment or law | Routes onto the three readers that were separate tools — `_read_circular` (was `get_circular_details`: letter, manifest, annexure passages for `query`), `_read_attachment` (was `read_attachment`: `page`, `section` ("4.11") or `query`, with `ATTACHMENT_NEIGHBOUR_CHUNKS` either side) and `_read_law` (was `get_law_details`: `page`, `section` or `query`, through the same `_drill_in`, with `LAW_NEIGHBOUR_CHUNKS` either side, because a statute's sub-sections split across chunk boundaries). The prompt tells the model to open an instrument the question names by that name, not to search for it first (P17, 2026-09-27 R5a round). A handle decides by its kind; a circular given `page`/`section`/`attachment` reads inside its annexure. Free text goes through `_resolve_document`: this turn's `CitationHandles`, then a slug from history (circular or law), then a **law title before any circular** — the reference parser reads any word and number as a reference ("Chapter 12"), and a circular's title can contain an Act's name — then the reference parser, then the near-match fallbacks, each of which says so in `resolution_note`. A law listing row that is a circular opens as the circular. |
 | `list_documents` | pointer rows | Without `query`: circulars newest first, filtered by department, tag and years (was `get_latest_circulars` / `get_circulars_by_tag`). With `query`: the exhaustive inventory sweep (was `search_regulatory_inventory`) — "list all" questions only; rows are unreviewed pointers with one short excerpt. |
 | `query_regulatory_values` | circulars | Structured values. **Offered only while `circular_entities` covers `VALUES_TOOL_MIN_COVERAGE` of circulars** (0.19% on 2026-09-26, so withheld). |
@@ -240,6 +240,15 @@ refused figure, and `_CHART_RULES` must contain no figures, because either would
 Copies and exports get words and tables (`charts_as_text`, `chartsAsText`); the values themselves
 come from the chart's CSV button (`lib/csv.ts`, also used for a rate's full history on the Economic
 data page). Pinned by `tests/test_chat_charts.py`.
+
+**Attached documents.** A conversation can have circulars and laws attached, and `ScopedChatRetriever`
+ranks them together for the opening context and for `scope: "selected"`. Attaching a law with parts
+attaches its parts (`law_with_parts`): the FE Manual has no text of its own. A short law is handed over
+whole only if it was attached itself, not for being a short chapter. Law chunks are filed in the passage
+ledger under the law's id, as the law reader files them. The routes set `client.selected_law_ids`; the
+circulars are passed as arguments because a question adds circulars of its own to them. A listing row
+that is a circular is attached as the circular, and a workspace takes no laws, because its selection is its
+pins. Pinned by `tests/test_chat_attach_laws.py`.
 
 **Running answers** (`chat_runs.py`). A streamed answer is written on a thread of its own, and a
 page only *follows* it: closing or reloading the page, or losing the connection, no longer ends the
@@ -392,10 +401,11 @@ sbpeye dry-run --dept bprd --year 2025  # Preview what would be scraped
 | GET | `/api/circulars/export_csv` | Export search results as CSV |
 | POST | `/api/circulars/batch_download` | Download multiple circulars as ZIP |
 | POST | `/api/chat` | Send chat message with circular context |
-| GET | `/api/chat/sessions` | List chat sessions |
+| GET | `/api/chat/sessions` | Every workspace, then the newest conversations. Query: `limit` (default 50) |
+| GET | `/api/chat/sessions/search` | Conversations of any age that say every word of `q`, in the title or one message, with a `snippet`. Matched on the text as read, not on stored ids or chart code |
 | GET | `/api/chat/sessions/{id}` | Get session messages |
 | DELETE | `/api/chat/sessions/{session_id}` | Delete a chat session |
-| POST | `/api/chat/stream` | Ask, and follow the answer as it is written. 409 if that session is still answering |
+| POST | `/api/chat/stream` | Ask, with `circular_ids` and `law_ids` attached, and follow the answer as it is written. 409 if that session is still answering |
 | GET | `/api/chat/sessions/{id}/stream` | Follow the answer being written now, from its start. 204 if there is none |
 | POST | `/api/chat/sessions/{id}/stop` | Stop it and keep what was written. Returns `{saved}` |
 | GET | `/api/settings` | Get current AI settings |

@@ -4,21 +4,22 @@ import json
 import logging
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from datetime import datetime
 from typing import Any
 
 from fastapi import APIRouter, Body, Depends
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import func
+from sqlalchemy import and_, func, or_
 from sqlalchemy.orm import Session
 
 from ..ai import friendly_chat_error, get_ai_client_for_user
 from ..auth_routes import current_user
 from ..chat_charts import CHART_BLOCK, NOT_CHECKED
-from ..chat_export import render_session_markdown, session_filename
+from ..chat_export import plain_text, render_session_markdown, session_filename
 from ..chat_memory import MAX_EARLIER_ANSWERS
+from ..chat_retrieval import attached_laws, build_chat_context, query_context_circular_ids
 from ..chat_runs import ChatRun, Event, TurnStopped, chat_runs
 from ..chat_steps import STEP_SCHEMA_VERSION
 from ..database import AppSessionLocal, SessionLocal, get_app_db, get_db
@@ -38,6 +39,7 @@ from .serializers import (
     _ensure_default_workspace,
     _get_workspace_for_chat_session,
     _isoformat,
+    _law_summary,
     _load_workspace_circulars,
     _normalize_circular_ids,
     _safe_json_list,
@@ -51,12 +53,75 @@ from .serializers import (
 router = APIRouter()
 
 
+# How many conversations the list, or a search of them, brings at a time.
+SESSION_PAGE = 50
+
+
 @router.get("/api/chat/sessions")
 def list_chat_sessions(
+    limit: int = SESSION_PAGE,
     db: Session = Depends(get_db),
     app_db: Session = Depends(get_app_db),
     user: User = Depends(current_user),
 ):
+    """Every workspace, then the newest `limit` conversations."""
+    return _session_rows(db, app_db, user, limit)
+
+
+@router.get("/api/chat/sessions/search")
+def search_chat_sessions(
+    q: str = "",
+    db: Session = Depends(get_db),
+    app_db: Session = Depends(get_app_db),
+    user: User = Depends(current_user),
+):
+    """The user's conversations that say every word of `q`, in the title or in one message.
+
+    All of them, not only those the list has loaded. Each row found by what was said carries
+    a `snippet` of it.
+    """
+    words = list(dict.fromkeys(q.lower().split()))[:10]
+    if not words:
+        return []
+    said = _messages_saying(app_db, user, words)
+    rows = _session_rows(db, app_db, user, SESSION_PAGE, or_(
+        ChatSession.id.in_(said),
+        and_(*(ChatSession.title.icontains(word, autoescape=True) for word in words)),
+    ))
+    return [
+        {**row, "snippet": said.get(row["id"])} for row in rows
+        if row["id"] in said or all(word in (row["title"] or "").lower() for word in words)
+    ]
+
+
+def _messages_saying(app_db: Session, user: User, words: list[str]) -> dict[str, str]:
+    """``{conversation: an extract}`` for the newest message in each that has every word."""
+    rows = app_db.query(ChatMessage.session_id, ChatMessage.content).join(
+        ChatSession, ChatSession.id == ChatMessage.session_id
+    ).filter(
+        ChatSession.user_id == user.id,
+        *(ChatMessage.content.icontains(word, autoescape=True) for word in words),
+    ).order_by(ChatMessage.created_at.desc())
+    found: dict[str, str] = {}
+    for session_id, content in rows:
+        if session_id in found:
+            continue
+        # Checked again as it is read: a stored answer also holds ids and chart code, so
+        # "law" or "bar" is in messages that never say it.
+        text = plain_text(content)
+        lowered = text.lower()
+        if not all(word in lowered for word in words):
+            continue
+        start = max(0, min(lowered.find(word) for word in words) - 40)
+        start = text.find(" ", start) + 1 if start else 0
+        extract = text[start : start + 160]
+        found[session_id] = f"{'…' if start else ''}{extract}{'…' if start + 160 < len(text) else ''}"
+    return found
+
+
+def _session_rows(
+    db: Session, app_db: Session, user: User, limit: int, *filters,
+) -> list[dict]:
     _ensure_default_workspace(app_db)
     workspaces = app_db.query(ResearchWorkspace).order_by(
         ResearchWorkspace.is_default.desc(),
@@ -80,7 +145,8 @@ def list_chat_sessions(
     ).filter(
         ChatSession.user_id == user.id,
         ~ChatSession.id.in_(workspace_session_ids),
-    ).limit(50).all()
+        *filters,
+    ).limit(max(1, min(limit, 1000))).all()
     rows = [
         *[
             _workspace_chat_session_payload(
@@ -122,18 +188,7 @@ def get_chat_session(
                 workspace, circulars, session, user_id=user.id
             ),
             **running,
-            "messages": [
-                {
-                    "id": m.id,
-                    "role": m.role,
-                    "content": m.content,
-                    "circular_ids": resolve_identity_ids(db, _normalize_circular_ids(_safe_json_list(m.circular_ids))),
-                    "steps": _step_headers(m, user),
-                    **_message_verification(m, user),
-                    "created_at": _isoformat(m.created_at),
-                }
-                for m in messages
-            ],
+            "messages": [_message_payload(m, db, user) for m in messages],
             "circulars": _workspace_circular_summaries(workspace, circulars),
         }
     if _workspace_id_from_chat_session(session_id):
@@ -153,23 +208,14 @@ def get_chat_session(
         "title": session.title,
         "session_type": "chat",
         **running,
-        "messages": [
-            {
-                "id": m.id,
-                "role": m.role,
-                "content": m.content,
-                "circular_ids": resolve_identity_ids(db, _normalize_circular_ids(_safe_json_list(m.circular_ids))),
-                "steps": _step_headers(m, user),
-                **_message_verification(m, user),
-                "created_at": _isoformat(m.created_at),
-            }
-            for m in messages
-        ],
+        "messages": [_message_payload(m, db, user) for m in messages],
         "circulars": [
             _circular_summary(circular_by_id[circular_id])
             for circular_id in circular_ids
             if circular_id in circular_by_id
         ],
+        "laws": [_law_summary(law) for law in attached_laws(
+            db, _normalize_circular_ids(_safe_json_list(session.law_ids)))],
     }
 
 
@@ -391,6 +437,20 @@ def _steps_visible_to(user: User) -> bool:
     return bool(user.is_admin)
 
 
+def _message_payload(message: ChatMessage, db: Session, user: User) -> dict:
+    return {
+        "id": message.id,
+        "role": message.role,
+        "content": message.content,
+        "circular_ids": resolve_identity_ids(
+            db, _normalize_circular_ids(_safe_json_list(message.circular_ids))),
+        "law_ids": _normalize_circular_ids(_safe_json_list(message.law_ids)),
+        "steps": _step_headers(message, user),
+        **_message_verification(message, user),
+        "created_at": _isoformat(message.created_at),
+    }
+
+
 def _step_headers(message: ChatMessage, user: User) -> list[dict]:
     """The name of each step, and nothing else.
 
@@ -509,14 +569,30 @@ def _build_chat_circulars_context(
     circular_ids: list[str],
     query: str = "",
     max_context_tokens: int = 4000,
+    law_ids: Collection[str] = (),
 ) -> str:
     circular_ids = resolve_identity_ids(db, circular_ids or [])
-    from ..chat_retrieval import build_chat_context
-
     context, _ = build_chat_context(
-        db, circular_ids, query, max_context_tokens
+        db, circular_ids, query, max_context_tokens, law_ids=law_ids
     )
     return context
+
+
+def _requested_documents(
+    db: Session, body: "ChatMessageRequest", workspace: ResearchWorkspace | None,
+) -> tuple[list[str], list[str]]:
+    """The circulars and laws a message asks to attach.
+
+    A workspace's selection is its pins, which are circulars. Some rows of SBP's laws listing
+    are circulars we hold, and have no text of their own: those are attached as the circular.
+    """
+    circular_ids = resolve_identity_ids(db, _normalize_circular_ids(body.circular_ids))
+    if workspace:
+        return circular_ids, []
+    laws = attached_laws(db, _normalize_circular_ids(body.law_ids))
+    circular_ids = list(dict.fromkeys(
+        [*circular_ids, *(law.circular_id for law in laws if law.circular_id)]))
+    return circular_ids, [law.id for law in laws if not law.circular_id]
 
 
 def _chat_turn_circular_ids(
@@ -526,8 +602,6 @@ def _chat_turn_circular_ids(
 ) -> list[str]:
     """Add referenced or freshness-matched circulars without pinning them."""
     circular_ids = resolve_identity_ids(db, circular_ids or [])
-    from ..chat_retrieval import query_context_circular_ids
-
     inferred_ids = query_context_circular_ids(db, message)
     return list(dict.fromkeys([
         *inferred_ids,
@@ -536,7 +610,8 @@ def _chat_turn_circular_ids(
 
 
 def get_or_create_chat_session(
-    app_db, session_id, message, circular_ids, workspace, user, workspace_circulars=None
+    app_db, session_id, message, circular_ids, workspace, user, workspace_circulars=None,
+    law_ids=(),
 ):
     """Resolve (and persist) the ChatSession for a chat turn.
 
@@ -582,6 +657,7 @@ def get_or_create_chat_session(
             )
             app_db.add(session)
     session.circular_ids = json.dumps(circular_ids)
+    session.law_ids = json.dumps(list(law_ids)) if law_ids else None
     session.updated_at = datetime.utcnow()
     return session, session_id, circular_ids
 
@@ -592,6 +668,7 @@ class ChatMessageRequest(BaseModel):
     message: str = ""
     session_id: str | None = None
     circular_ids: Any = Field(default_factory=list)
+    law_ids: Any = Field(default_factory=list)
 
 
 class ChatStreamRequest(ChatMessageRequest):
@@ -606,7 +683,6 @@ def chat_message(
     user: User = Depends(current_user),
 ):
     message = body.message or ""
-    circular_ids = resolve_identity_ids(db, _normalize_circular_ids(body.circular_ids))
     session_id = body.session_id
     workspace = _get_workspace_for_chat_session(app_db, session_id)
 
@@ -615,9 +691,10 @@ def chat_message(
     if _workspace_id_from_chat_session(session_id) and not workspace:
         return JSONResponse({"error": "Workspace not found"}, status_code=404)
 
+    circular_ids, law_ids = _requested_documents(db, body, workspace)
     session, session_id, circular_ids = get_or_create_chat_session(
         app_db, session_id, message, circular_ids, workspace, user,
-        _load_workspace_circulars(db, workspace) if workspace else None,
+        _load_workspace_circulars(db, workspace) if workspace else None, law_ids,
     )
     turn_circular_ids = _chat_turn_circular_ids(db, circular_ids, message)
 
@@ -627,6 +704,7 @@ def chat_message(
         role="user",
         content=message,
         circular_ids=json.dumps(circular_ids) if circular_ids else None,
+        law_ids=json.dumps(law_ids) if law_ids else None,
     )
     app_db.add(user_msg)
     app_db.commit()
@@ -638,6 +716,7 @@ def chat_message(
         "metadata": {
             "user_message_id": user_msg.id,
             "selected_circular_ids": turn_circular_ids,
+            "selected_law_ids": law_ids,
             "workspace_id": workspace.id if workspace else None,
         },
     }
@@ -646,13 +725,15 @@ def chat_message(
             emit_event("context", {
                 "user_message": message,
                 "selected_circular_ids": turn_circular_ids,
+                "selected_law_ids": law_ids,
             }, stage="chat.context")
             chat_messages = _generation_history(app_db, session_id)
             earlier_steps = _earlier_steps(app_db, session_id)
             db.rollback()  # Selection and reference resolution are read-only.
             client = get_ai_client_for_user(user)
+            client.selected_law_ids = law_ids
             circulars_context = _build_chat_circulars_context(
-                db, turn_circular_ids, message, client.config.max_context_tokens
+                db, turn_circular_ids, message, client.config.max_context_tokens, law_ids
             )
             db.rollback()
             db.info["chat_read_only"] = True
@@ -744,7 +825,6 @@ def chat_message_stream(
     user: User = Depends(current_user),
 ):
     message = body.message or ""
-    circular_ids = resolve_identity_ids(db, _normalize_circular_ids(body.circular_ids))
     session_id = body.session_id
     replace_message_id = body.replace_message_id
     workspace = _get_workspace_for_chat_session(app_db, session_id)
@@ -764,9 +844,10 @@ def chat_message_stream(
         # One that was stopped and is still ending must not save under the new question.
         chat_runs.stop(session_id, discard=True, wait=0)
 
+    circular_ids, law_ids = _requested_documents(db, body, workspace)
     session, session_id, circular_ids = get_or_create_chat_session(
         app_db, session_id, message, circular_ids, workspace, user,
-        _load_workspace_circulars(db, workspace) if workspace else None,
+        _load_workspace_circulars(db, workspace) if workspace else None, law_ids,
     )
     turn_circular_ids = _chat_turn_circular_ids(db, circular_ids, message)
 
@@ -779,6 +860,7 @@ def chat_message_stream(
             return JSONResponse({"error": "User message not found"}, status_code=404)
         user_msg.content = message
         user_msg.circular_ids = json.dumps(circular_ids) if circular_ids else None
+        user_msg.law_ids = json.dumps(law_ids) if law_ids else None
     else:
         user_msg = ChatMessage(
             id=str(uuid.uuid4()),
@@ -786,6 +868,7 @@ def chat_message_stream(
             role="user",
             content=message,
             circular_ids=json.dumps(circular_ids) if circular_ids else None,
+            law_ids=json.dumps(law_ids) if law_ids else None,
         )
         app_db.add(user_msg)
     # Capture before commit expires ORM objects. Reading them inside the
@@ -862,6 +945,7 @@ def chat_message_stream(
                 metadata={
                     "user_message_id": user_message_id,
                     "selected_circular_ids": turn_circular_ids,
+                    "selected_law_ids": law_ids,
                     "workspace_id": workspace_id,
                     "stream": True,
                 },
@@ -869,6 +953,7 @@ def chat_message_stream(
                 emit_event("context", {
                     "user_message": message,
                     "selected_circular_ids": turn_circular_ids,
+                    "selected_law_ids": law_ids,
                 }, stage="chat.context")
                 yield "meta", {
                     "session_id": session_id, "user_message_id": user_message_id,
@@ -878,9 +963,10 @@ def chat_message_stream(
                 earlier_steps = _earlier_steps(stream_app_db, session_id)
                 client = get_ai_client_for_user(user)
                 client.stop_requested = run.stop
+                client.selected_law_ids = law_ids
                 circulars_context = _build_chat_circulars_context(
                     stream_db, turn_circular_ids, message,
-                    client.config.max_context_tokens,
+                    client.config.max_context_tokens, law_ids,
                 )
 
                 stream_db.rollback()

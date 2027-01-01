@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { displayTitle } from '@/lib/displayTitle'
 import { formatDate, formatTime } from '@/lib/formatDate'
+import { lawName, lawTypeLabel } from '@/lib/lawName'
 import { computed, defineAsyncComponent, markRaw, nextTick, onActivated, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useConfirm } from 'primevue/useconfirm'
@@ -21,9 +22,12 @@ import {
   getChatSessions,
   getCircularDetail,
   getCircularSearch,
+  getLawDetail,
+  getLaws,
   pageFromQuery,
   renameChatSession,
   resolveDocument,
+  searchChatSessions,
   followChatAnswer,
   stopChatAnswer,
   streamChatMessage,
@@ -33,6 +37,7 @@ import {
   type ChatSession,
   type ChatSessionDetail,
   type CircularSummary,
+  type LawSummary,
   type ResolvedDocument,
 } from '@/lib/api'
 import { isHeadingTo } from '@/lib/navigation'
@@ -53,10 +58,18 @@ const toast = useToast()
 const sessions = ref<ChatSession[]>([])
 const messages = ref<LocalMessage[]>([])
 const selectedCirculars = ref<CircularSummary[]>([])
+const selectedLaws = ref<LawSummary[]>([])
 const searchResults = ref<CircularSummary[]>([])
+const lawResults = ref<LawSummary[]>([])
 const currentSessionId = ref<string | null>(null)
 const contextQuery = ref('')
 const sessionFilter = ref('')
+/** What a search of every conversation found; null until it has answered. */
+const foundSessions = ref<ChatSession[] | null>(null)
+const SESSION_PAGE = 50
+const sessionLimit = ref(SESSION_PAGE)
+/** The conversation on screen, which may be older than the list reaches. */
+const openedSession = ref<ChatSession | null>(null)
 const sessionsLoading = ref(false)
 const sessionLoading = ref(false)
 const searchLoading = ref(false)
@@ -84,6 +97,7 @@ interface Turn {
   /** The conversation as asked, for putting it back on screen. */
   messages: LocalMessage[]
   circulars: CircularSummary[]
+  laws: LawSummary[]
   answer: LocalMessage
   steps: TurnStep[]
   activity: string
@@ -116,14 +130,38 @@ let sessionsTimer: number | undefined
 
 let searchTimer: number | undefined
 let contextSearchController: AbortController | null = null
+let sessionSearchTimer: number | undefined
+let sessionSearchController: AbortController | null = null
 let sessionLoadEpoch = 0
 let loadingSessionId: string | null = null
-const hasContext = computed(() => selectedCirculars.value.length > 0)
-const activeSession = computed(() => sessions.value.find((session) => session.id === currentSessionId.value) || null)
+/** Laws first, as there are few of them, unless a circular's number is being typed. */
+const resultKinds = computed(() => (
+  /\bcircular|\bno\b|\d\s+of\s+\d{2}/i.test(contextQuery.value) ? ['circulars', 'laws'] : ['laws', 'circulars']
+))
+
+/** What the chips show: every attached document, of either kind. */
+const attachments = computed(() => [
+  ...selectedCirculars.value.map((circular) => ({
+    id: circular.id,
+    to: `/circulars/${encodeURIComponent(circular.id)}`,
+    label: circular.reference || displayTitle(circular.title),
+    title: displayTitle(circular.title),
+  })),
+  ...selectedLaws.value.map((law) => ({
+    id: law.id,
+    to: `/laws/${encodeURIComponent(law.id)}`,
+    label: lawName(law),
+    title: law.parent_title ? `${displayTitle(law.parent_title)}, ${lawName(law)}` : lawName(law),
+  })),
+])
+const hasContext = computed(() => attachments.value.length > 0)
+const activeSession = computed(() =>
+  sessions.value.find((session) => session.id === currentSessionId.value)
+  || (openedSession.value?.id === currentSessionId.value ? openedSession.value : null))
 const activeSessionIsWorkspace = computed(() => activeSession.value?.session_type === 'workspace')
 const contextModeLabel = computed(() => {
   if (activeSessionIsWorkspace.value) return `${selectedCirculars.value.length} workspace pins`
-  return hasContext.value ? `${selectedCirculars.value.length} attached` : 'Whole corpus'
+  return hasContext.value ? `${attachments.value.length} attached` : 'Whole corpus'
 })
 const contextModeHint = computed(() =>
   hasContext.value
@@ -177,7 +215,8 @@ function chatGroupLabel(session: ChatSession): string {
 const sessionGroups = computed(() => {
   const needle = sessionFilter.value.trim().toLowerCase()
   const visible = needle
-    ? sessions.value.filter((session) => (session.title || 'New chat').toLowerCase().includes(needle))
+    ? foundSessions.value
+      ?? sessions.value.filter((session) => (session.title || 'New chat').toLowerCase().includes(needle))
     : sessions.value
 
   const groups: { label: string; sessions: ChatSession[] }[] = []
@@ -196,6 +235,33 @@ const sessionGroups = computed(() => {
 const visibleSessionCount = computed(() =>
   sessionGroups.value.reduce((total, group) => total + group.sessions.length, 0),
 )
+
+/** A full page of conversations means there may be older ones. */
+const hasOlderSessions = computed(() => !sessionFilter.value.trim()
+  && sessions.value.filter((session) => !isWorkspaceSession(session)).length >= sessionLimit.value)
+
+async function showOlderSessions() {
+  sessionLimit.value += SESSION_PAGE
+  await loadSessions()
+}
+
+async function searchSessions() {
+  sessionSearchController?.abort()
+  const query = sessionFilter.value.trim()
+  if (!query) {
+    foundSessions.value = null
+    return
+  }
+  const controller = new AbortController()
+  sessionSearchController = controller
+  try {
+    const found = await searchChatSessions(query, controller.signal)
+    if (controller === sessionSearchController) foundSessions.value = found
+  } catch {
+    // The list's own titles still match, which is what is shown without an answer.
+    if (controller === sessionSearchController) foundSessions.value = null
+  }
+}
 
 async function handleCitationClick(event: MouseEvent) {
   const target = event.target instanceof Element ? event.target.closest<HTMLAnchorElement>('a[data-document-link="true"]') : null
@@ -230,7 +296,7 @@ async function handleCitationClick(event: MouseEvent) {
 }
 
 function isSelected(id: string): boolean {
-  return selectedCirculars.value.some((item) => item.id === id)
+  return attachments.value.some((item) => item.id === id)
 }
 
 function addContext(circular: CircularSummary) {
@@ -244,16 +310,28 @@ function addContext(circular: CircularSummary) {
   selectedCirculars.value = [...selectedCirculars.value, circular]
 }
 
+function addLaw(law: LawSummary) {
+  if (activeSessionIsWorkspace.value || isSelected(law.id)) return
+  selectedLaws.value = [...selectedLaws.value, law]
+}
+
+function clearContext() {
+  selectedCirculars.value = []
+  selectedLaws.value = []
+}
+
 function removeContext(id: string) {
   if (activeSessionIsWorkspace.value) {
     return
   }
   selectedCirculars.value = selectedCirculars.value.filter((item) => item.id !== id)
+  selectedLaws.value = selectedLaws.value.filter((item) => item.id !== id)
 }
 
 function clearContextSearch() {
   contextQuery.value = ''
   searchResults.value = []
+  lawResults.value = []
 }
 
 function updatePinnedState() {
@@ -331,7 +409,10 @@ function isAnswering(session: ChatSession): boolean {
 /** Take the shown turn off screen. If it is still running, it keeps what it needs to be
     shown again. */
 function leaveTurn() {
-  if (shownTurn.value?.running) shownTurn.value.circulars = selectedCirculars.value
+  if (shownTurn.value?.running) {
+    shownTurn.value.circulars = selectedCirculars.value
+    shownTurn.value.laws = selectedLaws.value
+  }
   shownTurn.value = null
 }
 
@@ -351,6 +432,7 @@ async function showTurn(turn: Turn) {
   currentSessionId.value = turn.sessionId
   messages.value = turn.messages
   selectedCirculars.value = turn.circulars
+  selectedLaws.value = turn.laws
   errorMessage.value = ''
   stoppedNotice.value = false
   editingMessageId.value = null
@@ -369,7 +451,7 @@ async function loadSessions() {
   sessionsLoading.value = true
 
   try {
-    sessions.value = await getChatSessions()
+    sessions.value = await getChatSessions(sessionLimit.value)
   } catch (error) {
     toast.add({
       severity: 'error',
@@ -409,6 +491,7 @@ async function loadSession(sessionId: string, options: { silent?: boolean } = {}
       editingMessageId.value = null
     }
     currentSessionId.value = data.id
+    openedSession.value = data
     if (silent && messages.value.length) {
       // Preserve existing DOM keys so reconciliation patches the finished bubble in place
       // instead of unmounting the thread and replaying the entry animation on every row.
@@ -424,6 +507,7 @@ async function loadSession(sessionId: string, options: { silent?: boolean } = {}
       messages.value = data.messages
     }
     selectedCirculars.value = data.circulars || []
+    selectedLaws.value = data.laws || []
     clearContextSearch()
     renamingSessionId.value = null
     preloadCircularCitations(messages.value)
@@ -460,7 +544,7 @@ function newSession() {
   leaveTurn()
   currentSessionId.value = null
   messages.value = []
-  selectedCirculars.value = []
+  clearContext()
   composerRef.value?.clear()
   errorMessage.value = ''
   stoppedNotice.value = false
@@ -653,17 +737,12 @@ async function deleteMessage(message: LocalMessage) {
   }
 }
 
-async function searchCirculars() {
+async function searchDocuments() {
   contextSearchController?.abort()
-  if (activeSessionIsWorkspace.value) {
-    searchResults.value = []
-    searchLoading.value = false
-    return
-  }
-
   const query = contextQuery.value.trim()
-  if (query.length < 2) {
+  if (activeSessionIsWorkspace.value || query.length < 2) {
     searchResults.value = []
+    lawResults.value = []
     searchLoading.value = false
     return
   }
@@ -672,45 +751,46 @@ async function searchCirculars() {
   contextSearchController = controller
   searchLoading.value = true
 
-  try {
-    const response = await getCircularSearch({ q: query, page: 1, per_page: 8 }, controller.signal)
-    if (controller !== contextSearchController) return
-    searchResults.value = response.items
-  } catch {
-    if (controller !== contextSearchController) return
-    searchResults.value = []
-  } finally {
-    if (controller === contextSearchController) {
-      searchLoading.value = false
-    }
-  }
+  // Each on its own: one failing is no reason to hide what the other found.
+  const [circulars, laws] = await Promise.allSettled([
+    getCircularSearch({ q: query, page: 1, per_page: 8 }, controller.signal),
+    getLaws({ q: query, per_page: 3 }, controller.signal),
+  ])
+  if (controller !== contextSearchController) return
+  searchResults.value = circulars.status === 'fulfilled' ? circulars.value.items : []
+  // A listing row that is a circular is found as the circular.
+  lawResults.value = laws.status === 'fulfilled' ? laws.value.items.filter((law) => !law.circular_id) : []
+  searchLoading.value = false
 }
 
-async function loadCircularContextFromQuery() {
-  const raw = route.query.circular_ids
-  const value = Array.isArray(raw) ? raw.join(',') : raw
-  if (!value) {
-    return
-  }
-
-  const ids = value
+/** Attach what a link asked for: `/chat?circular_ids=…` or `/chat?law_ids=…`. */
+async function loadContextFromQuery() {
+  const idsIn = (raw: typeof route.query[string]) => (Array.isArray(raw) ? raw.join(',') : raw || '')
     .split(',')
     .map((item) => item.trim())
     .filter((id) => id && !isSelected(id))
+  const circularIds = idsIn(route.query.circular_ids)
+  const lawIds = idsIn(route.query.law_ids)
+  if (!route.query.circular_ids && !route.query.law_ids) return
 
-  const settled = await Promise.allSettled(ids.map((id) => getCircularDetail(id)))
+  const settled = await Promise.allSettled([
+    ...circularIds.map(async (id) => addContext(await getCircularDetail(id))),
+    ...lawIds.map(async (id) => {
+      const law = await getLawDetail(id)
+      if (law.circular_id) addContext(await getCircularDetail(law.circular_id))
+      else addLaw(law)
+    }),
+  ])
   settled.forEach((result, index) => {
-    if (result.status === 'fulfilled') {
-      addContext(result.value)
-    } else {
-      const error = result.reason
-      toast.add({
-        severity: 'warn',
-        summary: 'Context skipped',
-        detail: error instanceof Error ? error.message : `Unable to load circular ${ids[index]}.`,
-        life: 5000,
-      })
-    }
+    if (result.status === 'fulfilled') return
+    toast.add({
+      severity: 'warn',
+      summary: 'Context skipped',
+      detail: result.reason instanceof Error
+        ? result.reason.message
+        : `Unable to load document ${[...circularIds, ...lawIds][index]}.`,
+      life: 5000,
+    })
   })
 
   if (isHeadingTo('/chat')) await router.replace({ path: '/chat' })
@@ -756,7 +836,7 @@ watch([sessions, runningTurns], () => {
   if (!sessions.value.some((session) => session.running && !runningTurnFor(session.id))) return
   sessionsTimer = window.setTimeout(async () => {
     try {
-      sessions.value = await getChatSessions()
+      sessions.value = await getChatSessions(sessionLimit.value)
     } catch {
       sessions.value = [...sessions.value]
     }
@@ -777,10 +857,13 @@ async function generateMessage(
   errorMessage.value = ''
   stoppedNotice.value = false
   editingMessageId.value = null
-  const circularIds = replaceMessage?.circular_ids?.length
-    && !activeSessionIsWorkspace.value
-    ? replaceMessage.circular_ids
-    : selectedCirculars.value.map((item) => item.id)
+  // A question asked again keeps what it was first asked about.
+  const asBefore = !activeSessionIsWorkspace.value
+    && (replaceMessage?.circular_ids?.length || replaceMessage?.law_ids?.length)
+    ? replaceMessage
+    : null
+  const circularIds = asBefore ? asBefore.circular_ids ?? [] : selectedCirculars.value.map((item) => item.id)
+  const lawIds = asBefore ? asBefore.law_ids ?? [] : selectedLaws.value.map((item) => item.id)
 
   const asked: LocalMessage[] = replaceMessage
     ? [
@@ -794,6 +877,7 @@ async function generateMessage(
         role: 'user',
         content: text,
         circular_ids: circularIds,
+        law_ids: lawIds,
         pending: false,
       },
     ]
@@ -802,6 +886,7 @@ async function generateMessage(
       message: text,
       session_id: turn.sessionId,
       circular_ids: circularIds,
+      law_ids: lawIds,
       replace_message_id: replaceMessage?.id,
     },
     handlers,
@@ -822,6 +907,7 @@ function newTurn(sessionId: string | null, asked: LocalMessage[]): Turn {
     sessionId,
     messages: [],
     circulars: selectedCirculars.value,
+    laws: selectedLaws.value,
     answer: { id: `assistant-${Date.now()}`, role: 'assistant', content: '', pending: true },
     steps: [],
     activity: 'Thinking',
@@ -1079,8 +1165,16 @@ watch(contextQuery, () => {
     window.clearTimeout(searchTimer)
   }
   searchTimer = window.setTimeout(() => {
-    void searchCirculars()
+    void searchDocuments()
   }, 250)
+})
+
+// The list is read again after a rename, a delete or a new answer, which can each change
+// what a search should show.
+watch([sessionFilter, sessions], ([, now], [, before]) => {
+  window.clearTimeout(sessionSearchTimer)
+  if (!sessionFilter.value.trim()) void searchSessions()
+  else sessionSearchTimer = window.setTimeout(() => void searchSessions(), now === before ? 250 : 0)
 })
 
 watch(selectedCirculars, (circulars) => {
@@ -1119,7 +1213,7 @@ onMounted(async () => {
     return
   }
   if (await loadWorkspaceSessionFromQuery()) return
-  await loadCircularContextFromQuery()
+  await loadContextFromQuery()
   await scrollToBottom(true)
   focusComposer()
 })
@@ -1131,8 +1225,8 @@ onActivated(async () => {
     if (!isHeadingTo('/chat')) return
     if (await loadWorkspaceSessionFromQuery()) return
   }
-  if (route.query.circular_ids) {
-    await loadCircularContextFromQuery()
+  if (route.query.circular_ids || route.query.law_ids) {
+    await loadContextFromQuery()
   } else if (currentSessionId.value && !route.params.sessionId) {
     // The sidebar links to /chat, but the open conversation is still the one on screen.
     void router.replace(`/chat/${encodeURIComponent(currentSessionId.value)}`)
@@ -1146,7 +1240,9 @@ onBeforeUnmount(() => {
   window.clearInterval(elapsedTimer)
   window.clearTimeout(searchTimer)
   window.clearTimeout(sessionsTimer)
+  window.clearTimeout(sessionSearchTimer)
   contextSearchController?.abort()
+  sessionSearchController?.abort()
   runningTurns.value.forEach((turn) => {
     turn.discarded = true
     turn.controller.abort()
@@ -1171,19 +1267,19 @@ onBeforeUnmount(() => {
         @click="newSession"
       />
 
-      <div v-if="sessions.length > 6" class="sbp-search-field rail-search-field">
+      <div v-if="sessions.length > 6 || sessionFilter" class="sbp-search-field rail-search-field">
         <i class="pi pi-search" />
         <input
           v-model="sessionFilter"
           type="search"
-          placeholder="Filter conversations"
-          aria-label="Filter conversations"
+          placeholder="Search conversations"
+          aria-label="Search conversations"
         >
         <button
           v-if="sessionFilter"
           type="button"
           class="sbp-search-clear"
-          aria-label="Clear conversation filter"
+          aria-label="Clear conversation search"
           @click="sessionFilter = ''"
         ><i class="pi pi-times" /></button>
       </div>
@@ -1237,6 +1333,7 @@ onBeforeUnmount(() => {
                     {{ sessionDate(session) }}
                   </template>
                 </span>
+                <span v-if="session.snippet" class="sbp-row-sub session-snippet">{{ session.snippet }}</span>
               </button>
               <div class="session-item-actions">
                 <Button
@@ -1254,6 +1351,13 @@ onBeforeUnmount(() => {
             </template>
           </div>
         </template>
+        <button
+          v-if="hasOlderSessions"
+          type="button"
+          class="session-older"
+          :disabled="sessionsLoading"
+          @click="showOlderSessions"
+        >{{ sessionsLoading ? 'Loading…' : 'Show older conversations' }}</button>
       </div>
 
       <Menu id="session-actions-menu" ref="sessionMenu" :model="sessionMenuItems" popup />
@@ -1288,8 +1392,8 @@ onBeforeUnmount(() => {
             <input
               v-model="contextQuery"
               type="search"
-              placeholder="Attach circulars for a narrower answer"
-              aria-label="Search circulars to attach as context"
+              placeholder="Attach circulars or laws for a narrower answer"
+              aria-label="Search circulars and laws to attach as context"
             >
             <button
               v-if="contextQuery"
@@ -1316,52 +1420,84 @@ onBeforeUnmount(() => {
           />
         </div>
 
-        <div v-if="selectedCirculars.length" class="context-chip-list">
+        <div v-if="hasContext" class="context-chip-list">
           <RouterLink
-            v-for="circular in selectedCirculars"
-            :key="circular.id"
+            v-for="attached in attachments"
+            :key="attached.id"
             class="context-chip"
-            :to="`/circulars/${encodeURIComponent(circular.id)}`"
-            :title="displayTitle(circular.title)"
+            :to="attached.to"
+            :title="attached.title"
           >
-            <span>{{ circular.reference || displayTitle(circular.title) }}</span>
+            <span>{{ attached.label }}</span>
             <button
               v-if="!activeSessionIsWorkspace"
               type="button"
-              :aria-label="`Remove ${displayTitle(circular.title)}`"
-              @click.prevent.stop="removeContext(circular.id)"
+              :aria-label="`Remove ${attached.title}`"
+              @click.prevent.stop="removeContext(attached.id)"
             >
               <i class="pi pi-times" />
             </button>
           </RouterLink>
           <button
-            v-if="!activeSessionIsWorkspace && selectedCirculars.length > 1"
+            v-if="!activeSessionIsWorkspace && attachments.length > 1"
             type="button"
             class="context-clear-all"
-            @click="selectedCirculars = []"
+            @click="clearContext"
           >Clear all</button>
         </div>
 
         <div v-if="searchLoading" class="context-search-state">
           <i class="pi pi-spin pi-spinner" />
-          <span>Searching circulars</span>
+          <span>Searching circulars and laws</span>
         </div>
 
-        <div v-else-if="!activeSessionIsWorkspace && searchResults.length" class="context-results">
-          <button
-            v-for="result in searchResults"
-            :key="result.id"
-            type="button"
-            class="circular-result-item"
-            :class="{ 'is-attached': isSelected(result.id) }"
-            :disabled="isSelected(result.id)"
-            @click="addContext(result)"
-          >
-            <span class="result-select result-action-icon">
-              <i class="pi" :class="isSelected(result.id) ? 'pi-check' : 'pi-plus'" />
-            </span>
-            <CircularResultContent :circular="result" />
-          </button>
+        <div
+          v-else-if="!activeSessionIsWorkspace && (searchResults.length || lawResults.length)"
+          class="context-results"
+        >
+          <template v-for="kind in resultKinds" :key="kind">
+            <template v-if="kind === 'laws' && lawResults.length">
+              <p class="context-results-label">Laws &amp; regulations</p>
+              <button
+                v-for="law in lawResults"
+                :key="law.id"
+                type="button"
+                class="circular-result-item"
+                :class="{ 'is-attached': isSelected(law.id) }"
+                :disabled="isSelected(law.id)"
+                @click="addLaw(law)"
+              >
+                <span class="result-select result-action-icon">
+                  <i class="pi" :class="isSelected(law.id) ? 'pi-check' : 'pi-plus'" />
+                </span>
+                <span class="result-content">
+                  <strong>{{ lawName(law) }}</strong>
+                  <span class="result-topline">
+                    <span class="result-reference">
+                      {{ law.parent_title ? displayTitle(law.parent_title) : lawTypeLabel(law.doc_type) }}
+                    </span>
+                  </span>
+                </span>
+              </button>
+            </template>
+            <template v-else-if="kind === 'circulars' && searchResults.length">
+              <p class="context-results-label">Circulars</p>
+              <button
+                v-for="result in searchResults"
+                :key="result.id"
+                type="button"
+                class="circular-result-item"
+                :class="{ 'is-attached': isSelected(result.id) }"
+                :disabled="isSelected(result.id)"
+                @click="addContext(result)"
+              >
+                <span class="result-select result-action-icon">
+                  <i class="pi" :class="isSelected(result.id) ? 'pi-check' : 'pi-plus'" />
+                </span>
+                <CircularResultContent :circular="result" />
+              </button>
+            </template>
+          </template>
         </div>
       </header>
 
@@ -1383,7 +1519,7 @@ onBeforeUnmount(() => {
           <h2>Ask SBPEye about SBP circulars and laws</h2>
           <p>
             {{ hasContext
-              ? 'Your attached circulars are searched first. Ask a question, or try one of these:'
+              ? 'Your attached documents are searched first. Ask a question, or try one of these:'
               : 'Answers search every circular and the laws & regulations. Attach documents above to narrow the scope, or try one of these:' }}
           </p>
           <div class="chat-empty-prompts">
@@ -1490,7 +1626,7 @@ onBeforeUnmount(() => {
         ref="composerRef"
         :sending="sending"
         :loading="sessionLoading"
-        :placeholder="hasContext ? 'Ask about the attached circulars' : 'Ask about SBP circulars and regulations'"
+        :placeholder="hasContext ? 'Ask about the attached documents' : 'Ask about SBP circulars and regulations'"
         @send="generateMessage($event)"
         @stop="stopGeneration"
       />

@@ -128,8 +128,8 @@ _SEARCH_CORPUS_DESCRIPTION = (
 # Said only on a turn that has a selection: on any other turn `scope` has nothing to
 # search, and a schema that describes it reads as a capability (see `tools_for_turn`).
 _SEARCH_SCOPE_DESCRIPTION = (
-    "\nSCOPE. `scope: 'selected'` searches only the circulars selected for this "
-    "chat — their complete text and attachments — and returns `results`, the "
+    "\nSCOPE. `scope: 'selected'` searches only the circulars and laws selected for "
+    "this chat — their complete text, attachments and parts — and returns `results`, the "
     "matched passages. Use it when the passages already in your context do not "
     "carry enough detail; attachment content is not unavailable merely because it "
     "was not included there."
@@ -152,7 +152,7 @@ def _search_corpus_tool(*, scoped: bool) -> dict:
         properties["scope"] = {
             "type": "string",
             "enum": ["corpus", "selected"],
-            "description": "'corpus' (default) searches everything; 'selected' searches only the circulars selected for this chat",
+            "description": "'corpus' (default) searches everything; 'selected' searches only the documents selected for this chat",
             "default": "corpus",
         }
         description += _SEARCH_SCOPE_DESCRIPTION
@@ -433,7 +433,7 @@ TOOLS = [
 _SEARCH_CORPUS_UNSCOPED = _search_corpus_tool(scoped=False)
 
 def tools_for_turn(
-    selected_circular_ids: list[str] | None, db: Session | None = None,
+    selected_ids: list[str] | None, db: Session | None = None,
 ) -> list[dict]:
     """The tool schema for one chat turn, minus what this turn cannot serve.
 
@@ -461,7 +461,7 @@ def tools_for_turn(
     given, and the scope check is what makes the selected-document scope a fact rather
     than a request.
     """
-    tools = [TOOLS[0] if selected_circular_ids else _SEARCH_CORPUS_UNSCOPED]
+    tools = [TOOLS[0] if selected_ids else _SEARCH_CORPUS_UNSCOPED]
     tools += [_OPEN_DOCUMENT_TOOL, _LIST_DOCUMENTS_TOOL]
     if values_coverage(db) >= VALUES_TOOL_MIN_COVERAGE:
         tools.append(_QUERY_VALUES_TOOL)
@@ -579,7 +579,7 @@ prose. Economic data has no handle."""
 
 
 def chat_system_prompt(circulars_context: str | None = None, *, offers_economic_data: bool = False) -> str:
-    """The system prompt for a chat turn, with or without pre-selected circulars.
+    """The system prompt for a chat turn, with or without pre-selected documents.
 
     Both branches compose `_CITATION_RULES`, `_CHART_RULES` and `_ANSWER_CONTRACT` so the only text
     that differs between them is the framing and the tool routing, which is the only
@@ -589,24 +589,26 @@ def chat_system_prompt(circulars_context: str | None = None, *, offers_economic_
     routing = _ECONOMIC_DATA_ROUTING if offers_economic_data else ""
     if circulars_context:
         return f"""You are an expert assistant for analyzing State Bank of Pakistan (SBP) circulars and regulations.
-You have been provided with pre-selected circulars as context below. Answer primarily from these,
-but you also have tools to search the database if the user asks about circulars not covered here.
+You have been provided with pre-selected documents (circulars, laws or regulations) as context
+below. Answer primarily from these, but you also have tools to search the database if the user
+asks about something they do not cover.
 
 {_CITATION_RULES}
 
 TOOLS
 - Be precise and highlight regulatory differences when comparing circulars.
 - Use search_corpus with scope "selected" when the included passages do not contain enough
-detail. It searches the complete selected circulars and their attachments. Do not claim
-attachment content is unavailable merely because it was not included in the initial context.
-- Use open_document to read a page, section or annexure of a selected circular directly.
+detail. It searches the complete selected circulars with their attachments, and the complete
+selected laws with their parts. Do not claim content is unavailable merely because it was not
+included in the initial context.
+- Use open_document to read a page, section or annexure of a selected document directly.
 - Search the whole corpus only when the user explicitly requests broader research.{routing}
 
 {_CHART_RULES}
 
 {_ANSWER_CONTRACT}
 
-Pre-selected circulars:
+Pre-selected documents:
 {circulars_context}"""
     return f"""You are an expert assistant for SBP circulars and regulations.
 The database holds two corpora: SBP circulars and circular letters, and the laws corpus —

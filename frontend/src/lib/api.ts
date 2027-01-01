@@ -665,6 +665,8 @@ export interface ChatSession {
   updated_at?: string | null
   /** An answer is being written there, whichever page asked. */
   running?: boolean
+  /** From a search: what was said there, when that is what matched. */
+  snippet?: string | null
 }
 
 export interface ChatMessage {
@@ -672,6 +674,7 @@ export interface ChatMessage {
   role: 'user' | 'assistant' | string
   content: string
   circular_ids?: string[]
+  law_ids?: string[]
   /** The research steps behind this answer, named but not filled in. What each one
       found is fetched when a reader opens it — see `getChatMessageStep`. */
   steps?: { label: string }[]
@@ -731,6 +734,8 @@ export interface ChatSessionDetail {
   pinned_count?: number
   messages: ChatMessage[]
   circulars: CircularSummary[]
+  /** Attached laws. A workspace has none: its selection is its pins. */
+  laws?: LawSummary[]
   running?: boolean
   /** Seconds the answer has been running. */
   running_for?: number | null
@@ -1705,8 +1710,14 @@ export async function testEmbeddingConnection(): Promise<Record<string, unknown>
   })
 }
 
-export async function getChatSessions(): Promise<ChatSession[]> {
-  return requestJson<ChatSession[]>('/chat/sessions')
+/** Every workspace, then the newest `limit` conversations. */
+export async function getChatSessions(limit: number): Promise<ChatSession[]> {
+  return requestJson<ChatSession[]>(`/chat/sessions${toQueryString({ limit })}`)
+}
+
+/** Conversations that say every word of `q`, of any age: at most the newest 50, and workspaces. */
+export async function searchChatSessions(q: string, signal?: AbortSignal): Promise<ChatSession[]> {
+  return requestJson<ChatSession[]>(`/chat/sessions/search${toQueryString({ q })}`, { signal })
 }
 
 export async function getChatSession(sessionId: string): Promise<ChatSessionDetail> {
@@ -1811,6 +1822,7 @@ export async function streamChatMessage(
     message: string
     session_id?: string | null
     circular_ids?: string[]
+    law_ids?: string[]
     replace_message_id?: string
   },
   handlers: AnswerHandlers,

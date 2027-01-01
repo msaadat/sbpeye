@@ -78,16 +78,16 @@ def check_answer(
     sent_text_keys: Mapping[str, Collection[str]],
     sent_passages: Mapping[str, Collection[str]],
     listed_documents: Collection[tuple[str, str]],
-    selected_circular_ids: Collection[str] = (),
+    selected_ids: Collection[str] = (),
 ) -> list[dict[str, Any]]:
     """The warnings for one finished answer, most severe first. Empty when it passes."""
     cited = cited_documents(answer)
     if not cited:
         return []
     read = set(sent_text_keys) | {owner for owner, keys in sent_passages.items() if keys}
-    read |= set(selected_circular_ids)
+    read |= set(selected_ids)
     warnings = _supersession(answer, db, cited) + _grounding(
-        db, cited, sent_text_keys, sent_passages, listed_documents, selected_circular_ids,
+        db, cited, sent_text_keys, sent_passages, listed_documents, selected_ids,
         _lineage(db, cited, read),
     )
     order = {"high": 0, "medium": 1, "low": 2}
@@ -145,7 +145,7 @@ def _grounding(
             grounded = (
                 identifier in sent_text_keys
                 or bool(sent_passages.get(identifier))
-                or (kind == "circular" and identifier in selected)
+                or identifier in selected
             )
         else:
             owner = owners.get(identifier)

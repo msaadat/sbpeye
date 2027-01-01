@@ -2,6 +2,7 @@
 
 import json
 import re
+from collections.abc import Collection
 from datetime import datetime
 from itertools import zip_longest
 from typing import Any
@@ -419,6 +420,10 @@ class CorpusTools:
     clip against a quarter of it, in tokens) and `_search_allowance_chars()` (one search
     response's characters).
     """
+
+    # The laws attached to the chat, beside the circulars its calls pass in. Set by the chat
+    # routes; the MCP server has no selection.
+    selected_law_ids: Collection[str] = ()
 
     def __init__(self) -> None:
         self._sent_text_keys: dict[str, list[str]] = {}
@@ -898,17 +903,17 @@ class CorpusTools:
             if name == "search_selected_documents":
                 from ..chat_retrieval import ScopedChatRetriever
 
-                if not selected_circular_ids:
-                    return json.dumps({"error": "No circulars are selected for this chat"})
+                if not selected_circular_ids and not self.selected_law_ids:
+                    return json.dumps({"error": "No documents are selected for this chat"})
                 query = str(arguments.get("query", "")).strip()
                 if not query:
                     return json.dumps({"error": "No search query provided"})
                 limit = max(1, min(int(arguments.get("limit", 5)), 10))
-                retriever = ScopedChatRetriever(db, selected_circular_ids)
+                retriever = ScopedChatRetriever(db, selected_circular_ids or [], self.selected_law_ids)
                 # One ledger set across the selection: chunk ids carry their document,
                 # so a set per circular buys nothing here.
                 sent = set().union(
-                    *(self._sent_passages.get(cid, set()) for cid in retriever.circular_ids)
+                    *(self._sent_passages.get(cid, set()) for cid in retriever.owner_ids)
                 )
                 results = retriever.search(
                     query,

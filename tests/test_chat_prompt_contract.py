@@ -78,7 +78,7 @@ def test_the_selected_branch_still_embeds_its_context(client):
     """Composition must not displace what the selected-circulars branch exists to carry."""
     prompt = client._chat_system_prompt("Circular A: the body text")
     assert "Circular A: the body text" in prompt
-    assert "Pre-selected circulars:" in prompt
+    assert "Pre-selected documents:" in prompt
 
 
 def test_no_prompt_advertises_a_tool_its_path_cannot_call(client):
@@ -181,7 +181,7 @@ def test_the_scope_guard_survives_the_schema_change(client, name, arguments):
     retrieve from.
     """
     result = client._execute_tool(name, arguments, None, None, "")
-    assert "No circulars are selected for this chat" in result
+    assert "No documents are selected for this chat" in result
 
 
 def test_the_evidence_header_is_charged_to_the_budget_it_appears_under():

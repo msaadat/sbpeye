@@ -806,7 +806,9 @@ class ChatSession(AppBase):
     # every user, which is the safe direction to fail.
     user_id = Column(String, index=True, nullable=True)
     title = Column(String, nullable=True)
+    # What is attached to the conversation, as JSON lists of ids.
     circular_ids = Column(Text, nullable=True)
+    law_ids = Column(Text, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
@@ -824,6 +826,7 @@ class ChatMessage(AppBase):
     role = Column(String, nullable=False)
     content = Column(Text, nullable=False)
     circular_ids = Column(Text, nullable=True)
+    law_ids = Column(Text, nullable=True)
     # The research steps behind an assistant turn, as a JSON list of the digests
     # `chat_steps.build_step` produces — one per tool call, in execution order. Kept
     # with the message rather than derived on read because the tool payloads they

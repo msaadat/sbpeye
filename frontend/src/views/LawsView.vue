@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { buildLawTree, byAuthority, SERIES_BY_TITLE, seriesKey } from '@/lib/lawSeries'
 import { displayTitle } from '@/lib/displayTitle'
+import { lawPartLabel as partLabelOf, lawTypeLabel as typeLabel } from '@/lib/lawName'
 import { machineReadNote } from '@/lib/machineRead'
 import { formatDate as formatCalendarDate, formatMonth } from '@/lib/formatDate'
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
@@ -592,19 +593,8 @@ function capitalize(value: string): string {
   return value.charAt(0).toUpperCase() + value.slice(1)
 }
 
-function typeLabel(value?: string | null): string {
-  if (!value) return 'Document'
-  return capitalize(value)
-}
-
 function isContainer(doc: LawSummary): boolean {
   return holdingsById.value.has(doc.id)
-}
-
-/** Some parts are titled with their own label ("NBFCs"); repeating it reads as a stutter. */
-function partLabelOf(doc: { part_label?: string | null; display_title: string }): string {
-  const label = doc.part_label
-  return !label || label === doc.display_title ? '' : label
 }
 
 interface MatchGroup {
@@ -1244,6 +1234,16 @@ onBeforeUnmount(() => {
               aria-label="Export checklist to Excel"
               title="Export the obligations checklist"
               @click="exportChecklist"
+            />
+            <Button
+              v-if="currentVersion || isCollection"
+              icon="pi pi-comments"
+              text
+              rounded
+              severity="secondary"
+              aria-label="Open in chat"
+              title="Open in chat"
+              @click="router.push({ path: '/chat', query: { law_ids: detail.id } })"
             />
             <a
               v-if="fileUrl"

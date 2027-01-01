@@ -31,6 +31,7 @@ EXPECTED_ROUTES = {
     ("GET", "/api/ai/jobs/{job_id}"),
     ("GET", "/api/app/status"),
     ("GET", "/api/chat/sessions"),
+    ("GET", "/api/chat/sessions/search"),
     ("GET", "/api/chat/sessions/{session_id}"),
     ("GET", "/api/chat/sessions/{session_id}/messages/{message_id}/steps/{step_index}"),
     ("GET", "/api/circulars/browse"),

@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 from .answer_checks import LISTING_TOOLS, check_answer
 from .chat_charts import resolve_charts
 from .chat_memory import MAX_NOTE_CHARS, research_note
+from .chat_retrieval import attached_laws, law_with_parts
 from .chat_runs import TurnStopped
 from .chat_steps import build_step, failed_step
 from .citation_handles import TOKEN_PATTERN, CitationHandles, StreamExpander
@@ -1033,7 +1034,7 @@ class AIClient(GenerationMixin, CorpusTools):
             circulars_context = handles.to_handles(circulars_context)
             messages = _messages_with_handles(messages, handles)
         system_prompt = self._chat_system_prompt(
-            circulars_context if selected_circular_ids else None,
+            circulars_context if selected_circular_ids or self.selected_law_ids else None,
             offers_economic_data=offers_economic_data,
         )
         return [{"role": "system", "content": system_prompt}] + messages
@@ -1106,7 +1107,10 @@ class AIClient(GenerationMixin, CorpusTools):
                 sent_text_keys=self._sent_text_keys,
                 sent_passages=self._sent_passages,
                 listed_documents=self._listed_documents,
-                selected_circular_ids=selected_circular_ids or (),
+                selected_ids=[
+                    *(selected_circular_ids or ()),
+                    *(part.id for law in attached_laws(db, self.selected_law_ids) for part in law_with_parts(law)),
+                ],
             )
         except Exception as exc:
             emit_event("verification_failed", exception_payload(exc), stage="chat.verify")
@@ -1332,7 +1336,7 @@ class AIClient(GenerationMixin, CorpusTools):
         self._turn_steps = []
         self._turn_round = 0
         # Once per turn: the values gate is a query, and the offer must not change mid-turn.
-        turn_tools = tools_for_turn(selected_circular_ids, db)
+        turn_tools = tools_for_turn([*(selected_circular_ids or ()), *self.selected_law_ids], db)
         self._release_chat_reads(db)
         full_messages = self._chat_full_messages(
             messages, circulars_context, selected_circular_ids, handles,

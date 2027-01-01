@@ -7,6 +7,7 @@ import SelectButton from 'primevue/selectbutton'
 
 import SeriesChart from '@/components/SeriesChart.vue'
 import { getEcoHistory, getEcoIndicators, type EcoHistory, type EcoIndicator } from '@/lib/api'
+import { downloadSeriesCsv } from '@/lib/csv'
 import { formatDay } from '@/views/admin/adminFormat'
 
 const ORDER = ['Policy rate', 'KIBOR', 'Exchange rate', 'Money market', 'Reserves', 'EasyData', 'Auction cut-offs']
@@ -140,7 +141,19 @@ defineExpose({ load })
           </table>
         </div>
       </details>
-      <p class="muted">Source: <a :href="chosen?.source_url" target="_blank" rel="noopener noreferrer">{{ history.source }}</a></p>
+      <div class="history-foot">
+        <span class="muted">Source: <a :href="chosen?.source_url" target="_blank" rel="noopener noreferrer">{{ history.source }}</a></span>
+        <!-- Every value held, whatever period the chart shows; the label says so. -->
+        <Button
+          v-if="history.points.length"
+          label="Download full history (CSV)"
+          icon="pi pi-download"
+          size="small"
+          severity="secondary"
+          outlined
+          @click="downloadSeriesCsv(history, history.points)"
+        />
+      </div>
     </template>
   </Dialog>
 </template>
@@ -250,13 +263,21 @@ defineExpose({ load })
   font-size: var(--sbp-fs-meta);
 }
 
-.history-head {
+.history-head,
+.history-foot {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 0.5rem 1rem;
+}
+
+.history-head {
   margin-bottom: 0.75rem;
+}
+
+.history-foot {
+  margin-top: 0.75rem;
 }
 
 .values {

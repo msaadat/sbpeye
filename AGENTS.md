@@ -227,8 +227,9 @@ figures, not a real one under the wrong label. `resolve_charts` runs before an a
 every path, partial answers included; it writes a full spec marked `checked`, which is the only kind
 the page draws, or a sentence saying why the chart is missing. That sentence must not repeat the
 refused figure, and `_CHART_RULES` must contain no figures, because either would then pass the check.
-Copies and exports get words and tables (`charts_as_text`, `chartsAsText`). Pinned by
-`tests/test_chat_charts.py`.
+Copies and exports get words and tables (`charts_as_text`, `chartsAsText`); the values themselves
+come from the chart's CSV button (`lib/csv.ts`, also used for a rate's full history on the Economic
+data page). Pinned by `tests/test_chat_charts.py`.
 
 **Answer checks (R6, warn-only).** After a turn, both chat routes run
 `AIClient.verify_answer` on the saved answer text (`answer_checks.py`): *grounding* flags a

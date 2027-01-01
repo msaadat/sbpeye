@@ -5,6 +5,7 @@ import Button from 'primevue/button'
 import SeriesChart from '@/components/SeriesChart.vue'
 import { getEcoHistory } from '@/lib/api'
 import { figure, isSeries, withUnit, type ChartSpec } from '@/lib/chatCharts'
+import { downloadCsv, downloadSeriesCsv } from '@/lib/csv'
 
 const props = defineProps<{ chart: ChartSpec | null; pending?: boolean }>()
 
@@ -96,6 +97,16 @@ const table = computed(() => {
   if (series.value) return [...points.value].reverse().map(([date, value]) => ({ label: day(date), value }))
   return items.value?.type === 'pie' && items.value.data.length > MAX_SLICES ? items.value.data : []
 })
+
+/** What the chart was drawn from, including the slices a pie folds into "Other". */
+function saveCsv() {
+  if (series.value) {
+    downloadSeriesCsv({ name: series.value.title, unit: series.value.unit, source: series.value.source }, points.value)
+  } else if (items.value) {
+    const { title, unit, data } = items.value
+    downloadCsv(title, ['Item', 'Value', 'Unit', 'Chart'], data.map((row) => [row.label, row.value, unit, title]))
+  }
+}
 </script>
 
 <template>
@@ -105,6 +116,18 @@ const table = computed(() => {
   </p>
   <figure v-else class="chat-chart">
     <figcaption>
+      <Button
+        v-if="items || points.length > 1"
+        class="chart-csv"
+        label="CSV"
+        icon="pi pi-download"
+        size="small"
+        severity="secondary"
+        text
+        :aria-label="`Download the values of ${chart.title} as CSV`"
+        title="Download these values as CSV"
+        @click="saveCsv"
+      />
       <strong>{{ chart.title }}</strong>
       <span v-if="series">{{ [series.unit, `${day(series.start)} to ${day(series.end)}`].filter(Boolean).join(' · ') }}</span>
       <span v-else-if="chart.unit">{{ chart.unit }}</span>
@@ -182,11 +205,22 @@ const table = computed(() => {
 
 figcaption {
   display: grid;
-  gap: 0.1rem;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 0.1rem 0.75rem;
   font-size: var(--sbp-fs-sm);
 }
 
-figcaption span,
+.chart-csv {
+  grid-area: 1 / 2 / span 2;
+  align-self: start;
+}
+
+figcaption > strong,
+figcaption > span {
+  grid-column: 1;
+}
+
+figcaption > span,
 .chart-note,
 .chart-source,
 .chart-values {

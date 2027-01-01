@@ -293,7 +293,10 @@ _ECONOMIC_DATA_TOOL = {
             "whether it is the bid or the offer; most loans are priced off the offer.\n"
             "Give `start_date` or `end_date` to get `history`. Its first, last, lowest and "
             "highest are exact; `points` may be thinned. If the period asked for starts "
-            "before `first`, say where the data begins. With no `query` it lists what is held."
+            "before `first`, say where the data begins. The policy rate is recorded only when it "
+            "changes, so its `history` has `at_start`, `changes` and `at_end` instead: each value "
+            "was in force every day until the next. Say what the rate was and when it changed; the "
+            "days between are not missing data. With no `query` it lists what is held."
         ),
         "parameters": {
             "type": "object",
@@ -416,7 +419,9 @@ a fence on its own lines, and the app draws it there:
 - That form is for a rate or series over time. `indicator` is the `id` an economic data lookup
 returned. The app reads every stored value itself, so do not list them. Use "line" for a level
 (an interest or exchange rate, an index, a stock) and "bar" for a monthly or yearly flow (remittances,
-a balance). One indicator to a chart.
+a balance). The policy rate is drawn as steps, flat while it did not change.
+- To put several on the same chart, give `"indicators": ["<id>", "<id>"]` in place of `indicator`, with
+"line". They must be in the same unit. Do this when the user asks for them together or to compare them.
 - For any other figures, give them, exactly as the sources state them:
 ```chart
 {"type": "bar", "title": "...", "unit": "...", "data": [{"label": "...", "value": <number>}]}

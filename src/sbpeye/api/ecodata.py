@@ -26,12 +26,18 @@ def list_indicators(db: Session = Depends(get_db)):
 
 @router.get("/api/ecodata/history")
 def indicator_history(id: str, db: Session = Depends(get_db)):
-    """Every stored value of one indicator, oldest first."""
+    """Every stored value of one indicator, oldest first.
+
+    `holds` marks a rate stored only when it changes; its last value is in force to `known_until`.
+    """
     found = next((item for item in economic_data.indicators(db) if item.key == id), None)
     if found is None:
         raise HTTPException(404, "There is no such indicator.")
+    points = economic_data.history(db, found)
+    until = economic_data.known_until(found, points) if found.holds else None
     return {"id": found.key, "name": found.name, "unit": found.unit, "source": found.history_source,
-            "points": [[day.isoformat(), value] for day, value in economic_data.history(db, found)]}
+            "holds": found.holds, "known_until": until.isoformat() if until else None,
+            "points": [[day.isoformat(), value] for day, value in points]}
 
 
 # ------------------------------------------------------------------ the EasyData account

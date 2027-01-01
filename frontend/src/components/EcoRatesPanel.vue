@@ -7,6 +7,7 @@ import SelectButton from 'primevue/selectbutton'
 
 import SeriesChart from '@/components/SeriesChart.vue'
 import { getEcoHistory, getEcoIndicators, type EcoHistory, type EcoIndicator } from '@/lib/api'
+import { inForce } from '@/lib/chartLines'
 import { downloadSeriesCsv } from '@/lib/csv'
 import { formatDay } from '@/views/admin/adminFormat'
 
@@ -56,14 +57,23 @@ const history = ref<EcoHistory | null>(null)
 const historyError = ref('')
 const years = ref(1)
 
-const points = computed(() => {
+/** The period chosen: what is drawn, and the values with the dates SBP gave them. */
+const period = computed(() => {
   const all = history.value?.points ?? []
-  if (!years.value || !all.length) return all
-  const from = new Date(`${all[all.length - 1][0]}T00:00:00Z`)
-  from.setUTCFullYear(from.getUTCFullYear() - years.value)
-  const start = from.toISOString().slice(0, 10)
-  return all.filter(([day]) => day >= start)
+  const end = history.value?.known_until ?? all[all.length - 1]?.[0]
+  if (!end) return { levels: all, observed: all }
+  let start = all[0][0]
+  if (years.value) {
+    const from = new Date(`${end}T00:00:00Z`)
+    from.setUTCFullYear(from.getUTCFullYear() - years.value)
+    start = [start, from.toISOString().slice(0, 10)].sort()[1]
+  }
+  if (history.value?.holds) return inForce(all, start, end)
+  const shown = all.filter(([day]) => day >= start)
+  return { levels: shown, observed: shown }
 })
+const points = computed(() => period.value.levels)
+const lines = computed(() => (history.value ? [{ label: history.value.name, holds: history.value.holds, points: points.value }] : []))
 
 async function show(item: EcoIndicator): Promise<void> {
   chosen.value = item
@@ -128,16 +138,16 @@ defineExpose({ load })
         <span class="muted">{{ chosen?.unit }}</span>
         <SelectButton v-if="history.points.length > 1" v-model="years" :options="RANGES" option-label="label" option-value="years" :allow-empty="false" size="small" aria-label="Period" />
       </div>
-      <SeriesChart v-if="points.length > 1" :points="points" :label="history.name" :unit="history.unit" />
+      <SeriesChart v-if="points.length > 1" :lines="lines" :unit="history.unit" />
       <p v-else class="muted">
         {{ history.points.length ? `Only one past value is held, from ${formatDay(history.points[0][0])}. More are added as SBP publishes them.` : 'No past values are held for this yet.' }}
       </p>
       <details v-if="points.length > 1" class="values">
-        <summary>All {{ points.length.toLocaleString() }} values</summary>
+        <summary>{{ history.holds ? 'Values and when each took effect' : `All ${points.length.toLocaleString()} values` }}</summary>
         <div>
           <table>
             <thead><tr><th>Date</th><th>{{ history.unit || 'Value' }}</th></tr></thead>
-            <tbody><tr v-for="[day, value] in [...points].reverse()" :key="day"><td>{{ formatDay(day) }}</td><td>{{ value.toLocaleString(undefined, { maximumFractionDigits: 4 }) }}</td></tr></tbody>
+            <tbody><tr v-for="[day, value] in [...period.observed].reverse()" :key="day"><td>{{ formatDay(day) }}</td><td>{{ value.toLocaleString(undefined, { maximumFractionDigits: 4 }) }}</td></tr></tbody>
           </table>
         </div>
       </details>
@@ -151,7 +161,7 @@ defineExpose({ load })
           size="small"
           severity="secondary"
           outlined
-          @click="downloadSeriesCsv(history, history.points)"
+          @click="downloadSeriesCsv(history)"
         />
       </div>
     </template>

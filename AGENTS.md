@@ -7,7 +7,7 @@ SBPEye is an independent indexer and search engine for State Bank of Pakistan (S
 ## Tech Stack
 
 - **Backend**: Python 3.12+, FastAPI (served via Uvicorn)
-- **Frontend**: Vue 3 + TypeScript + Vite + Vue Router + Pinia, PrimeVue Aura (SBP green/gold accents, light/dark support)
+- **Frontend**: Vue 3 + TypeScript + Vite + Vue Router + Pinia, PrimeVue Aura (SBP green/gold accents, light/dark support), Chart.js for every chart
 - **Database**: SQLite via SQLAlchemy ORM (file `sbpeye.db` at project root); also hosts the `circulars_fts` FTS5 virtual table used for keyword search
 - **Vector DB**: ChromaDB (persistent, at `chroma_db/`)
 - **Search**: Hybrid engine combining a persistent, incrementally-updated SQLite FTS5 keyword index with ChromaDB vector similarity, fused via Reciprocal Rank Fusion (RRF) with title/department match bonuses
@@ -54,7 +54,7 @@ SBPEye/
 │   ├── chat_memory.py              # What a follow-up is told about the reading behind earlier answers
 │   ├── corpus_tools.py             # Provider-free corpus reads for MCP: CorpusSession, analysis, relationships, files
 │   ├── mcp_server.py               # MCP server mounted at /mcp (read-only tools, audit, rate limits)
-│   ├── economic_data.py            # Looking up rates and series: what chat, MCP and the page read
+│   ├── economic_data.py            # Looking up rates and series, and rates that hold until changed: what chat, MCP and the page read
 │   ├── easydata.py                 # SBP's EasyData: API client, sign-in for the 90-day key, sync
 │   ├── sync_schedule.py            # When the daily circular sync runs (Pakistan time), saved or from env
 │   ├── admin_console.py            # What the admin console shows: counts, lists and activity (reads only)
@@ -219,7 +219,10 @@ system prompt. Pinned by `tests/test_chat_synthesis_budget.py`.
 
 **Charts** (`chat_charts.py`). The model never draws: it writes a ` ```chart ` fence of JSON and the
 page draws it (`ChatChart.vue`). `{"type": "line"|"bar", "indicator": …, "start", "end"}` is a stored
-rate or series, whose values come from `/api/ecodata/history` and not from the model.
+rate or series, whose values come from `/api/ecodata/history` and not from the model. `"indicators": […]`
+puts up to `MAX_SERIES` of them on one axis; different units are refused, since a second scale misleads.
+Every chart is drawn with Chart.js through `ChartCanvas.vue`, which loads it when first needed, follows the
+theme and answers the arrow keys: `SeriesChart.vue` for series, `ItemsChart.vue` for other bars and pies.
 `{"type": "bar"|"pie", "title", "unit", "data": [{"label", "value"}]}` is anything else, and each value
 must appear (or round from one that does) in what the turn gave the model: context, tool results,
 the user's words and earlier answers, but not its own tool-calling messages. That stops invented
@@ -349,7 +352,7 @@ sbpeye dry-run --dept bprd --year 2025  # Preview what would be scraped
 | GET | `/api/ecodata` | Get economic data series |
 | GET | `/api/ecodata/entries` | List EcoData entries |
 | GET | `/api/ecodata/indicators` | Every rate and series held, with its latest value |
-| GET | `/api/ecodata/history` | Every stored value of one indicator. Query: `id` |
+| GET | `/api/ecodata/history` | Every stored value of one indicator, and whether it holds until changed. Query: `id` |
 | GET | `/api/easydata` | The EasyData account and its series (admin; never the password or key) |
 | POST/DELETE | `/api/easydata/login` | Save the login and sign in with it, or forget it (admin) |
 | POST | `/api/easydata/key` | Save a pasted key. Body `{key}` (admin) |
@@ -505,6 +508,11 @@ cd frontend && npm run typecheck  # TypeScript type checking
   refreshed by `_ecodata_refresh_loop` (`SBPEYE_ECODATA_REFRESH_SECONDS`), EasyData every 6 hours,
   and one failing does not stop the other. Where a rate is in both (`SAME_MEASURE`), the newer
   value is shown. EasyData's API refuses the default `python-requests` user agent
+- **SBP records the policy rate only on the days it changes** (`HOLDS_UNTIL_CHANGED`), so a period can
+  have no rows and still have a rate. Read it with `in_force`, never by filtering `history` by date:
+  that once told a user there was "only one observation" for a period that began at 11.5% and ended at
+  12%. It is known to the day it was last read, or only to its last change if the homepage already
+  shows a different value. Charts draw it as steps. Pinned by `tests/test_economic_data.py`
 - The EasyData login is saved in Admin → Settings → EasyData; the password and key are encrypted
   with `SBPEYE_SECRET_KEY`, so changing that key means saving them again. `easydata.py` signs in
   to the portal (Oracle APEX, pages 310 and 350) and presses "Generate API Key" only when the

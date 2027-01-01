@@ -21,15 +21,15 @@ export function downloadCsv(name: string, header: string[], rows: Cell[][]): voi
   URL.revokeObjectURL(url)
 }
 
-/** One indicator's values. Every row names it, so files can be stacked. */
-export function downloadSeriesCsv(
-  series: { name: string; unit: string | null; source: string },
-  points: Array<[string, number]>,
-): void {
-  if (!points.length) return
+interface SeriesValues { name: string; unit: string | null; source: string; points: Array<[string, number]> }
+
+/** The values of one indicator or several. Every row names its own, so files can be stacked. */
+export function downloadSeriesCsv(...series: SeriesValues[]): void {
+  const days = series.flatMap(({ points }) => points.map(([day]) => day)).sort()
+  if (!days.length) return
   downloadCsv(
-    `${series.name} ${points[0][0]} to ${points[points.length - 1][0]}`,
+    `${series.map(({ name }) => name).join(' and ')} ${days[0]} to ${days[days.length - 1]}`,
     ['Date', 'Value', 'Unit', 'Indicator', 'Source'],
-    points.map(([day, value]) => [day, value, series.unit, series.name, series.source]),
+    series.flatMap(({ name, unit, source, points }) => points.map(([day, value]) => [day, value, unit, name, source])),
   )
 }

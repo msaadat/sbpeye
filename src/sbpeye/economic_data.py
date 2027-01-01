@@ -25,6 +25,10 @@ SAME_MEASURE = {
     "usd_pkr_m2m": "TS_GP_ES_M2M_D.M2MUSD00DY",
 }
 
+# SBP records these only on the days they change, and each value is in force until the next.
+# A period between two changes has no rows of its own, but it does have a rate.
+HOLDS_UNTIL_CHANGED = frozenset({"policy_rate", SAME_MEASURE["policy_rate"]})
+
 # The homepage is read hourly. Two days without an answer means it is not being read.
 STALE_AFTER = timedelta(days=2)
 MAX_INDICATORS = 12
@@ -65,6 +69,10 @@ class Indicator:
     @property
     def history_source(self) -> str:
         return "SBP EasyData and homepage" if len(self.history) > 1 else self.source
+
+    @property
+    def holds(self) -> bool:
+        return self.key in HOLDS_UNTIL_CHANGED
 
 
 def available(db: Session | None) -> bool:
@@ -133,6 +141,49 @@ def history(db: Session, indicator: Indicator, start: date | None = None, end: d
             query = query.filter(EcoDataSeries.date <= datetime(end.year, end.month, end.day))
         values.update((day.date(), value) for day, value in query)
     return sorted(values.items())
+
+
+@dataclass(frozen=True)
+class InForce:
+    """A rate that holds until changed, over the part of a period for which it is known."""
+    start: date
+    end: date
+    # The day each value took effect. The first may be before `start`: it is the one in force then.
+    changes: list[tuple[date, float]]
+
+    @property
+    def levels(self) -> list[tuple[date, float]]:
+        """The value on the first day, on each change, and on the last day."""
+        points = {max(day, self.start): value for day, value in self.changes}
+        points[self.end] = self.changes[-1][1]
+        return sorted(points.items())
+
+
+def known_until(indicator: Indicator, points: list[tuple[date, float]]) -> date | None:
+    """The last day a holding rate's newest stored value is known to have been in force."""
+    if not points:
+        return None
+    day, value = points[-1]
+    # A different current value means it changed since, on a day not held yet.
+    if indicator.checked_at and indicator.value is not None and abs(indicator.value - value) < 1e-9:
+        return max(day, indicator.checked_at.date())
+    return day
+
+
+def in_force(db: Session, indicator: Indicator, start: date | None = None, end: date | None = None) -> InForce | None:
+    """What a holding rate was over a period, or None where that is not known."""
+    points = history(db, indicator)
+    if not points:
+        return None
+    first = max(start or points[0][0], points[0][0])
+    known = known_until(indicator, points)
+    last = min(end or known, known)
+    if first > last:
+        return None
+    # SBP repeats a value now and then; only a different one is a change.
+    changes = [point for index, point in enumerate(points) if not index or point[1] != points[index - 1][1]]
+    before = [point for point in changes if point[0] <= first][-1:]
+    return InForce(first, last, before + [point for point in changes if first < point[0] <= last])
 
 
 # --------------------------------------------------------------------------- matching
@@ -213,6 +264,25 @@ def history_payload(points: list[tuple[date, float]]) -> dict:
     return payload
 
 
+def in_force_payload(found: InForce | None) -> dict:
+    if found is None:
+        return {"count": 0, "note": "What this rate was in this period is not known here."}
+    values = [value for _, value in found.changes]
+    changed = [point for point in found.changes if point[0] > found.start]
+
+    def at(point):
+        return {"value": point[1], "in_force_since": point[0].isoformat()}
+
+    return {"from": found.start.isoformat(), "to": found.end.isoformat(),
+            "at_start": at(found.changes[0]), "at_end": at(found.changes[-1]),
+            "changes": [[day.isoformat(), value] for day, value in changed],
+            "lowest": min(values), "highest": max(values), "change": round(values[-1] - values[0], 6),
+            "note": ("This rate is recorded only when it changes, and each value stays in force until the next. "
+                     "It is known for every day from `from` to `to`; the days between changes are not missing. "
+                     + (f"It changed {len(changed)} time{'s' if len(changed) != 1 else ''} in this period."
+                        if changed else "It did not change in this period."))}
+
+
 def parse_day(name: str, raw, *, end: bool = False) -> date | None:
     """`2024`, `2024-06` or `2024-06-30`."""
     text = str(raw or "").strip()
@@ -249,7 +319,8 @@ def lookup(db: Session, query: str = "", start=None, end=None) -> dict:
     for indicator in matches:
         row = latest_payload(indicator)
         if first or last:
-            row["history"] = {**history_payload(history(db, indicator, first, last)),
-                              "source": indicator.history_source}
+            past = (in_force_payload(in_force(db, indicator, first, last)) if indicator.holds
+                    else history_payload(history(db, indicator, first, last)))
+            row["history"] = {**past, "source": indicator.history_source}
         results.append(row)
     return {"results": results, "count": len(results)}

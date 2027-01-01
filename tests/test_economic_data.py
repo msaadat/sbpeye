@@ -1,7 +1,7 @@
 """Homepage rates, the lookup behind the chat tool, and how a chat turn uses it."""
 
 import json
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -188,6 +188,80 @@ def test_a_period_is_bounded_and_a_bad_date_is_explained(stocked):
         economic_data.lookup(stocked, "KIBOR", "2026", "2025")
 
 
+# ------------------------------------------------------------- a rate that holds until changed
+
+POLICY = "TS_GP_IR_SIRPR_AH.SBPOL0030"
+
+
+@pytest.fixture
+def policy(stocked):
+    """SBP's own dates. The homepage of the fixture says 12.0, as the last change does."""
+    stocked.add(EasyDataSeries(key=POLICY, name="SBP policy (target) rate", unit="Percent", synced_at=utcnow()))
+    save_observations(stocked, POLICY, {
+        date(2025, 5, 6): 11.0, date(2025, 5, 7): 11.0, date(2025, 12, 16): 10.5,
+        date(2026, 4, 28): 11.5, date(2026, 10, 26): 12.0})
+    stocked.get(EcoRate, "policy_rate").checked_at = datetime(2027, 1, 1, 4)
+    stocked.commit()
+    return stocked
+
+
+def _policy_history(db, *period):
+    row, = economic_data.lookup(db, "policy rate", *period)["results"]
+    return row["history"]
+
+
+def test_a_period_starts_at_the_rate_already_in_force(policy):
+    found = _policy_history(policy, "2026-06", "2026-11")
+    assert (found["from"], found["to"]) == ("2026-06-01", "2026-11-30")
+    assert found["at_start"] == {"value": 11.5, "in_force_since": "2026-04-28"}
+    assert found["changes"] == [["2026-10-26", 12.0]]
+    assert found["at_end"] == {"value": 12.0, "in_force_since": "2026-10-26"}
+    assert found["change"] == 0.5 and "changed 1 time in" in found["note"]
+
+
+def test_a_period_with_no_change_still_has_a_rate(policy):
+    found = _policy_history(policy, "2026-06", "2026-09")
+    assert (found["at_start"], found["changes"]) == ({"value": 11.5, "in_force_since": "2026-04-28"}, [])
+    assert "did not change" in found["note"]
+
+
+def test_a_repeated_value_is_not_a_change(policy):
+    found = _policy_history(policy, "2025-05-07", "2025-06")
+    assert found["at_start"]["in_force_since"] == "2025-05-06" and found["changes"] == []
+
+
+def test_a_rate_is_not_claimed_outside_the_days_it_is_known(policy):
+    assert _policy_history(policy, "2020", "2025-06")["from"] == "2025-05-06"
+    assert _policy_history(policy, "2026-12", "2027-12")["to"] == "2027-01-01"
+    assert _policy_history(policy, "2020", "2021")["count"] == 0
+    # The homepage shows a rate EasyData has not dated yet: 12.0 ended on some unknown day.
+    policy.get(EcoRate, "policy_rate").value = 12.5
+    policy.commit()
+    assert _policy_history(policy, "2026-06")["to"] == "2026-10-26"
+
+
+def test_each_period_of_a_holding_rate_is_new_evidence(policy):
+    client = _client()
+
+    def ask(start, end):
+        before = client._begin_round()
+        client._note_round_result("get_economic_data", client._execute_tool(
+            "get_economic_data", {"query": "policy rate", "start_date": start, "end_date": end}, policy))
+        return client._evidence_state() != before
+
+    assert ask("2026-06", "2026-07") and ask("2026-08", "2026-09") and not ask("2026-08", "2026-09")
+
+
+def test_the_research_step_says_what_a_holding_rate_did(policy):
+    def note(start, end):
+        arguments = {"query": "policy rate", "start_date": start, "end_date": end}
+        raw = _client()._execute_tool("get_economic_data", arguments, policy)
+        return build_step("get_economic_data", arguments, raw, label="x")["hits"][0]["note"]
+
+    assert note("2026-06", "2026-11") == "11.5 at the start, then 1 change"
+    assert note("2026-06", "2026-09") == "11.5 throughout"
+
+
 # ------------------------------------------------------------------------------ the chat
 
 
@@ -245,4 +319,6 @@ def test_the_page_gets_rates_and_their_history(client, db_factory, monkeypatch):
     assert rows["kibor_6m_offer"]["value"] == 12.69 and rows["pib_fixed_15y"]["value_text"] == "Bids Rejected"
     history = client.get("/api/ecodata/history", params={"id": "kibor_6m_offer"}).json()
     assert history["points"] == [["2026-12-30", 12.69]]
+    assert (history["holds"], history["known_until"]) == (False, None)
+    assert client.get("/api/ecodata/history", params={"id": "policy_rate"}).json()["holds"] is True
     assert client.get("/api/ecodata/history", params={"id": "nope"}).status_code == 404

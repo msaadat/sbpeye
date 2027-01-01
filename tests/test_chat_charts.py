@@ -81,6 +81,60 @@ def test_a_chart_that_cannot_be_drawn_says_why(db, spec, reason):
     assert answer.startswith("See below.") and answer.endswith("More.")
 
 
+@pytest.fixture
+def rates(db):
+    """A policy rate stored by its changes, another rate in per cent, and one in rupees."""
+    db.add_all([
+        EcoRate(key="policy_rate", name="SBP policy (target) rate", category="Policy rate", unit="% p.a.",
+                value=12.0, checked_at=datetime(2026, 9, 20), sort_order=0),
+        EcoRate(key="usd_pkr_m2m", name="USD/PKR", category="Exchange rate", unit="PKR",
+                value=276.0, as_of=date(2026, 9, 1), checked_at=utcnow(), sort_order=2)])
+    for day, value in ((datetime(2026, 4, 28), 11.5), (datetime(2026, 8, 3), 12.0)):
+        db.add(EcoDataSeries(name="policy_rate", date=day, value=value))
+    db.commit()
+    return db
+
+
+def test_a_rate_that_holds_is_drawn_over_the_whole_period(rates):
+    [chart] = drawn(resolve_charts(fence(type="bar", indicator="policy_rate", start="2026-06", end="2026-08"), rates, []))
+    assert (chart["type"], chart["step"], chart["count"]) == ("line", True, 1)
+    assert chart["first"] == {"date": "2026-06-01", "value": 11.5}
+    assert chart["last"] == {"date": "2026-08-31", "value": 12.0}
+    # No change at all is a flat line, and no line runs past the day the rate was last read.
+    [flat] = drawn(resolve_charts(fence(type="line", indicator="policy_rate", start="2026-06", end="2026-07"), rates, []))
+    assert flat["count"] == 0 and flat["lowest"]["value"] == flat["highest"]["value"] == 11.5
+    [late] = drawn(resolve_charts(fence(type="line", indicator="policy_rate", start="2026-08", end="2027-12"), rates, []))
+    assert late["end"] == "2026-09-20"
+
+
+def test_series_in_one_unit_share_a_chart(rates):
+    answer = resolve_charts(fence(
+        type="line", indicators=["kibor_6m_offer", "policy_rate", "policy_rate"], start="2026-06", end="2026-08"), rates, [])
+    [chart] = drawn(answer)
+    assert chart["title"] == "KIBOR 6-month offer and SBP policy (target) rate"
+    assert (chart["type"], chart["unit"], chart["start"], chart["end"]) == ("line", "%", "2026-06-01", "2026-08-31")
+    kibor, policy = chart["series"]
+    assert (kibor["count"], "step" in kibor, policy["count"], policy["step"]) == (92, False, 1, True)
+    text = charts_as_text(answer)
+    assert "- KIBOR 6-month offer (92 values). First 11 on 2026-06-01" in text
+    assert "- SBP policy (target) rate (1 change). First 11.5 on 2026-06-01, last 12 on 2026-08-31" in text
+
+
+@pytest.mark.parametrize("keys,reason", [
+    (["kibor_6m_offer", "usd_pkr_m2m"], "different units"),
+    (["kibor_6m_offer", "gold"], "one of its series"),
+    ([f"rate_{n}" for n in range(3)], "one of its series"),
+])
+def test_series_that_cannot_share_a_chart(rates, keys, reason):
+    answer = resolve_charts(fence(type="line", indicators=keys), rates, [])
+    assert not drawn(answer) and reason in answer
+
+
+def test_one_name_in_the_list_is_an_ordinary_chart(rates):
+    [chart] = drawn(resolve_charts(fence(type="line", indicators=["kibor_6m_offer"]), rates, []))
+    assert chart["indicator"] == "kibor_6m_offer" and "series" not in chart
+
+
 def test_a_figure_nobody_read_takes_its_chart_with_it(db):
     given = ["Tier 1 is 7.5% and total capital is 11.50%."]
     assert drawn(resolve_charts(bars(("Tier 1", 7.5), ("Total", 11.5)), db, given))

@@ -192,13 +192,18 @@ def _economic_hits(payload: dict) -> list[dict]:
     for row in _rows(payload, "results"):
         history = row.get("history") if isinstance(row.get("history"), dict) else {}
         count = history.get("count")
+        note = f"{count} past value{'s' if count != 1 else ''}" if count else None
+        if start := history.get("at_start"):
+            changes = len(history.get("changes") or [])
+            note = (f"{start.get('value')} at the start, then {changes} change{'s' if changes != 1 else ''}"
+                    if changes else f"{start.get('value')} throughout")
         hits.append(_hit(
             citation=None,
             title=_clip(row.get("name"), 200) or "Indicator",
             date=row.get("as_of"),
             department=_clip(row.get("source"), 120),
             snippet=_clip(f"{row.get('value')} {row.get('unit') or ''}".strip(), _SNIPPET_CHARS),
-            note=f"{count} past values" if count else _clip(row.get("stale_note"), _SNIPPET_CHARS),
+            note=note or _clip(row.get("stale_note"), _SNIPPET_CHARS),
         ))
     return hits
 

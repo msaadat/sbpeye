@@ -1,17 +1,20 @@
 <script setup lang="ts">
-/** One chart in an answer: a stored series, bars, or a pie. */
+/** One chart in an answer: stored series, bars, or a pie. */
 import { computed, ref, watch } from 'vue'
 import Button from 'primevue/button'
+import ItemsChart from '@/components/ItemsChart.vue'
 import SeriesChart from '@/components/SeriesChart.vue'
 import { getEcoHistory } from '@/lib/api'
-import { figure, isSeries, withUnit, type ChartSpec } from '@/lib/chatCharts'
+import { alignLines, inForce, type ChartLine, type Point } from '@/lib/chartLines'
+import { figure, isSeries, seriesLines, withUnit, type ChartSpec } from '@/lib/chatCharts'
 import { downloadCsv, downloadSeriesCsv } from '@/lib/csv'
 
 const props = defineProps<{ chart: ChartSpec | null; pending?: boolean }>()
 
-// ------------------------------------------------------------------ a stored series
+// ------------------------------------------------------------------ stored series
 
-const points = ref<Array<[string, number]>>([])
+/** What is drawn, and beside it the values with the dates SBP gave them. */
+const lines = ref<Array<ChartLine & { observed: Point[] }>>([])
 const loading = ref(false)
 const failed = ref(false)
 const series = computed(() => (props.chart && isSeries(props.chart) ? props.chart : null))
@@ -21,15 +24,24 @@ let latest = 0
 async function load() {
   const request = ++latest
   const wanted = series.value
-  points.value = []
+  lines.value = []
   failed.value = false
   if (!wanted) return
   loading.value = true
   try {
-    const history = await getEcoHistory(wanted.indicator)
+    const loaded = await Promise.all(seriesLines(wanted).map(async (line) => {
+      const history = await getEcoHistory(line.indicator)
+      // By what the history says: a chart saved before steps existed is drawn with them too.
+      if (history.holds) {
+        const { observed, levels } = inForce(history.points, line.start, line.end)
+        return { label: line.title, holds: true, points: levels, observed }
+      }
+      const points = history.points.filter(([day]) => day >= line.start && day <= line.end)
+      return { label: line.title, points, observed: points }
+    }))
     if (request !== latest) return
-    points.value = history.points.filter(([day]) => day >= wanted.start && day <= wanted.end)
-    failed.value = points.value.length < 2
+    failed.value = loaded.some((line) => line.points.length < 2)
+    if (!failed.value) lines.value = loaded
   } catch {
     if (request === latest) failed.value = true
   } finally {
@@ -46,62 +58,26 @@ const day = (value: string) => new Date(`${value}T00:00:00Z`)
 
 const items = computed(() => (props.chart && !isSeries(props.chart) ? props.chart : null))
 
-const bars = computed(() => {
-  const rows = items.value?.type === 'bar' ? items.value.data : []
-  const low = Math.min(0, ...rows.map((row) => row.value))
-  const span = Math.max(0, ...rows.map((row) => row.value)) - low || 1
-  return rows.map((row) => ({
-    ...row,
-    left: ((Math.min(row.value, 0) - low) / span) * 100,
-    width: (Math.abs(row.value) / span) * 100,
-  }))
-})
-
-/** Six slices at most: past that the smallest are one, and the table has them all. */
-const MAX_SLICES = 6
-const slices = computed(() => {
-  const chart = items.value
-  if (chart?.type !== 'pie') return []
-  const sorted = [...chart.data].sort((a, b) => b.value - a.value)
-  const kept = sorted.length > MAX_SLICES ? sorted.slice(0, MAX_SLICES - 1) : sorted
-  const rest = sorted.slice(kept.length)
-  const parts = kept.map((row, index) => ({ ...row, color: `var(--sbp-chart-${index + 1})` }))
-  if (rest.length) {
-    parts.push({
-      label: `Other (${rest.length})`,
-      value: rest.reduce((sum, row) => sum + row.value, 0),
-      color: 'var(--sbp-muted)',
-    })
+/** Every value, for a reader who cannot see the chart or point at it. */
+const table = computed<Array<{ label: string; values: Array<number | null> }>>(() => {
+  if (lines.value.length > 1) {
+    const { days, values } = alignLines(lines.value)
+    return days.map((date, at) => ({ label: day(date), values: values.map((column) => column[at]) })).reverse()
   }
-  const total = parts.reduce((sum, row) => sum + row.value, 0)
-  let turned = 0
-  return parts.map((row) => {
-    const share = row.value / total
-    const [from, to] = [turned, turned + share]
-    turned = to
-    return { ...row, share, percent: `${(share * 100).toFixed(1)}%`, path: wedge(from, to) }
-  })
+  if (series.value) return (lines.value[0]?.observed ?? []).map(([date, value]) => ({ label: day(date), values: [value] })).reverse()
+  return (items.value?.data ?? []).map((row) => ({ label: row.label, values: [row.value] }))
 })
-
-function wedge(from: number, to: number): string {
-  // An arc that ends where it starts draws nothing, so a whole is two halves.
-  if (to - from > 0.9999) return 'M0,-100A100,100 0 1 1 0,100A100,100 0 1 1 0,-100Z'
-  const at = (turn: number) => `${(100 * Math.sin(turn * 2 * Math.PI)).toFixed(3)},${(-100 * Math.cos(turn * 2 * Math.PI)).toFixed(3)}`
-  return `M0,0L${at(from)}A100,100 0 ${to - from > 0.5 ? 1 : 0} 1 ${at(to)}Z`
-}
-
-const active = ref<number | null>(null)
-
-/** Every value, where the drawing does not already print them all. */
-const table = computed(() => {
-  if (series.value) return [...points.value].reverse().map(([date, value]) => ({ label: day(date), value }))
-  return items.value?.type === 'pie' && items.value.data.length > MAX_SLICES ? items.value.data : []
+/** A holding rate has few values, each in force from its date. */
+const tableTitle = computed(() => {
+  if (lines.value.length === 1 && lines.value[0].holds) return 'Values and when each took effect'
+  return lines.value.length > 1 ? `Values on all ${table.value.length.toLocaleString()} days` : `All ${table.value.length.toLocaleString()} values`
 })
 
 /** What the chart was drawn from, including the slices a pie folds into "Other". */
 function saveCsv() {
   if (series.value) {
-    downloadSeriesCsv({ name: series.value.title, unit: series.value.unit, source: series.value.source }, points.value)
+    downloadSeriesCsv(...seriesLines(series.value).map(({ title, unit, source }, index) => (
+      { name: title, unit, source, points: lines.value[index].observed })))
   } else if (items.value) {
     const { title, unit, data } = items.value
     downloadCsv(title, ['Item', 'Value', 'Unit', 'Chart'], data.map((row) => [row.label, row.value, unit, title]))
@@ -117,7 +93,7 @@ function saveCsv() {
   <figure v-else class="chat-chart">
     <figcaption>
       <Button
-        v-if="items || points.length > 1"
+        v-if="items || lines.length"
         class="chart-csv"
         label="CSV"
         icon="pi pi-download"
@@ -134,56 +110,25 @@ function saveCsv() {
     </figcaption>
 
     <template v-if="series">
-      <SeriesChart v-if="points.length > 1" :points="points" :label="series.title" :unit="series.unit" :kind="series.type" />
+      <SeriesChart v-if="lines.length" :lines="lines" :unit="series.unit" :kind="series.type" />
       <p v-else-if="failed" class="chart-note">
-        The values could not be loaded. The last was {{ withUnit(series.last.value, series.unit) }} on {{ day(series.last.date) }}.
+        The values could not be loaded.
+        <template v-for="line in seriesLines(series)" :key="line.indicator">
+          {{ 'series' in series ? `${line.title} was last` : 'The last was' }} {{ withUnit(line.last.value, line.unit) }} on {{ day(line.last.date) }}.
+        </template>
         <Button label="Try again" size="small" text @click="load" />
       </p>
       <p v-else-if="loading" class="chart-note loading"><i class="pi pi-spin pi-spinner" /> Loading values…</p>
     </template>
 
-    <ul v-else-if="chart.type === 'bar'" class="bars">
-      <li v-for="(bar, index) in bars" :key="index">
-        <span class="bar-label">{{ bar.label }}</span>
-        <span class="bar-track" aria-hidden="true">
-          <span class="bar" :class="{ negative: bar.value < 0 }" :style="{ left: `${bar.left}%`, width: `${bar.width}%` }" />
-        </span>
-        <span class="bar-value">{{ figure(bar.value) }}</span>
-      </li>
-    </ul>
-
-    <div v-else class="pie">
-      <svg viewBox="-102 -102 204 204" aria-hidden="true" @pointerleave="active = null">
-        <path
-          v-for="(slice, index) in slices"
-          :key="index"
-          :d="slice.path"
-          :style="{ fill: slice.color }"
-          :class="{ dim: active !== null && active !== index }"
-          @pointerenter="active = index"
-        />
-      </svg>
-      <ul>
-        <li
-          v-for="(slice, index) in slices"
-          :key="index"
-          :class="{ dim: active !== null && active !== index }"
-          @pointerenter="active = index"
-          @pointerleave="active = null"
-        >
-          <i :style="{ background: slice.color }" />
-          <span>{{ slice.label }}</span>
-          <strong>{{ slice.percent }}</strong>
-          <span class="slice-value">{{ figure(slice.value) }}</span>
-        </li>
-      </ul>
-    </div>
+    <ItemsChart v-else-if="items" :chart="items" />
 
     <details v-if="table.length" class="chart-values">
-      <summary>All {{ table.length.toLocaleString() }} values</summary>
+      <summary>{{ tableTitle }}</summary>
       <div>
         <table>
-          <tbody><tr v-for="(row, index) in table" :key="index"><td>{{ row.label }}</td><td>{{ figure(row.value) }}</td></tr></tbody>
+          <thead v-if="lines.length > 1"><tr><th>Date</th><th v-for="line in lines" :key="line.label">{{ line.label }}</th></tr></thead>
+          <tbody><tr v-for="(row, index) in table" :key="index"><td>{{ row.label }}</td><td v-for="(value, column) in row.values" :key="column">{{ value === null ? '' : figure(value) }}</td></tr></tbody>
         </table>
       </div>
     </details>
@@ -238,103 +183,9 @@ figcaption > span,
   min-height: 260px;
 }
 
-ul {
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-
-.bars {
-  display: grid;
-  grid-template-columns: minmax(3rem, max-content) minmax(4rem, 1fr) max-content;
-  gap: 0.45rem 0.7rem;
-  align-items: center;
-  font-size: var(--sbp-fs-meta);
-}
-
-.bars li {
-  display: contents;
-}
-
-.bar-label {
-  max-width: 13rem;
-  overflow-wrap: break-word;
-}
-
-.bar-track {
-  position: relative;
-  height: 1.1rem;
-}
-
-.bar {
-  position: absolute;
-  inset-block: 0;
-  min-width: 1px;
-  border-radius: 0 4px 4px 0;
-  background: var(--sbp-chart-1);
-}
-
-.bar.negative {
-  border-radius: 4px 0 0 4px;
-}
-
-.bar-value,
-.chart-values td:last-child {
+.chart-values :is(td, th):not(:first-child) {
   text-align: right;
   font-variant-numeric: tabular-nums;
-}
-
-.pie {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 1rem 1.5rem;
-}
-
-.pie svg {
-  flex: 0 0 auto;
-  width: 11rem;
-  height: 11rem;
-}
-
-.pie path {
-  stroke: var(--sbp-surface);
-  stroke-width: 2;
-}
-
-.pie ul {
-  display: grid;
-  flex: 1 1 14rem;
-  gap: 0.35rem;
-  font-size: var(--sbp-fs-meta);
-}
-
-.pie li {
-  display: grid;
-  grid-template-columns: 0.7rem minmax(0, 1fr) max-content minmax(3.5rem, max-content);
-  gap: 0.55rem;
-  align-items: baseline;
-}
-
-.pie li i {
-  align-self: center;
-  width: 0.7rem;
-  height: 0.7rem;
-  border-radius: 2px;
-}
-
-.pie li strong,
-.slice-value {
-  text-align: right;
-  font-variant-numeric: tabular-nums;
-}
-
-.slice-value {
-  color: var(--sbp-muted);
-}
-
-.dim {
-  opacity: 0.4;
 }
 
 .chart-values summary {
@@ -352,16 +203,13 @@ ul {
   border-collapse: collapse;
 }
 
-.chart-values td {
-  padding: 0.2rem 0.4rem;
-  border-bottom: 1px solid var(--sbp-border);
+.chart-values th {
+  font-weight: 600;
+  text-align: left;
 }
 
-@media (forced-colors: active) {
-  .bar,
-  .pie path,
-  .pie li i {
-    forced-color-adjust: none;
-  }
+.chart-values :is(td, th) {
+  padding: 0.2rem 0.4rem;
+  border-bottom: 1px solid var(--sbp-border);
 }
 </style>

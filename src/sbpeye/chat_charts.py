@@ -7,6 +7,9 @@ it writes a fence saying what to draw:
     {"type": "line", "indicator": "kibor_6m_offer", "start": "2026-06", "end": "2026-11"}
     ```
     ```chart
+    {"type": "line", "indicators": ["kibor_6m_offer", "policy_rate"], "start": "2026-06"}
+    ```
+    ```chart
     {"type": "bar", "title": "KIBOR offer by tenor", "unit": "%",
      "data": [{"label": "3-month", "value": 11.2}, {"label": "6-month", "value": 11.35}]}
     ```
@@ -27,6 +30,7 @@ import json
 import math
 import re
 from bisect import bisect_left
+from datetime import date
 from typing import Any, Iterable
 
 from sqlalchemy.orm import Session
@@ -37,6 +41,8 @@ from .citation_handles import TOKEN_PATTERN
 TYPES = ("line", "bar", "pie")
 MAX_CHARTS = 4
 MAX_ITEMS = 30
+#: One line for each colour the page has.
+MAX_SERIES = 6
 #: Past this a column per value is a smear, and the same values are drawn as a line.
 MAX_COLUMNS = 60
 MAX_TEXT = 120
@@ -74,25 +80,69 @@ def _text(value: Any) -> str:
     return " ".join(text.replace("`", "'").split())[:MAX_TEXT]
 
 
+def _one_series(found: economic_data.Indicator, kind: str, start: date | None, end: date | None, db: Session) -> dict:
+    named = {"indicator": found.key, "title": found.name, "unit": found.unit or "", "source": found.history_source}
+    if found.holds:
+        known = economic_data.in_force(db, found, start, end)
+        if known is None or known.start == known.end:
+            raise ChartError(f"what {found.name} was in that period is not known here")
+        # `step` is what stops the page sloping a line between two changes.
+        kind, points, extra = "line", known.levels, {"step": True}
+        count = sum(day > known.start for day, _ in known.changes)
+    else:
+        points, extra = economic_data.history(db, found, start, end), {}
+        count = len(points)
+        if count < 2:
+            raise ChartError(f"fewer than two values of {found.name} are held for that period")
+        # The real first and last days, so the chart does not grow as new values arrive.
+        kind = "line" if count > MAX_COLUMNS else kind
+    summary = economic_data.history_payload(points)
+    return {"type": kind, **named, **extra, "start": summary["first"]["date"], "end": summary["last"]["date"],
+            "count": count, **{key: summary[key] for key in ("first", "last", "lowest", "highest")}}
+
+
+def _unit_family(unit: str) -> str:
+    """"% p.a." and "Percent" share an axis; "PKR" and "USD million" do not."""
+    text = unit.strip().lower()
+    return "%" if text.startswith(("%", "percent")) else text
+
+
+def _joined(names: list[str]) -> str:
+    return f"{', '.join(names[:-1])} and {names[-1]}"
+
+
+def _wanted(spec: dict) -> list[str]:
+    """The series named, whether as one or as a list, each once."""
+    named = spec.get("indicators") or spec.get("indicator")
+    return list(dict.fromkeys(str(key or "").strip() for key in (named if isinstance(named, list) else [named])))
+
+
 def _series(spec: dict, db: Session) -> dict:
-    wanted = str(spec.get("indicator") or "").strip()
-    found = next((item for item in economic_data.indicators(db) if item.key == wanted), None)
-    if found is None:
-        raise ChartError("it does not name a rate or series held here")
+    held = {item.key: item for item in economic_data.indicators(db)}
+    wanted = _wanted(spec)
+    if not all(key in held for key in wanted):
+        raise ChartError("it does not name a rate or series held here" if len(wanted) == 1
+                         else "one of its series is not a rate or series held here")
+    if len(wanted) > MAX_SERIES:
+        raise ChartError(f"it has {len(wanted)} series and at most {MAX_SERIES} can be told apart")
     try:
         start = economic_data.parse_day("start", spec.get("start"))
         end = economic_data.parse_day("end", spec.get("end"), end=True)
     except ValueError:
         raise ChartError("its dates could not be read") from None
-    points = economic_data.history(db, found, start, end)
-    if len(points) < 2:
-        raise ChartError(f"fewer than two values of {found.name} are held for that period")
-    summary = economic_data.history_payload(points)
-    # The real first and last days, so the chart does not grow as new values arrive.
-    kind = "line" if len(points) > MAX_COLUMNS else spec["type"]
-    return {"type": kind, "indicator": found.key, "title": found.name, "unit": found.unit or "",
-            "source": found.history_source, "start": summary["first"]["date"], "end": summary["last"]["date"],
-            **{key: summary[key] for key in ("count", "first", "last", "lowest", "highest")}}
+    if len(wanted) == 1:
+        return _one_series(held[wanted[0]], spec["type"], start, end, db)
+    units = list(dict.fromkeys(held[key].unit or "" for key in wanted))
+    if len({_unit_family(unit) for unit in units}) > 1:
+        raise ChartError("its series are in different units, which one scale cannot show")
+    lines = [_one_series(held[key], "line", start, end, db) for key in wanted]
+    for line in lines:
+        del line["type"]
+    return {"type": "line", "title": _joined([line["title"] for line in lines]),
+            "unit": units[0] if len(units) == 1 else "%",
+            "source": "; ".join(dict.fromkeys(line["source"] for line in lines)),
+            "start": min(line["start"] for line in lines), "end": max(line["end"] for line in lines),
+            "series": lines}
 
 
 def _items(spec: dict, known: list[float]) -> dict:
@@ -126,9 +176,10 @@ def _resolve(source: str, db: Session, known: list[float]) -> dict:
         raise ChartError("its description could not be read") from None
     if not isinstance(spec, dict) or spec.get("type") not in TYPES:
         raise ChartError(f"only {', '.join(TYPES[:-1])} and {TYPES[-1]} charts can be drawn")
-    if spec["type"] == "pie" and spec.get("indicator"):
+    of_series = spec.get("indicator") or spec.get("indicators")
+    if spec["type"] == "pie" and of_series:
         raise ChartError("values over time are not parts of a whole, so a pie cannot show them")
-    if spec.get("indicator"):
+    if of_series:
         return _series(spec, db)
     if spec["type"] == "line":
         raise ChartError("a line needs a rate or series held here")
@@ -163,6 +214,14 @@ def _figure(value: float) -> str:
     return f"{value:,.4f}".rstrip("0").rstrip(".") if isinstance(value, float) else f"{value:,}"
 
 
+def _series_in_words(line: dict) -> str:
+    """Opened by the caller's bracket: "61 values). First 11 on ..."."""
+    at = {key: f"{_figure(line[key]['value'])} on {line[key]['date']}" for key in ("first", "last", "lowest", "highest")}
+    noun = "change" if line.get("step") else "value"
+    return (f"{line['count']:,} {noun}{'s' if line['count'] != 1 else ''}). First {at['first']}, last {at['last']}, "
+            f"lowest {at['lowest']}, highest {at['highest']}.")
+
+
 def charts_as_text(content: str | None) -> str:
     """Saved charts as words and tables, for a file read where nothing can draw them."""
 
@@ -171,11 +230,13 @@ def charts_as_text(content: str | None) -> str:
             chart = json.loads(match.group(1))
             unit = f" ({chart['unit']})" if chart.get("unit") else ""
             if chart.get("indicator"):
-                at = {key: f"{_figure(chart[key]['value'])} on {chart[key]['date']}"
-                      for key in ("first", "last", "lowest", "highest")}
                 return (f"**{chart['title']}{unit}, {chart['start']} to {chart['end']}** (chart of "
-                        f"{chart['count']:,} values). First {at['first']}, last {at['last']}, "
-                        f"lowest {at['lowest']}, highest {at['highest']}. Source: {chart['source']}.")
+                        f"{_series_in_words(chart)} Source: {chart['source']}.")
+            if chart.get("series"):
+                return "\n".join([
+                    f"**{chart['title']}{unit}, {chart['start']} to {chart['end']}**", "",
+                    *(f"- {line['title']} ({_series_in_words(line)}" for line in chart["series"]),
+                    "", f"Source: {chart['source']}."])
             rows = [f"| {row['label'].replace('|', '/')} | {_figure(row['value'])} |" for row in chart["data"]]
             return "\n".join([f"**{chart['title']}**", "", f"| | {chart.get('unit') or 'Value'} |", "|---|---:|", *rows])
         except (ValueError, KeyError, TypeError, AttributeError):

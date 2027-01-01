@@ -1062,7 +1062,8 @@ class AIClient(GenerationMixin, CorpusTools):
             for row in payload.get("results") or []:
                 period = row.get("history") or {}
                 self._result_documents.add(("economic_data", "|".join(str(part) for part in (
-                    row.get("id"), row.get("as_of"), period.get("first"), period.get("last")))))
+                    row.get("id"), row.get("as_of"), period.get("first"), period.get("last"),
+                    period.get("from"), period.get("to")))))
 
     def draw_charts(self, answer: str, db: Session) -> str:
         """The finished answer with its charts checked against what this turn was given.

@@ -4,19 +4,33 @@
 export interface ChartPoint { date: string; value: number }
 
 /** A stored rate or series: the values come from the server, for the days saved here. */
-export interface SeriesChartSpec {
-  type: 'line' | 'bar'
+export interface SeriesLine {
   indicator: string
   title: string
   unit: string
   source: string
   start: string
   end: string
+  /** In force until changed: `count` is then its changes, not its values. */
+  step?: boolean
   count: number
   first: ChartPoint
   last: ChartPoint
   lowest: ChartPoint
   highest: ChartPoint
+}
+
+export interface SeriesChartSpec extends SeriesLine { type: 'line' | 'bar' }
+
+/** Several of them on one axis. */
+export interface CombinedChartSpec {
+  type: 'line'
+  title: string
+  unit: string
+  source: string
+  start: string
+  end: string
+  series: SeriesLine[]
 }
 
 export interface ItemsChartSpec {
@@ -26,12 +40,14 @@ export interface ItemsChartSpec {
   data: Array<{ label: string; value: number }>
 }
 
-export type ChartSpec = SeriesChartSpec | ItemsChartSpec
+export type ChartSpec = SeriesChartSpec | CombinedChartSpec | ItemsChartSpec
 export type AnswerSegment = { kind: 'text'; text: string } | { kind: 'chart'; chart: ChartSpec | null }
 
 const chartBlock = () => /^[ \t]*```chart[ \t]*\r?\n([\s\S]*?)(?:^[ \t]*```[ \t]*\r?$|(?![\s\S]))/gm
 
-export const isSeries = (chart: ChartSpec): chart is SeriesChartSpec => 'indicator' in chart
+export const isSeries = (chart: ChartSpec): chart is SeriesChartSpec | CombinedChartSpec => !('data' in chart)
+export const seriesLines = (chart: SeriesChartSpec | CombinedChartSpec): SeriesLine[] =>
+  ('series' in chart ? chart.series : [chart])
 
 export const figure = (value: number) => value.toLocaleString(undefined, { maximumFractionDigits: 4 })
 
@@ -71,9 +87,11 @@ export function chartsAsText(content: string): string {
     if (!chart) return '(chart)'
     if (isSeries(chart)) {
       const at = (point: ChartPoint) => `${figure(point.value)} on ${point.date}`
-      return `${chart.title}${chart.unit ? ` (${chart.unit})` : ''}, ${chart.start} to ${chart.end}: `
-        + `first ${at(chart.first)}, last ${at(chart.last)}, lowest ${at(chart.lowest)}, highest ${at(chart.highest)}. `
-        + `Source: ${chart.source}.`
+      const words = (line: SeriesLine) =>
+        `first ${at(line.first)}, last ${at(line.last)}, lowest ${at(line.lowest)}, highest ${at(line.highest)}.`
+      const head = `${chart.title}${chart.unit ? ` (${chart.unit})` : ''}, ${chart.start} to ${chart.end}:`
+      if (!('series' in chart)) return `${head} ${words(chart)} Source: ${chart.source}.`
+      return [head, '', ...chart.series.map((line) => `- ${line.title}: ${words(line)}`), '', `Source: ${chart.source}.`].join('\n')
     }
     const rows = chart.data.map((row) => `| ${row.label.replace(/\|/g, '/')} | ${figure(row.value)} |`)
     return [chart.title, '', `| | ${chart.unit || 'Value'} |`, '|---|---:|', ...rows].join('\n')

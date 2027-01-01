@@ -1494,6 +1494,9 @@ export interface EcoHistory {
   name: string
   unit: string | null
   source: string
+  /** Stored only on the days it changes, and in force between them, until `known_until`. */
+  holds: boolean
+  known_until: string | null
   /** `[YYYY-MM-DD, value]`, oldest first. */
   points: Array<[string, number]>
 }

@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from ..checklist import compact_required_checklist
 from ..citation_handles import CitationHandles
+from ..citation_pages import split_argument
 from ..ocr import MACHINE_READ_NOTE, machine_read_pages
 
 # An inventory answer is a list, so per-row cost decides how complete it can be. 240
@@ -1793,6 +1794,10 @@ class CorpusTools:
         ).strip()
         if not requested:
             return json.dumps({"error": "No document named: give its citation, reference or title"})
+        # A citation in an earlier answer carries its page, and is handed back with it.
+        requested, page = split_argument(requested)
+        if page and not any(arguments.get(key) not in (None, "") for key in ("page", "section", "query")):
+            arguments = {**arguments, "page": page}
         kind, target, note = self._resolve_document(requested, db)
         if kind is None:
             return json.dumps(target)

@@ -48,7 +48,14 @@ export function useChatMarkdown() {
     return `<a href="${href}" class="citation-link" data-document-link="true">${escapeHtml(label)}</a>`
   }
 
+  /** The page in a citation's label ("C8-Annex.pdf, p. 15"), put there by the server
+      (`citation_pages.py`) once it is known to be a page the answer was written from. */
+  function labelPage(label: string): string {
+    return label.trim().match(/,? p\. (\d{1,4})$/)?.[1] ?? ''
+  }
+
   function citationHtml(kind: string, id: string, label: string): string {
+    const page = labelPage(label)
     if (kind === 'circular') {
       return circularCitationHtml(id, label.trim() || circularCitationLabel(id))
     }
@@ -56,11 +63,11 @@ export function useChatMarkdown() {
     // A regulation opens in the laws reader. Unlike a circular there is no id-to-label
     // cache to fall back on, so an unlabelled token degrades to the corpus's own word.
     if (kind === 'law') {
-      const href = `/laws/${encodeURIComponent(id)}`
+      const href = `/laws/${encodeURIComponent(id)}${page && `?page=${page}`}`
       return `<a href="${href}" class="citation-link" data-document-link="true">${escapeHtml(label.trim() || 'Regulation')}</a>`
     }
 
-    const href = `/documents/open?id=${encodeURIComponent(id)}`
+    const href = `/documents/open?id=${encodeURIComponent(id)}${page && `&amp;page=${page}`}`
     return `<a href="${href}" class="citation-link" data-document-link="true">${escapeHtml(label.trim() || 'Attachment')}</a>`
   }
 

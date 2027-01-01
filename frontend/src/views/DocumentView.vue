@@ -4,7 +4,7 @@ import { useRoute } from 'vue-router'
 import Button from 'primevue/button'
 import Message from 'primevue/message'
 import ProgressSpinner from 'primevue/progressspinner'
-import { buildDocumentContentUrl, resolveDocument, type ResolvedDocument } from '@/lib/api'
+import { buildDocumentContentUrl, pageFromQuery, resolveDocument, type ResolvedDocument } from '@/lib/api'
 import { adminOnlyHint } from '@/lib/adminOnly'
 import { useCurrentUser } from '@/lib/useCurrentUser'
 
@@ -84,6 +84,6 @@ onMounted(() => {
         <Button v-if="originalUrl" as="a" :href="originalUrl" target="_blank" rel="noreferrer" label="Open original on SBP" outlined />
       </div>
     </template>
-    <PdfPreviewDialog v-if="document && isPdf" v-model:visible="pdfVisible" :title="document.filename" :document-id="document.id" />
+    <PdfPreviewDialog v-if="document && isPdf" v-model:visible="pdfVisible" :title="document.filename" :document-id="document.id" :page="pageFromQuery($route.query.page)" />
   </main>
 </template>

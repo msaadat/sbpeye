@@ -51,6 +51,8 @@ SBPEye/
 │   ├── ocr.py                      # Scanned pages read by a vision model: stored per file, merged into content_text
 │   ├── document_structure.py       # Headings, clause numbers and tables from a PDF or plain text
 │   ├── chat_charts.py              # Charts in answers: checking what the model asked for, and their text form
+│   ├── chat_runs.py                # Answers being written, kept apart from the page that asked for them
+│   ├── citation_pages.py           # Which page a citation means, so its link opens there
 │   ├── chat_memory.py              # What a follow-up is told about the reading behind earlier answers
 │   ├── corpus_tools.py             # Provider-free corpus reads for MCP: CorpusSession, analysis, relationships, files
 │   ├── mcp_server.py               # MCP server mounted at /mcp (read-only tools, audit, rate limits)
@@ -239,6 +241,26 @@ Copies and exports get words and tables (`charts_as_text`, `chartsAsText`); the 
 come from the chart's CSV button (`lib/csv.ts`, also used for a rate's full history on the Economic
 data page). Pinned by `tests/test_chat_charts.py`.
 
+**Running answers** (`chat_runs.py`). A streamed answer is written on a thread of its own, and a
+page only *follows* it: closing or reloading the page, or losing the connection, no longer ends the
+answer. `chat_runs` holds one `ChatRun` per conversation with its events so far, so a page that comes
+back is sent them and then the rest. A second message to a conversation that is still answering is
+refused (409). Only `POST …/stop` stops one and keeps what was written; deleting the conversation or
+cutting it back (edit, regenerate) discards it. `AIClient.stop_requested` is checked between rounds,
+tool calls and chunks. The registry is in memory, which is right because a deployment has one web
+process (`web_process_lease`); a restart still ends a running answer, and a clean shutdown saves
+what it had. Pinned by `tests/test_chat_stop.py`.
+
+**Citation pages** (`citation_pages.py`). The page is part of a citation's *label*
+("C8-Annex.pdf, p. 15"), so the token keeps its form, and the page number is the PDF's own count from
+1. The model writes it on the handle (`[[a:C8-Annex#15]]`); it is kept only if this turn, or an
+earlier answer, really had that page, and dropped otherwise. Where the model writes none,
+`AIClient.place_citations` adds the page whose text the sentence repeats, before the answer is saved,
+and adds nothing when that is unclear. A letter cited at a page of its one annexure becomes a citation
+of the annexure. Circular letters have no pages. The prompt's rule must contain no figure, for the
+reason `_CHART_RULES` must not. The app opens the PDF with `pdfFrameUrl(url, page)`. Pinned by
+`tests/test_citation_pages.py`.
+
 **Answer checks (R6, warn-only).** After a turn, both chat routes run
 `AIClient.verify_answer` on the saved answer text (`answer_checks.py`): *grounding* flags a
 citation whose text the turn's ledgers say was never sent (lineage — an amender named off a
@@ -373,6 +395,9 @@ sbpeye dry-run --dept bprd --year 2025  # Preview what would be scraped
 | GET | `/api/chat/sessions` | List chat sessions |
 | GET | `/api/chat/sessions/{id}` | Get session messages |
 | DELETE | `/api/chat/sessions/{session_id}` | Delete a chat session |
+| POST | `/api/chat/stream` | Ask, and follow the answer as it is written. 409 if that session is still answering |
+| GET | `/api/chat/sessions/{id}/stream` | Follow the answer being written now, from its start. 204 if there is none |
+| POST | `/api/chat/sessions/{id}/stop` | Stop it and keep what was written. Returns `{saved}` |
 | GET | `/api/settings` | Get current AI settings |
 | POST | `/api/settings` | Save AI settings |
 | POST | `/api/settings/test` | Test AI connection |

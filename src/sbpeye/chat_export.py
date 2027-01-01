@@ -22,6 +22,7 @@ from sqlalchemy.orm import Session
 
 from .chat_charts import charts_as_text
 from .citation_handles import TOKEN_PATTERN, UUID_PATTERN, strip_bare_uuids
+from .citation_pages import split_label
 from .models import Attachment, ChatMessage, Circular, RegDocument, RegDocumentVersion
 
 #: Display text for a token that arrived without a label and resolves to nothing.
@@ -155,7 +156,10 @@ def linkify_citations(content: str | None, index: CitationIndex, *, is_assistant
         kind, identifier = match.group(1), match.group(2).strip()
         label = (match.group(3) or "").strip()
         label = label or index.label(kind, identifier) or _KIND_FALLBACK[kind]
-        return _markdown_link(label, index.url(kind, identifier))
+        url, page = index.url(kind, identifier), split_label(label)[1]
+        if url and page and url.lower().split("?", 1)[0].endswith(".pdf"):
+            url = f"{url}#page={page}"
+        return _markdown_link(label, url)
 
     linked = TOKEN_PATTERN.sub(replace_token, content)
 

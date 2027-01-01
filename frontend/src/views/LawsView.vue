@@ -20,6 +20,7 @@ import { ADMIN_ONLY_EMPTY_HINT, adminOnlyHint, adminOnlyLabel } from '@/lib/admi
 import { useCurrentUser } from '@/lib/useCurrentUser'
 import {
   buildLawFileUrl,
+  pageFromQuery,
   pdfFrameUrl,
   downloadLawChecklistExcel,
   getLawDetail,
@@ -194,6 +195,10 @@ const fileUrl = computed(() => {
   if (!doc || !currentVersion.value?.has_file) return ''
   return buildLawFileUrl(doc.id, currentVersion.value.id)
 })
+
+/** A citation in a chat answer names the page it was read from. */
+const frameUrl = computed(() => pdfFrameUrl(
+  fileUrl.value, route.path.startsWith('/laws') ? pageFromQuery(route.query.page) : null))
 
 /**
  * How to label the edition in force, or '' when there is nothing true to say.
@@ -1295,9 +1300,9 @@ onBeforeUnmount(() => {
         -->
         <iframe
           v-if="fileUrl"
-          :key="fileUrl"
+          :key="frameUrl"
           class="reader-frame"
-          :src="pdfFrameUrl(fileUrl)"
+          :src="frameUrl"
           :title="displayTitle(detail.display_title)"
         />
 

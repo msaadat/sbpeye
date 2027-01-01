@@ -483,6 +483,10 @@ _CITATION_RULES = """CITATIONS
 - Cite a source only with the exact short handle printed beside it in the context or in a
 tool result: [[c:...]] for a circular, [[a:...]] for an attachment, [[l:...]] for a law.
 Copy the handle character for character.
+- When the text you rely on came with a page number, add it after the handle: [[a:...#<page>]]
+or [[l:...#<page>]]. The link then opens at that page. Use the page given beside that text,
+never a guess; with no page given, write the handle alone. Cite what an annexure says by the
+annexure's own [[a:...]] handle, not its circular's.
 - A handle renders as a link showing the document's own name, so write "as required by
 [[c:BPRD-CL-01-2021]]" rather than repeating the reference immediately beside it.
 - Never write a document ID, never invent or adjust a handle, and never use a handle you

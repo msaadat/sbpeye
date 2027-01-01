@@ -11,6 +11,8 @@ const props = defineProps<{
   title?: string
   url?: string | null
   documentId?: string | null
+  /** Where to open it. */
+  page?: number | null
 }>()
 
 const emit = defineEmits<{
@@ -32,7 +34,8 @@ const pdfProxyUrl = computed(() => props.documentId
 
 const canShowPdf = computed(() => Boolean(pdfProxyUrl.value))
 
-const openPdfUrl = computed(() => pdfProxyUrl.value || '#')
+const openPdfUrl = computed(() => pdfProxyUrl.value
+  ? `${pdfProxyUrl.value}${props.page ? `#page=${props.page}` : ''}` : '#')
 
 function refreshViewer() {
   frameKey.value += 1
@@ -44,7 +47,7 @@ function handleFrameLoad() {
 }
 
 watch(
-  () => [props.visible, pdfProxyUrl.value] as const,
+  () => [props.visible, pdfProxyUrl.value, props.page] as const,
   ([visible, source]) => {
     if (visible && source) {
       refreshViewer()
@@ -105,7 +108,7 @@ watch(
         v-if="canShowPdf"
         :key="frameKey"
         class="pdf-native-viewer"
-        :src="pdfFrameUrl(pdfProxyUrl)"
+        :src="pdfFrameUrl(pdfProxyUrl, page)"
         :title="title || 'PDF preview'"
         @load="handleFrameLoad"
       />

@@ -27,6 +27,8 @@ The frontend is unchanged: it still receives real tokens. Handles exist only bet
 
 import re
 
+from .citation_pages import CitationPages, split_label, split_slug
+
 # Real citation tokens — what producers build and what the UI resolves. The id segment
 # accepts anything but a delimiter because attachments are sometimes cited by filename, and
 # the label is optional so that the shapes a model actually emits when it loses the thread
@@ -126,6 +128,8 @@ class CitationHandles:
         self._entry_by_slug: dict[str, tuple[str, str, str]] = {}
         self.dropped: list[dict[str, str]] = []
         self._reported = 0
+        # The pages the model has had in front of it, which is what a cited page must be.
+        self.pages = CitationPages()
 
     def take_dropped(self) -> list[dict[str, str]]:
         """Drops not yet reported, so a streamed turn can log them as they occur."""
@@ -164,12 +168,17 @@ class CitationHandles:
         """
         if not text:
             return text or ""
-        return TOKEN_PATTERN.sub(
-            lambda match: self.mint(
-                match.group(1), match.group(2).strip(), (match.group(3) or "").strip()
-            ),
-            text,
-        )
+        return TOKEN_PATTERN.sub(self._to_handle, text)
+
+    def _to_handle(self, match: re.Match[str]) -> str:
+        kind, identifier = match.group(1), match.group(2).strip()
+        # Only an earlier answer's token has a page in its label. It was checked then.
+        label, page = split_label((match.group(3) or "").strip())
+        handle = self.mint(kind, identifier, label)
+        if page is None:
+            return handle
+        self.pages.add(kind, identifier, page)
+        return f"{handle[:-2]}#{page}]]"
 
     def for_history(self, text: str | None) -> str:
         """Prepare a stored assistant turn for replay.
@@ -188,7 +197,8 @@ class CitationHandles:
         This is the gate that decides what a reader sees, so it is deliberately total:
 
         * a known handle becomes a real token carrying the *server's* label, so a model that
-          mangles the display text cannot mangle what the pill says;
+          mangles the display text cannot mangle what the pill says; a page written on it is
+          kept when the model had that page to read (`citation_pages`), and dropped if not;
         * an unknown handle degrades to its slug as plain prose — the sentence still reads,
           and no dead link ships;
         * a real token is kept only if its id was actually offered this turn;
@@ -241,7 +251,12 @@ class CitationHandles:
         return self._entry_by_slug.get(slug.lower())
 
     def _resolve_handle(self, prefix: str, slug: str) -> str:
-        entry = self._entry_by_slug.get(slug.lower())
+        entry, page = self._entry_by_slug.get(slug.lower()), None
+        if entry is None:
+            bare, page = split_slug(slug)
+            entry = self._entry_by_slug.get(bare.lower())
+            # A page is not part of a name, so it does not stay behind in the sentence.
+            slug = bare if "#" in slug else slug
         if entry is None:
             self.dropped.append({"reason": "unknown_handle", "handle": f"{prefix}:{slug}"})
             return slug
@@ -250,6 +265,13 @@ class CitationHandles:
         # Nothing was lost, so nothing is recorded — `dropped` counts what the reader does
         # not get, and padding it with recoveries would make that number mean less.
         kind, identifier, label = entry
+        if page is not None and self.pages.has(kind, identifier, page):
+            label = f"{label}, p. {page}"
+        elif page is not None and kind == "circular":
+            # The letter was cited for what its annexure says: page 15 of a one-page letter.
+            annexure = self.pages.annexure(identifier, page)
+            if annexure is not None:
+                kind, identifier, label = "attachment", annexure[0], f"{label}, {annexure[1]}, p. {page}"
         return f"[[{kind}:{identifier}|{label}]]"
 
     def _keep_or_drop_token(self, kind: str, identifier: str, label: str) -> str:

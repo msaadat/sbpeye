@@ -663,6 +663,8 @@ export interface ChatSession {
   circular_ids?: string[]
   created_at?: string | null
   updated_at?: string | null
+  /** An answer is being written there, whichever page asked. */
+  running?: boolean
 }
 
 export interface ChatMessage {
@@ -729,6 +731,9 @@ export interface ChatSessionDetail {
   pinned_count?: number
   messages: ChatMessage[]
   circulars: CircularSummary[]
+  running?: boolean
+  /** Seconds the answer has been running. */
+  running_for?: number | null
 }
 
 export interface ChatResponse {
@@ -1790,6 +1795,17 @@ export async function sendChatMessage(payload: {
   })
 }
 
+export interface AnswerHandlers {
+  /** Always first, and again from the start when an answer is followed a second time. */
+  onSession?: (sessionId: string) => void
+  onToken: (content: string) => void
+  onStatus?: (status: { phase: string; tools?: string[]; note?: string }) => void
+  onError?: (message: string, meta?: { partial?: boolean }) => void
+  onDone?: (sessionId?: string, messageId?: string | null) => void
+}
+
+/** Ask, and read the answer as it is written. Resolves to whether it was read to its end:
+    the server keeps writing when a connection is lost, so false means follow it again. */
 export async function streamChatMessage(
   payload: {
     message: string
@@ -1797,16 +1813,10 @@ export async function streamChatMessage(
     circular_ids?: string[]
     replace_message_id?: string
   },
-  handlers: {
-    onSession?: (sessionId: string) => void
-    onToken: (content: string) => void
-    onStatus?: (status: { phase: string; tools?: string[]; note?: string }) => void
-    onError?: (message: string, meta?: { partial?: boolean }) => void
-    onDone?: (sessionId?: string, messageId?: string | null) => void
-  },
+  handlers: AnswerHandlers,
   signal?: AbortSignal,
-): Promise<void> {
-  const response = await fetch(`${API_BASE}/chat/stream`, {
+): Promise<boolean> {
+  return readAnswer(await fetch(`${API_BASE}/chat/stream`, {
     method: 'POST',
     headers: {
       Accept: 'text/event-stream',
@@ -1814,7 +1824,27 @@ export async function streamChatMessage(
     },
     body: JSON.stringify(payload),
     signal,
+  }), handlers)
+}
+
+/** Read an answer already being written, from its start. Null when there is none. */
+export async function followChatAnswer(
+  sessionId: string, handlers: AnswerHandlers, signal?: AbortSignal,
+): Promise<boolean | null> {
+  const response = await fetch(`${API_BASE}/chat/sessions/${encodeURIComponent(sessionId)}/stream`, {
+    headers: { Accept: 'text/event-stream' },
+    signal,
   })
+  return response.status === 204 ? null : readAnswer(response, handlers)
+}
+
+/** End the answer being written. Resolves once what it had written is saved. */
+export async function stopChatAnswer(sessionId: string): Promise<void> {
+  await requestJson(`/chat/sessions/${encodeURIComponent(sessionId)}/stop`, { method: 'POST' })
+}
+
+async function readAnswer(response: Response, handlers: AnswerHandlers): Promise<boolean> {
+  let ended = false
 
   if (!response.ok) {
     const errorPayload = await readErrorPayload(response)
@@ -1875,11 +1905,13 @@ export async function streamChatMessage(
     }
 
     if (event === 'done') {
+      ended = true
       handlers.onDone?.(data.session_id, data.message_id)
       return
     }
 
     if (event === 'error') {
+      ended = true
       handlers.onError?.(data.error || 'Chat stream failed.', { partial: data.partial })
     }
   }
@@ -1902,7 +1934,7 @@ export async function streamChatMessage(
       if (buffer.trim()) {
         handleEvent(buffer.trim())
       }
-      break
+      return ended
     }
   }
 }
@@ -2374,7 +2406,15 @@ export function buildLawFileUrl(id: string, versionId?: string | null): string {
  * ~48%. Open parameters ride in the fragment, so the server never sees them and a
  * non-PDF response simply ignores them. Only for `src` on a frame — links that open or
  * download the file keep the plain URL.
+ *
+ * `page` is where to open it. Chrome and Firefox go there; Safari ignores it.
  */
-export function pdfFrameUrl(url: string): string {
-  return url ? `${url}#navpanes=0&view=FitH` : ''
+export function pdfFrameUrl(url: string, page?: number | null): string {
+  return url ? `${url}#${page ? `page=${page}&` : ''}navpanes=0&view=FitH` : ''
+}
+
+/** The page a link asks for (`?page=15`), or null. */
+export function pageFromQuery(value: unknown): number | null {
+  const page = Number(Array.isArray(value) ? value[0] : value)
+  return Number.isInteger(page) && page > 0 ? page : null
 }

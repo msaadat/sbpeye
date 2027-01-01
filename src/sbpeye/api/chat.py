@@ -2,15 +2,14 @@
 
 import json
 import logging
+import time
 import uuid
-from collections.abc import Generator
+from collections.abc import Iterator
 from datetime import datetime
 from typing import Any
 
-import anyio
 from fastapi import APIRouter, Body, Depends
-from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import func
 from sqlalchemy.orm import Session
@@ -20,10 +19,11 @@ from ..auth_routes import current_user
 from ..chat_charts import CHART_BLOCK, NOT_CHECKED
 from ..chat_export import render_session_markdown, session_filename
 from ..chat_memory import MAX_EARLIER_ANSWERS
+from ..chat_runs import ChatRun, Event, TurnStopped, chat_runs
 from ..chat_steps import STEP_SCHEMA_VERSION
 from ..database import AppSessionLocal, SessionLocal, get_app_db, get_db
 from ..identity_aliases import resolve_ids as resolve_identity_ids
-from ..llm_debug import bind_context, emit_event, trace_operation
+from ..llm_debug import emit_event, trace_operation
 from ..models import (
     ChatMessage,
     ChatSession,
@@ -81,7 +81,7 @@ def list_chat_sessions(
         ChatSession.user_id == user.id,
         ~ChatSession.id.in_(workspace_session_ids),
     ).limit(50).all()
-    return [
+    rows = [
         *[
             _workspace_chat_session_payload(
                 workspace,
@@ -95,6 +95,9 @@ def list_chat_sessions(
         ],
         *[_chat_session_payload(session) for session in sessions],
     ]
+    for row in rows:
+        row["running"] = chat_runs.get(row["id"]) is not None
+    return rows
 
 
 @router.get("/api/chat/sessions/{session_id}")
@@ -104,6 +107,11 @@ def get_chat_session(
     app_db: Session = Depends(get_app_db),
     user: User = Depends(current_user),
 ):
+    # Before the messages are read: an answer saved in between is then shown as running for
+    # a moment, and following it finds it finished. The other order would show neither.
+    run = chat_runs.get(session_id)
+    running = {"running": run is not None,
+               "running_for": round(time.time() - run.started, 1) if run else None}
     workspace = _get_workspace_for_chat_session(app_db, session_id)
     if workspace:
         circulars = _load_workspace_circulars(db, workspace)
@@ -113,6 +121,7 @@ def get_chat_session(
             **_workspace_chat_session_payload(
                 workspace, circulars, session, user_id=user.id
             ),
+            **running,
             "messages": [
                 {
                     "id": m.id,
@@ -143,6 +152,7 @@ def get_chat_session(
         "id": session.id,
         "title": session.title,
         "session_type": "chat",
+        **running,
         "messages": [
             {
                 "id": m.id,
@@ -230,6 +240,8 @@ def delete_chat_session(
     user: User = Depends(current_user),
 ):
     workspace = _get_workspace_for_chat_session(app_db, session_id)
+    if _owned_chat_session(app_db, session_id, user):
+        chat_runs.stop(session_id, discard=True, wait=1)
     if workspace:
         app_db.query(ChatMessage).filter(ChatMessage.session_id == session_id).delete()
         app_db.query(ChatSession).filter(
@@ -350,6 +362,7 @@ def truncate_chat_session(
     session = _owned_chat_session(app_db, session_id, user)
     if not session:
         return JSONResponse({"error": "Session not found"}, status_code=404)
+    chat_runs.stop(session_id, discard=True, wait=1)
     if not _truncate_chat_messages(
         app_db, session_id, message_id, include_message=True
     ):
@@ -421,6 +434,16 @@ def _message_verification(message: ChatMessage, user: User) -> dict:
         return {}
     warnings = _chat_visible_warnings(_safe_json_list(message.verification_json))
     return {"verification": warnings} if warnings else {}
+
+
+def _finish_answer(client, answer: str, db: Session) -> str:
+    """What is done to an answer before it is saved: its citations' pages, and its charts."""
+    try:
+        place = getattr(client, "place_citations", None)
+        answer = place(answer) if place else answer
+    except Exception:
+        logging.warning("Citation pages could not be added", exc_info=True)
+    return _draw_charts(client, answer, db)
 
 
 def _draw_charts(client, answer: str, db: Session) -> str:
@@ -639,7 +662,7 @@ def chat_message(
                 earlier_steps=earlier_steps,
             )
             emit_event("normalized_result", {"response": response_text}, stage="chat.result")
-            response_text = _draw_charts(client, response_text, db)
+            response_text = _finish_answer(client, response_text, db)
             verification = _verify_turn(client, response_text, db, turn_circular_ids)
             # No narration to attach on this path: without a stream there is nothing
             # to have narrated, so the steps carry their tool labels alone.
@@ -673,27 +696,44 @@ def chat_message(
     return payload
 
 
-class ClosingStreamingResponse(StreamingResponse):
-    """A stream whose generator is closed when the response ends, however it ends.
+_BUSY = "An answer is still being written in this conversation. Wait for it, or stop it first."
 
-    Starlette abandons a sync generator when the client disconnects. Its `finally`, which
-    is where a stopped answer is saved, then waited for the garbage collector: the page
-    looked for the answer for 1.5 seconds, and it was often not there until another
-    request came in.
-    """
 
-    def __init__(self, content: Generator[str, None, None], **kwargs) -> None:
-        super().__init__(content, **kwargs)
-        self._generator = content
+def _follow(run: ChatRun) -> StreamingResponse:
+    return StreamingResponse(
+        run.follow(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
-    async def __call__(self, scope, receive, send) -> None:
-        try:
-            await super().__call__(scope, receive, send)
-        finally:
-            # Shielded, because a disconnect arrives as a cancellation. Closing one that
-            # ran to its end does nothing.
-            with anyio.CancelScope(shield=True):
-                await run_in_threadpool(self._generator.close)
+
+@router.get("/api/chat/sessions/{session_id}/stream")
+def follow_chat_answer(
+    session_id: str,
+    app_db: Session = Depends(get_app_db),
+    user: User = Depends(current_user),
+):
+    """The answer being written in a conversation, from its start. 204 when there is none."""
+    if not _owned_chat_session(app_db, session_id, user):
+        return JSONResponse({"error": "Session not found"}, status_code=404)
+    run = chat_runs.get(session_id)
+    return _follow(run) if run else Response(status_code=204)
+
+
+@router.post("/api/chat/sessions/{session_id}/stop")
+def stop_chat_answer(
+    session_id: str,
+    app_db: Session = Depends(get_app_db),
+    user: User = Depends(current_user),
+):
+    """End the answer being written. `saved` is false if it is still on its way out."""
+    if not _owned_chat_session(app_db, session_id, user):
+        return JSONResponse({"error": "Session not found"}, status_code=404)
+    app_db.rollback()  # Nothing is held open while the turn writes what it has.
+    return {"saved": chat_runs.stop(session_id)}
 
 
 @router.post("/api/chat/stream")
@@ -718,6 +758,11 @@ def chat_message_stream(
         return JSONResponse(
             {"error": "A session is required to replace a message"}, status_code=400
         )
+    if session_id and _owned_chat_session(app_db, session_id, user):
+        if chat_runs.get(session_id):
+            return JSONResponse({"error": _BUSY}, status_code=409)
+        # One that was stopped and is still ending must not save under the new question.
+        chat_runs.stop(session_id, discard=True, wait=0)
 
     session, session_id, circular_ids = get_or_create_chat_session(
         app_db, session_id, message, circular_ids, workspace, user,
@@ -747,15 +792,13 @@ def chat_message_stream(
     # generator would reopen the request session or touch detached instances.
     user_message_id = user_msg.id
     workspace_id = workspace.id if workspace else None
+    user_id, shows_steps = user.id, _steps_visible_to(user)
     app_db.commit()
     db.rollback()
 
-    def sse(event: str, payload: dict) -> str:
-        return f"event: {event}\ndata: {json.dumps(payload)}\n\n"
-
-    def stream_response():
-        # The request's own sessions are closed when this handler returns, before the
-        # generator runs, so the stream opens its own pair: the corpus for retrieval,
+    def turn_events(run: ChatRun) -> Iterator[Event]:
+        # The turn runs on its own thread and outlives this request, whose sessions are
+        # closed when the handler returns, so it opens its own pair: the corpus for retrieval,
         # the application database for the messages it writes.
         stream_db = SessionLocal()
         stream_app_db = AppSessionLocal()
@@ -788,7 +831,12 @@ def chat_message_stream(
         ) -> str | None:
             """Save the assistant turn. Returns the new message id, or None."""
             nonlocal persisted
-            if persisted or not text.strip():
+            if persisted or not text.strip() or run.discard.is_set():
+                return None
+            stream_session = stream_app_db.query(ChatSession).filter(
+                ChatSession.id == session_id, ChatSession.user_id == user_id
+            ).first()
+            if stream_session is None:  # Deleted while the answer was being written.
                 return None
             steps = collected_steps()
             assistant_msg = ChatMessage(
@@ -798,11 +846,7 @@ def chat_message_stream(
                 verification_json=json.dumps(verification) if verification else None,
             )
             stream_app_db.add(assistant_msg)
-            stream_session = stream_app_db.query(ChatSession).filter(
-                ChatSession.id == session_id, ChatSession.user_id == user.id
-            ).first()
-            if stream_session:
-                stream_session.updated_at = datetime.utcnow()
+            stream_session.updated_at = datetime.utcnow()
             stream_app_db.commit()
             persisted = True
             emit_event("persisted_result", {
@@ -826,11 +870,14 @@ def chat_message_stream(
                     "user_message": message,
                     "selected_circular_ids": turn_circular_ids,
                 }, stage="chat.context")
-                yield sse("meta", {"session_id": session_id})
+                yield "meta", {
+                    "session_id": session_id, "user_message_id": user_message_id,
+                }
 
                 chat_messages = _generation_history(stream_app_db, session_id)
                 earlier_steps = _earlier_steps(stream_app_db, session_id)
                 client = get_ai_client_for_user(user)
+                client.stop_requested = run.stop
                 circulars_context = _build_chat_circulars_context(
                     stream_db, turn_circular_ids, message,
                     client.config.max_context_tokens,
@@ -859,12 +906,12 @@ def chat_message_stream(
                             }
                             chunk["note"] = note
                             answer_parts.clear()
-                        yield sse("status", chunk)
+                        yield "status", chunk
                         continue
                     answer_parts.append(chunk)
-                    yield sse("token", {"content": chunk})
+                    yield "token", {"content": chunk}
 
-                response_text = _draw_charts(client, "".join(answer_parts), stream_db)
+                response_text = _finish_answer(client, "".join(answer_parts), stream_db)
                 emit_event("normalized_result", {"response": response_text}, stage="chat.result")
                 # Checked on the saved segment — the text after the last tool call —
                 # since that is the answer a reader keeps. A partial answer is not
@@ -873,9 +920,11 @@ def chat_message_stream(
                 message_id = persist(response_text, partial=False, verification=verification)
                 done = {"session_id": session_id, "message_id": message_id}
                 shown = _chat_visible_warnings(verification)
-                if shown and _steps_visible_to(user):
+                if shown and shows_steps:
                     done["verification"] = shown
-                yield sse("done", done)
+                yield "done", done
+        except TurnStopped:
+            pass  # Saved below, with every other way a turn is stopped.
         except Exception as e:
             stream_db.rollback()
             stream_app_db.rollback()
@@ -884,15 +933,15 @@ def chat_message_stream(
             # next reload. Keep the partial so the turn survives in history and the
             # UI can offer to continue it.
             partial_text = "".join(answer_parts)
-            persist(_draw_charts(client, partial_text, stream_db), partial=True)
-            yield sse("error", {
+            persist(_finish_answer(client, partial_text, stream_db), partial=True)
+            yield "error", {
                 "error": friendly_chat_error(e),
                 "session_id": session_id,
                 "partial": bool(partial_text.strip()),
-            })
+            }
         finally:
-            # A closed generator means the client hit Stop, and this is the only
-            # hook that runs on disconnect. Unlike the error path — where the
+            # Reached unsaved only when the turn was stopped: `chat_runs` closes this
+            # generator, or the client raised `TurnStopped`. Unlike the error path — where the
             # fragment is the whole of what the model managed to say, however
             # short — a stop usually lands mid tool-loop, where the buffer holds
             # the model's narration ("Let me pull the circular…") rather than an
@@ -901,21 +950,13 @@ def chat_message_stream(
             leftover = "".join(answer_parts)
             if not persisted and (len(leftover.strip()) >= 160 or "\n" in leftover):
                 try:
-                    persist(_draw_charts(client, leftover, stream_db), partial=True)
+                    persist(_finish_answer(client, leftover, stream_db), partial=True)
                 except Exception:
                     stream_app_db.rollback()
             stream_db.close()
             stream_app_db.close()
 
-    return ClosingStreamingResponse(
-        # Starlette drives a sync generator through the threadpool, handing each
-        # chunk to whichever worker is free. Without a pinned context the trace
-        # opened while producing the first chunk is invisible while producing the
-        # rest, which cost this endpoint every event after `chat.context`.
-        bind_context(stream_response()),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "X-Accel-Buffering": "no",
-        },
-    )
+    run = ChatRun(session_id)
+    if not chat_runs.start(run, turn_events):
+        return JSONResponse({"error": _BUSY}, status_code=409)
+    return _follow(run)

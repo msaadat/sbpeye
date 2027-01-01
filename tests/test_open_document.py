@@ -150,6 +150,18 @@ def test_an_attachment_handle_opens_that_attachment(client, db):
     )
 
 
+def test_a_handle_with_a_page_on_it_opens_at_that_page(client, db):
+    """An earlier answer is replayed as it was cited, "[[a:C8-Annex#15]]", and named like that."""
+    with_page = lambda handle: f"{handle[:-2]}#15]]"  # noqa: E731
+    attachment = db.query(Attachment).first()
+    handle = with_page(client._turn_handles.mint("attachment", attachment.id, attachment.filename))
+    opened = _open(client, db, document=handle)
+    assert (opened["attachment"], opened["page"]) == (attachment.id, 15)
+    # What was asked for outright wins: a page beside a section would hide the section.
+    assert _open(client, db, document=handle, section="4.11")["page"] is None
+    assert _open(client, db, document=handle, page=3)["page"] == 3
+
+
 def test_a_circular_handle_opens_the_circular(client, db):
     handle = client._turn_handles.mint("circular", "bprd-08-2016", "BPRD Circular No. 08 of 2016")
 

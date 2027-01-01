@@ -21,11 +21,17 @@ import {
   getChatSessions,
   getCircularDetail,
   getCircularSearch,
+  pageFromQuery,
   renameChatSession,
   resolveDocument,
+  followChatAnswer,
+  stopChatAnswer,
   streamChatMessage,
   truncateChatSession,
+  type AnswerHandlers,
+  type ApiError,
   type ChatSession,
+  type ChatSessionDetail,
   type CircularSummary,
   type ResolvedDocument,
 } from '@/lib/api'
@@ -65,9 +71,11 @@ const composerRef = ref<InstanceType<typeof ChatComposer> | null>(null)
 const pinnedToBottom = ref(true)
 const attachmentDialogVisible = ref(false)
 const selectedAttachment = ref<ResolvedDocument | null>(null)
+const attachmentPage = ref<number | null>(null)
 const { cacheCircularCitation, preloadCircularCitations, messageToPlainText, normalizeCitationTokens, renderMarkdown } = useChatMarkdown()
 
-/** One answer being written. It belongs to the conversation that asked, not to the one on
+/** One answer being written, on the server: this page reads it, and leaving or reloading
+    does not end it. It belongs to the conversation that asked, not to the one on
     screen: the reader can open another chat or start a new one while it runs, so nothing
     a stream delivers may go through `messages` or `currentSessionId`. */
 interface Turn {
@@ -81,6 +89,12 @@ interface Turn {
   activity: string
   startedAt: number
   running: boolean
+  /** The server has started it, so there is something to stop or to follow again. */
+  started: boolean
+  /** Stop was pressed. */
+  stopping: boolean
+  /** What was written so far is being saved. */
+  saving: Promise<void> | null
   /** Its conversation was deleted, so there is nothing to reconcile. */
   discarded: boolean
   controller: AbortController
@@ -98,6 +112,7 @@ const shownTurn = shallowRef<Turn | null>(null)
 const sending = computed(() => Boolean(shownTurn.value?.running))
 const now = ref(Date.now())
 let elapsedTimer: number | undefined
+let sessionsTimer: number | undefined
 
 let searchTimer: number | undefined
 let contextSearchController: AbortController | null = null
@@ -192,12 +207,14 @@ async function handleCitationClick(event: MouseEvent) {
     return
   }
 
-  const id = new URL(href, window.location.origin).searchParams.get('id')
+  const query = new URL(href, window.location.origin).searchParams
+  const id = query.get('id')
   if (!id) return
   try {
     const resolved = await resolveDocument({ id })
     if (resolved.file_type?.toLowerCase() === 'pdf') {
       selectedAttachment.value = resolved
+      attachmentPage.value = pageFromQuery(query.get('page'))
       attachmentDialogVisible.value = true
     } else {
       window.open(buildDocumentContentUrl(resolved.id), '_blank', 'noopener,noreferrer')
@@ -306,6 +323,11 @@ function runningTurnFor(sessionId: string): Turn | undefined {
   return runningTurns.value.find((turn) => turn.sessionId === sessionId)
 }
 
+/** An answer is being written there, by this page or another. */
+function isAnswering(session: ChatSession): boolean {
+  return Boolean(runningTurnFor(session.id) || session.running)
+}
+
 /** Take the shown turn off screen. If it is still running, it keeps what it needs to be
     shown again. */
 function leaveTurn() {
@@ -320,8 +342,8 @@ function cancelSessionLoad() {
   sessionLoading.value = false
 }
 
-/** Put a conversation that is still being answered back on screen. The server has the
-    question but not the answer in progress, so it comes from the turn itself. */
+/** Put a conversation that is still being answered back on screen. Its saved messages do
+    not include the answer in progress, so that comes from the turn itself. */
 async function showTurn(turn: Turn) {
   cancelSessionLoad()
   leaveTurn()
@@ -376,6 +398,7 @@ async function loadSession(sessionId: string, options: { silent?: boolean } = {}
   }
   errorMessage.value = ''
   let loaded = false
+  let answering: ChatSessionDetail | null = null
 
   try {
     const data = await getChatSession(sessionId)
@@ -404,6 +427,7 @@ async function loadSession(sessionId: string, options: { silent?: boolean } = {}
     clearContextSearch()
     renamingSessionId.value = null
     preloadCircularCitations(messages.value)
+    if (data.running && !silent) answering = data
     loaded = true
   } catch (error) {
     if (epoch !== sessionLoadEpoch) return
@@ -415,7 +439,9 @@ async function loadSession(sessionId: string, options: { silent?: boolean } = {}
     }
   }
 
-  if (loaded) {
+  if (loaded && answering) {
+    void followTurn(answering)
+  } else if (loaded) {
     if (silent) {
       keepPinnedToBottom()
     } else {
@@ -714,24 +740,6 @@ async function loadWorkspaceSessionFromQuery(): Promise<boolean> {
   return true
 }
 
-/** After an abort the server writes its partial from generator teardown, which can
-    land a beat after the fetch rejects. Poll briefly so the reconciled thread
-    already contains it instead of dropping it until the next reload. */
-async function awaitPersistedTurn(sessionId: string, expectedAssistants: number) {
-  const deadline = Date.now() + 1500
-  while (Date.now() < deadline) {
-    try {
-      const data = await getChatSession(sessionId)
-      if (data.messages.filter((message) => message.role === 'assistant').length >= expectedAssistants) {
-        return
-      }
-    } catch {
-      // Keep polling; the reconciling load reports any real failure.
-    }
-    await new Promise((resolve) => window.setTimeout(resolve, 200))
-  }
-}
-
 watch(runningTurns, (turns) => {
   window.clearInterval(elapsedTimer)
   if (!turns.length) return
@@ -739,6 +747,20 @@ watch(runningTurns, (turns) => {
   elapsedTimer = window.setInterval(() => {
     now.value = Date.now()
   }, 1000)
+})
+
+// An answer another page asked for, or one this page has not opened since a reload: nothing
+// tells this page when it ends, so the list is read again until it has.
+watch([sessions, runningTurns], () => {
+  window.clearTimeout(sessionsTimer)
+  if (!sessions.value.some((session) => session.running && !runningTurnFor(session.id))) return
+  sessionsTimer = window.setTimeout(async () => {
+    try {
+      sessions.value = await getChatSessions()
+    } catch {
+      sessions.value = [...sessions.value]
+    }
+  }, 4000)
 })
 
 async function generateMessage(
@@ -775,8 +797,29 @@ async function generateMessage(
         pending: false,
       },
     ]
+  await runTurn(newTurn(currentSessionId.value, asked), (handlers, signal, turn) => streamChatMessage(
+    {
+      message: text,
+      session_id: turn.sessionId,
+      circular_ids: circularIds,
+      replace_message_id: replaceMessage?.id,
+    },
+    handlers,
+    signal,
+  ))
+}
+
+/** Join an answer that was already being written when this page opened its conversation. */
+async function followTurn(data: ChatSessionDetail) {
+  const turn = newTurn(data.id, data.messages)
+  turn.startedAt -= (data.running_for ?? 0) * 1000
+  turn.started = true
+  await runTurn(turn, (handlers, signal) => followChatAnswer(data.id, handlers, signal))
+}
+
+function newTurn(sessionId: string | null, asked: LocalMessage[]): Turn {
   const turn: Turn = reactive({
-    sessionId: currentSessionId.value,
+    sessionId,
     messages: [],
     circulars: selectedCirculars.value,
     answer: { id: `assistant-${Date.now()}`, role: 'assistant', content: '', pending: true },
@@ -784,92 +827,121 @@ async function generateMessage(
     activity: 'Thinking',
     startedAt: Date.now(),
     running: true,
+    started: false,
+    stopping: false,
+    saving: null,
     discarded: false,
     controller: markRaw(new AbortController()),
     buffer: '',
     frame: 0,
   })
   turn.messages = [...asked, turn.answer]
+  return turn
+}
+
+/** What a turn does with what it reads. */
+function turnHandlers(turn: Turn, onError: (message: string) => void): AnswerHandlers {
+  return {
+    onSession: (sessionId) => {
+      // An answer followed again is sent from its start.
+      turn.steps = []
+      turn.buffer = ''
+      turn.answer.content = ''
+      turn.sessionId = sessionId
+      turn.started = true
+      turn.activity = 'Thinking'
+      if (shownTurn.value === turn) {
+        currentSessionId.value = sessionId
+        // The turn keeps running after the user leaves; it must not bring them back.
+        if (!sessionLoading.value && isHeadingTo('/chat') && route.params.sessionId !== sessionId) {
+          void router.replace(`/chat/${encodeURIComponent(sessionId)}`)
+        }
+      }
+      // A new chat joins the list now, or there would be no way back to it.
+      if (!sessions.value.some((session) => session.id === sessionId)) void loadSessions()
+      if (turn.stopping) stopTurn(turn)
+    },
+    onStatus: (status) => {
+      if (status.phase === 'tools' && status.tools?.length) {
+        // The model narrates before each tool call. That narration is progress,
+        // not answer text, so it becomes a step rather than being spliced into
+        // the reply (which is how answers used to acquire "…and reportingLet me
+        // fetch the specific circular" run-ons).
+        turn.steps.push({ tools: status.tools, note: status.note || '' })
+        turn.activity = status.tools.join(' · ')
+        // The narration that has already been streamed is discarded with it.
+        turn.buffer = ''
+        turn.answer.content = ''
+      } else if (status.phase === 'thinking') {
+        turn.activity = turn.steps.length ? 'Reading results' : 'Thinking'
+      }
+      if (shownTurn.value === turn) keepPinnedToBottom()
+    },
+    onToken: (content) => {
+      turn.activity = 'Writing answer'
+      queueStreamTokens(turn, content)
+    },
+    onError,
+  }
+}
+
+const wait = (ms: number) => new Promise((resolve) => window.setTimeout(resolve, ms))
+
+/** Put a turn on screen and read it to its end. */
+async function runTurn(
+  turn: Turn,
+  read: (handlers: AnswerHandlers, signal: AbortSignal, turn: Turn) => Promise<boolean | null>,
+) {
   messages.value = turn.messages
   shownTurn.value = turn
   runningTurns.value = [...runningTurns.value, turn]
   void scrollToBottom(true)
 
   let turnError = ''
-  let stopped = false
-  try {
-    await streamChatMessage(
-      {
-        message: text,
-        session_id: turn.sessionId,
-        circular_ids: circularIds,
-        replace_message_id: replaceMessage?.id,
-      },
-      {
-        onSession: (sessionId) => {
-          turn.sessionId = sessionId
-          if (shownTurn.value === turn) {
-            currentSessionId.value = sessionId
-            // The turn keeps running after the user leaves; it must not bring them back.
-            if (!sessionLoading.value && isHeadingTo('/chat') && route.params.sessionId !== sessionId) {
-              void router.replace(`/chat/${encodeURIComponent(sessionId)}`)
-            }
-          }
-          // A new chat joins the list now, or there would be no way back to it.
-          if (!sessions.value.some((session) => session.id === sessionId)) void loadSessions()
-        },
-        onStatus: (status) => {
-          if (status.phase === 'tools' && status.tools?.length) {
-            // The model narrates before each tool call. That narration is progress,
-            // not answer text, so it becomes a step rather than being spliced into
-            // the reply (which is how answers used to acquire "…and reportingLet me
-            // fetch the specific circular" run-ons).
-            turn.steps.push({ tools: status.tools, note: status.note || '' })
-            turn.activity = status.tools.join(' · ')
-            // The narration that has already been streamed is discarded with it.
-            turn.buffer = ''
-            turn.answer.content = ''
-          } else if (status.phase === 'thinking') {
-            turn.activity = turn.steps.length ? 'Reading results' : 'Thinking'
-          }
-          if (shownTurn.value === turn) keepPinnedToBottom()
-        },
-        onToken: (content) => {
-          turn.activity = 'Writing answer'
-          queueStreamTokens(turn, content)
-        },
-        onError: (message) => {
-          turnError = message
-        },
-      },
-      turn.controller.signal,
-    )
-  } catch (error) {
-    if (error instanceof DOMException && error.name === 'AbortError') {
-      stopped = true
-    } else {
-      turnError = error instanceof Error ? error.message : 'Unable to send message.'
+  let busy = false
+  const handlers = turnHandlers(turn, (message) => {
+    turnError = message
+  })
+  // Retries after a lost connection, counted from the last one that worked.
+  let lost = 0
+  let next = () => read(handlers, turn.controller.signal, turn)
+  while (!turn.stopping || !turn.saving) {
+    try {
+      const ended = await next()
+      // False is a connection that closed early; null is an answer no longer running.
+      if (ended !== false) break
+      lost = 1
+    } catch (error) {
+      if (turn.controller.signal.aborted) break
+      const status = (error as ApiError).status
+      if (status || !turn.started || lost >= 8) {
+        busy = status === 409
+        turnError = turn.started && !status
+          ? 'The connection was lost. The answer is still being written, so reload the page to see it.'
+          : error instanceof Error ? error.message : 'Unable to send message.'
+        break
+      }
+      lost += 1
     }
+    turn.activity = 'Reconnecting'
+    await wait(Math.min(500 * 2 ** (lost - 1), 10_000))
+    next = () => followChatAnswer(turn.sessionId!, handlers, turn.controller.signal)
   }
 
   endTurn(turn)
-  if (!turn.discarded) await settleTurn(turn, turnError, stopped)
+  if (turn.discarded) return
+  await settleTurn(turn, turnError)
+  // Refused because another page is already being answered here: show that answer.
+  if (busy && turn.sessionId && shownTurn.value === turn) await loadSession(turn.sessionId)
 }
 
 /** Swap a finished turn for what the server saved, if its conversation is still on
     screen. If it is not, opening it loads the saved thread anyway. */
-async function settleTurn(turn: Turn, turnError: string, stopped: boolean) {
-  if (shownTurn.value === turn) {
-    stoppedNotice.value = stopped
-    // Only Stop races the server: on the success and error paths the write has
-    // already happened by the time the stream ends.
-    if (stopped && turn.sessionId) {
-      await awaitPersistedTurn(
-        turn.sessionId,
-        turn.messages.filter((message) => message.role === 'assistant').length,
-      )
-    }
-  }
+async function settleTurn(turn: Turn, turnError: string) {
+  const stopped = Boolean(turn.saving)
+  if (shownTurn.value === turn) stoppedNotice.value = stopped
+  // However else a turn ends, its answer is saved before this page hears of it.
+  await turn.saving
 
   // Asked again after each wait: the reader may have moved on meanwhile.
   if (shownTurn.value === turn && !sessionLoading.value && turn.sessionId) {
@@ -886,6 +958,9 @@ async function settleTurn(turn: Turn, turnError: string, stopped: boolean) {
     preloadCircularCitations(messages.value)
     // Set after loadSession, which clears the banner as part of a clean load.
     if (turnError) errorMessage.value = turnError
+    else if (!stopped && !errorMessage.value && messages.value.slice(-1)[0]?.role === 'user') {
+      errorMessage.value = 'This answer ended before it was finished.'
+    }
     keepPinnedToBottom()
   } else if (turnError) {
     const title = sessions.value.find((session) => session.id === turn.sessionId)?.title
@@ -962,7 +1037,26 @@ function retryLastTurn() {
 }
 
 function stopGeneration() {
-  shownTurn.value?.controller.abort()
+  const turn = shownTurn.value
+  if (!turn?.running || turn.stopping) return
+  turn.stopping = true
+  turn.activity = 'Stopping'
+  // Before the server has started it there is nothing to stop; `onSession` comes back here.
+  if (turn.started) stopTurn(turn)
+}
+
+/** Leaving does not end an answer, so the server is told to. */
+function stopTurn(turn: Turn) {
+  if (turn.saving || !turn.sessionId) return
+  turn.saving = stopChatAnswer(turn.sessionId).catch((error) => {
+    toast.add({
+      severity: 'error',
+      summary: 'The answer may still be running',
+      detail: error instanceof Error ? error.message : 'Unable to stop it.',
+      life: 6000,
+    })
+  })
+  turn.controller.abort()
 }
 
 function isUnansweredUser(index: number): boolean {
@@ -1051,6 +1145,7 @@ onActivated(async () => {
 onBeforeUnmount(() => {
   window.clearInterval(elapsedTimer)
   window.clearTimeout(searchTimer)
+  window.clearTimeout(sessionsTimer)
   contextSearchController?.abort()
   runningTurns.value.forEach((turn) => {
     turn.discarded = true
@@ -1130,11 +1225,11 @@ onBeforeUnmount(() => {
                 @click="openSession(session)"
               >
                 <span class="sbp-row-title session-name">
-                  <i class="pi" :class="runningTurnFor(session.id) ? 'pi-spin pi-spinner' : sessionIconClass(session)" />
+                  <i class="pi" :class="isAnswering(session) ? 'pi-spin pi-spinner' : sessionIconClass(session)" />
                   <span>{{ session.title || 'New chat' }}</span>
                 </span>
                 <span class="sbp-row-sub">
-                  <template v-if="runningTurnFor(session.id)">Thinking…</template>
+                  <template v-if="isAnswering(session)">Thinking…</template>
                   <template v-else-if="isWorkspaceSession(session)">
                     {{ (session.pinned_count || 0).toLocaleString() }} pinned
                   </template>
@@ -1406,5 +1501,6 @@ onBeforeUnmount(() => {
     v-model:visible="attachmentDialogVisible"
     :title="selectedAttachment.filename"
     :document-id="selectedAttachment.id"
+    :page="attachmentPage"
   />
 </template>

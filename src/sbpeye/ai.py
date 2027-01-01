@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 from .answer_checks import LISTING_TOOLS, check_answer
 from .chat_charts import resolve_charts
 from .chat_memory import MAX_NOTE_CHARS, research_note
+from .chat_runs import TurnStopped
 from .chat_steps import build_step, failed_step
 from .citation_handles import TOKEN_PATTERN, CitationHandles, StreamExpander
 from .corpus.readers import (
@@ -261,6 +262,9 @@ def _expanded_answer(content: str, handles: CitationHandles) -> str:
 
 
 class AIClient(GenerationMixin, CorpusTools):
+    # Set by the chat route, whose reader can stop a turn while the model is silent.
+    stop_requested: threading.Event | None = None
+
     def __init__(self, config: AIConfig | None = None):
         if config is None:
             config = AIConfig.from_env()
@@ -1025,6 +1029,7 @@ class AIClient(GenerationMixin, CorpusTools):
         the model reading uuids off its own transcript from the second turn onward.
         """
         if handles is not None:
+            handles.pages.read(circulars_context)
             circulars_context = handles.to_handles(circulars_context)
             messages = _messages_with_handles(messages, handles)
         system_prompt = self._chat_system_prompt(
@@ -1069,6 +1074,10 @@ class AIClient(GenerationMixin, CorpusTools):
             # The whole result: one over other dates, series or lags is something new.
             self._result_documents.add((
                 "economic_analysis", hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()))
+
+    def place_citations(self, answer: str) -> str:
+        """The finished answer with a page on each citation whose page is clear."""
+        return self._turn_handles.pages.complete(answer) if self._turn_handles else answer
 
     def draw_charts(self, answer: str, db: Session) -> str:
         """The finished answer with its charts checked against what this turn was given.
@@ -1204,6 +1213,7 @@ class AIClient(GenerationMixin, CorpusTools):
             "",
         )
         for tc in tool_call_dicts:
+            self._check_stopped()
             emit_event("tool_request", {
                 "tool_call_id": tc.get("id"),
                 "name": (tc.get("function") or {}).get("name"),
@@ -1233,6 +1243,7 @@ class AIClient(GenerationMixin, CorpusTools):
                 ))
                 self._note_round_result(tc["function"]["name"], result)
                 if handles is not None:
+                    handles.pages.read(result)
                     # Recorded post-rewrite so the trace shows what the model was
                     # actually handed, handles and all.
                     result = handles.to_handles(result)
@@ -1455,6 +1466,10 @@ class AIClient(GenerationMixin, CorpusTools):
                 messages, db, circulars_context, selected_circular_ids, earlier_steps
             )
 
+    def _check_stopped(self) -> None:
+        if self.stop_requested is not None and self.stop_requested.is_set():
+            raise TurnStopped
+
     def _stream_chat_impl(
         self,
         messages: list[dict[str, str]],
@@ -1468,6 +1483,7 @@ class AIClient(GenerationMixin, CorpusTools):
         )
 
         for iteration in range(_MAX_TOOL_ITERATIONS):
+            self._check_stopped()
             yield {"phase": "thinking"}
             stream = self._create_traced_completion(
                 stage=f"chat.iteration.{iteration + 1}",
@@ -1487,6 +1503,8 @@ class AIClient(GenerationMixin, CorpusTools):
             expander = StreamExpander(handles)
 
             for chunk in stream:
+                # A reasoning model can think for minutes without a word to pass on.
+                self._check_stopped()
                 if not chunk.choices:
                     continue
                 saw_choice = True
@@ -1579,6 +1597,7 @@ class AIClient(GenerationMixin, CorpusTools):
             )
             final_expander = StreamExpander(handles)
             for chunk in final_stream:
+                self._check_stopped()
                 if not chunk.choices:
                     continue
                 content = chunk.choices[0].delta.content

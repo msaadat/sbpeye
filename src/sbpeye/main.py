@@ -102,6 +102,7 @@ from .auth_routes import (
     router as auth_router,
     verify_auth_configuration,
 )
+from .chat_runs import chat_runs
 from .circular_ai import (
     GENERATION_ACTIONS,
     SYNC_GENERATION_FEATURES,
@@ -301,6 +302,8 @@ async def _serving_lifespan(_app: FastAPI):
         # not leave a scraper running against a database the next process owns.
         _ecodata_stop.set()
         _circular_schedule_stop.set()
+        if chat_runs.active():
+            await run_in_threadpool(chat_runs.stop_all)
         ecodata_thread.join(timeout=5)
         circular_schedule_thread.join(timeout=5)
         await mcp_context.__aexit__(None, None, None)

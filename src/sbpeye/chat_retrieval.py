@@ -8,6 +8,7 @@ from rank_bm25 import BM25Okapi
 from sqlalchemy.orm import Session, joinedload
 
 from .database import collection, embedding_backend
+from .vector_store import circular_store, law_store
 from .checklist import prepare_index_chunks
 from .documents import build_corpus, document_from_attachment
 from .models import Attachment, Circular, RegDocument
@@ -252,7 +253,7 @@ class ScopedChatRetriever:
             else {"circular_id": {"$in": self.circular_ids}}
         )
         try:
-            stored = collection.get(where=where, include=["documents", "metadatas"])
+            stored = circular_store(collection).get(where=where, include=["documents", "metadatas"])
         except Exception:
             logger.info(
                 "Indexed chunk fetch unavailable for %s; chunking locally",
@@ -458,7 +459,7 @@ class ScopedChatRetriever:
                 if len(self.circular_ids) == 1
                 else {"circular_id": {"$in": self.circular_ids}}
             )
-            vector_results = collection.query(
+            vector_results = circular_store(collection).query(
                 query_embeddings=embedding_backend.embed_queries([query]),
                 n_results=max(limit * 4, 20),
                 where=where,
@@ -558,6 +559,9 @@ class IndexedDocumentRetriever:
         # already holds, instead of being handed it again.
         self.last_provided_earlier: list[int] = []
 
+    def _store(self):
+        return circular_store(collection)
+
     def _where(self) -> dict:
         raise NotImplementedError
 
@@ -602,7 +606,7 @@ class IndexedDocumentRetriever:
         chunked at index geometry so its indexes still mean what the store's would.
         """
         try:
-            stored = collection.get(where=self._where(), include=["documents", "metadatas"])
+            stored = self._store().get(where=self._where(), include=["documents", "metadatas"])
         except Exception:
             logger.info(
                 "Indexed chunk fetch unavailable for %s", self._log_label(), exc_info=True
@@ -740,7 +744,7 @@ class IndexedDocumentRetriever:
                 scores[key] = scores.get(key, 0.0) + 1.0 / (RRF_K + rank)
 
         try:
-            vector_results = collection.query(
+            vector_results = self._store().query(
                 query_embeddings=embedding_backend.embed_queries([query]),
                 n_results=max(limit * 4, 20),
                 where=self._where(),
@@ -856,6 +860,9 @@ class ScopedLawRetriever(IndexedDocumentRetriever):
         from .scraper.laws import law_document
 
         return law_document(self.document, self.version)
+
+    def _store(self):
+        return law_store(collection)
 
     def _where(self) -> dict:
         return {"document_id": self.document.id}

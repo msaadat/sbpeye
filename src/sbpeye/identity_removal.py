@@ -188,6 +188,8 @@ def apply_removal(manifest, backup_dir, *, remove_vectors, phase_hook=lambda pha
 
 def remove_legacy_vectors(manifest):
     from .database import collection
+    from .vector_store import circular_store
+    collection = circular_store(collection)
     for mapping in manifest["mappings"]:
         selectors = [{"circular_id": mapping["old_id"]}, *[
             {"attachment_id": item["id"]} for item in mapping["attachments"]]]

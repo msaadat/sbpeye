@@ -258,65 +258,30 @@ def section_search() -> None:
 
 
 def section_chroma() -> None:
-    """P3 in isolation: what the metadata pre-filter costs, and the over-fetch's margin.
-
-    The two arms landed differently and this section shows why: circulars are the bulk of
-    the collection so they can be filtered in Python off an unfiltered over-fetch, while
-    laws are too sparse for that to yield a full arm and keep their pre-filter.
-    """
+    """Compare corpus predicates with physical isolation on the active layout."""
     from sbpeye.database import collection, embedding_backend
     from sbpeye.search import search_engine
+    from sbpeye.vector_store import (
+        CIRCULAR_FILTER, LAW_FILTER, SplitIndex, circular_store, law_store,
+    )
 
-    need = search_engine.CANDIDATE_COUNT
-    overfetch = need * search_engine.VECTOR_OVERFETCH
-
-    print("\n### Chroma query strategies (n_results=50 unless noted)")
-    print(f"  collection holds {collection.count():,} chunks; "
-          f"arms need {need}, over-fetch asks {overfetch}")
-
-    # Deliberately hostile to the over-fetch: law-flavoured phrasing pulls the circular
-    # arm's neighbourhood toward the corpus it has to filter out.
+    print("\n### Chroma query strategies")
     queries = ["anti money laundering customer due diligence",
-               "microfinance institutions ordinance",
-               "state bank of pakistan act"]
-    embeddings = {q: embedding_backend.embed_queries([q]) for q in queries}
-
-    def worst(**kwargs):
-        return max(
-            bench(lambda e=e, k=kwargs: collection.query(
-                query_embeddings=e,
-                include=["metadatas", "documents", "distances"], **k))
-            for e in embeddings.values()
-        )
-
-    print("  -- circular arm --")
-    report('$in ["circular","attachment"]  (before P3)',
-           worst(n_results=need, where={"doc_type": {"$in": ["circular", "attachment"]}}))
-    report('$ne "law"', worst(n_results=need, where={"doc_type": {"$ne": "law"}}))
-    report("no filter, n=50  (floor: no filtering at all)", worst(n_results=need))
-    report(f"no filter, n={overfetch}  (landed)", worst(n_results=overfetch))
-
-    print("  -- law arm --")
-    report('where={"kind": "law"}  (landed — over-fetch starves here)',
-           worst(n_results=need, where={"kind": "law"}))
-
-    # The margin is the whole argument for the over-fetch, so print it rather than assert
-    # it in prose: this is the number that decides VECTOR_OVERFETCH.
-    print("  -- over-fetch yield, worst of the queries above --")
-    for label, predicate in (
-        ("circular/attachment", lambda m: m.get("doc_type") in ("circular", "attachment")),
-        ("law", lambda m: m.get("kind") == "law"),
+               "microfinance institutions ordinance", "state bank of pakistan act"]
+    embeddings = [embedding_backend.embed_queries([q]) for q in queries]
+    for name, store, predicate in (
+        ("circulars", circular_store(collection), CIRCULAR_FILTER),
+        ("laws", law_store(collection), LAW_FILTER),
     ):
-        yields = [
-            sum(1 for m in collection.query(query_embeddings=e, n_results=overfetch,
-                                            include=["metadatas"])["metadatas"][0]
-                if predicate(m))
-            for e in embeddings.values()
-        ]
-        low = min(yields)
-        print(f"  {label:<24} worst yield {low:>4} of {overfetch}  "
-              f"-> {low / need:.1f}x margin"
-              f"{'' if low >= need else '   STARVED, needs the pre-filter'}")
+        filters = [predicate, None] if isinstance(collection, SplitIndex) else [predicate]
+        for where in filters:
+            result = max(
+                bench(lambda e=e: store.query(
+                    query_embeddings=e, n_results=search_engine.CANDIDATE_COUNT,
+                    where=where, include=["metadatas", "documents", "distances"]))
+                for e in embeddings
+            )
+            report(f"{name} where={where}", result)
 
 
 # --------------------------------------------------------------------------

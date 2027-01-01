@@ -10,6 +10,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent.parent))
 
+from sbpeye.cli.split_vectors import split_vectors
 from sbpeye.database import PROJECT_ROOT, engine, Base, SessionLocal
 from sbpeye.models import Attachment, CachedDocument, Circular, CircularEntity, CircularRelationship
 from sbpeye.ai import get_ai_client, is_rate_limit_error
@@ -22,6 +23,9 @@ from sbpeye.llm_debug import emit_event, trace_operation
 def cli():
     """SBPEye - Independent SBP Circulars & Data Indexer"""
     pass
+
+
+cli.add_command(split_vectors)
 
 
 @cli.group()
@@ -1085,8 +1089,9 @@ def reindex_cmd(dry_run):
         # store while this runs is what corrupts the HNSW segment, so fail loudly
         # rather than produce an index that segfaults on the next read.
         _require_exclusive_vector_store()
-        col = reset_collection()
-        print("Reset the shared collection")
+        from sbpeye.vector_store import circular_store
+        col = circular_store(reset_collection())
+        print("Reset the vector index")
 
         indexed = 0
         total_chunks = 0
@@ -1152,7 +1157,7 @@ def reindex_cmd(dry_run):
         flush_batch()
         db.commit()
 
-        # Laws share this collection. Rebuilding circulars alone left the law arm empty
+        # Reset covers both corpora. Rebuilding circulars alone left the law arm empty
         # while `is_vectorized` still read 1, so `index_pending_laws` skipped it on every
         # later sync and laws stayed lexically findable but semantically invisible.
         # `force=True` re-embeds regardless of that flag; the function applies the same
@@ -1185,7 +1190,7 @@ def reindex_cmd(dry_run):
         print(f"  Circular chunks:   {total_chunks}")
         print(f"  Avg chunks/doc:    {total_chunks/max(indexed,1):.1f}")
         print(f"  Errors:            {errors}")
-        print(f"  Collection count:  {col.count()}")
+        print(f"  Collection count:  {live_collection.count()}")
 
     finally:
         db.close()

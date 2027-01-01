@@ -152,9 +152,9 @@ def _held_sources(collection, claimed):
     total = collection.count()
     if total >= claimed:
         return None
+    from .vector_store import pages
     held = set()
-    for offset in range(0, total, 20_000):
-        page = collection.get(limit=20_000, offset=offset, include=[])
+    for page in pages(collection, limit=20_000, include=[]):
         held.update(key.rsplit("__chunk_", 1)[0] for key in page["ids"])
     return held
 
@@ -231,6 +231,8 @@ def assess(db, source_job_id=None, ids=None, verify=False, *, include_ai=True):
         held = _held_sources(collection, claimed)
     stored = None
     if verify:
+        from .vector_store import circular_store
+        collection = circular_store(collection)
         stored = {}
         def retain(page):
             for key, value in zip(page["ids"], page["documents"]):

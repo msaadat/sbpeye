@@ -91,6 +91,36 @@ FastAPI serves the built SPA from `frontend/dist/` at `http://localhost:8000`.
 
 The `chroma_db/` directory is generated locally and is not tracked in git. If it is missing in a fresh clone, the app will still start; run `uv run sbpeye reindex` after syncing circulars to rebuild the vector store.
 
+### Split vector collections
+
+New stores use separate `circulars` (including attachments) and `laws` collections in
+`chroma_db/split-v1/`, both with HNSW `ef_search=200`. Generic chat searches both.
+Existing shared indexes remain active until explicitly migrated. Running `reindex`
+rebuilds the active layout.
+
+To upgrade an existing shared index, stop the server and all corpus jobs. Use the same
+`SBPEYE_DATA_DIR` and mounted volume as the application, with room for a second copy of
+the vector store. Run these commands in the upgraded environment before restarting.
+
+```bash
+sbpeye inventory status
+sbpeye split-vectors
+sbpeye inventory status
+```
+
+Compare stored chunks, missing sources and orphan counts. The migration copies vectors,
+IDs, metadata and text without calling an embedding provider. It checks for exclusive
+access and verifies both persisted ID sets before activating the new directory by rename.
+An interrupted copy leaves the shared collection active. An existing split directory
+will never be overwritten. Restart with the upgraded code after verification.
+
+The original collection stays at the root of `chroma_db/` as a point-in-time backup.
+For immediate rollback before any further indexing, stop all processes and move
+`split-v1/` outside `chroma_db/`, preserving it. Confirm the original
+`chroma_db/chroma.sqlite3` exists first. If any writes have occurred since migration,
+rebuild the restored shared index from the current corpus with `sbpeye reindex`
+before serving traffic. Back up the whole directory for future restores.
+
 ## AI Configuration
 
 AI settings can be provided through the app's settings page or environment variables.

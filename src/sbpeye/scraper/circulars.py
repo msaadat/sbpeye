@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from sqlalchemy.orm import Session
 from ..models import Attachment, Circular, CircularRelationship, SemanticIndexSource
 from ..database import PROJECT_ROOT, collection, embedding_backend
+from ..vector_store import circular_store, law_store
 from ..env import CIRCULAR_FILES_DIR, HTML_CACHE_DIR
 from ..checklist import PAGE_MARKER_RE, prepare_index_chunks, prepare_reference_chunks
 from ..ocr import with_stored_pages
@@ -1100,20 +1101,21 @@ def _delete_document_chunks(
     attachment_id_value: str | None = None,
     law_document_id: str | None = None,
 ) -> None:
+    store = law_store(collection) if law_document_id else circular_store(collection)
     if law_document_id:
         # A law's chunks are replaced per document, not per version: only the version in
         # force is searchable, so re-indexing drops whatever the previous one left.
-        result = collection.get(
+        result = store.get(
             where={"document_id": law_document_id}, include=["metadatas"]
         )
         ids = result.get("ids", [])
     elif attachment_id_value:
-        result = collection.get(
+        result = store.get(
             where={"attachment_id": attachment_id_value}, include=["metadatas"]
         )
         ids = result.get("ids", [])
     elif circular_id:
-        result = collection.get(
+        result = store.get(
             where={"circular_id": circular_id}, include=["metadatas"]
         )
         ids = [
@@ -1126,7 +1128,7 @@ def _delete_document_chunks(
     else:
         ids = []
     if ids:
-        collection.delete(ids=ids)
+        store.delete(ids=ids)
 
 
 def circular_document(circular: Circular) -> dict:
@@ -1257,7 +1259,8 @@ def _replace_document_chunks(document: dict, *, metadata_for, delete_kwargs: dic
     embeddings = embedding_backend.embed_documents(chunks)
     with _CHROMA_WRITE_LOCK:
         _delete_document_chunks(**delete_kwargs)
-        collection.add(
+        store = law_store(collection) if delete_kwargs.get("law_document_id") else circular_store(collection)
+        store.add(
             documents=stored,
             embeddings=embeddings,
             metadatas=metadatas,

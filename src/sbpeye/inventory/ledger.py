@@ -79,17 +79,14 @@ def chunk_counts_by_source(collection, batch_size: int = 5000) -> Counter:
     identifies the source without needing a metadata query per source — 5,000-odd
     filtered Chroma calls would dominate the runtime of an audit.
     """
+    from ..vector_store import pages
+
     counts: Counter = Counter()
-    offset = 0
-    while True:
-        page = collection.get(limit=batch_size, offset=offset, include=[])
-        ids = page.get("ids", [])
-        if not ids:
-            return counts
-        for chunk_id in ids:
+    for page in pages(collection, limit=batch_size, include=[]):
+        for chunk_id in page["ids"]:
             source_id = chunk_id.rsplit(CHUNK_ID_SEPARATOR, 1)[0]
             counts[source_id] += 1
-        offset += len(ids)
+    return counts
 
 
 from ..index_identity import ledger_row_id as _ledger_row_id

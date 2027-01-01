@@ -175,6 +175,8 @@ def wipe_circular_data(db: Session) -> None:
     with or orphan the old URL-based rows.
     """
     from .database import collection
+    from .vector_store import circular_store
+    collection = circular_store(collection)
 
     # db.query(CircularRelationship).delete(synchronize_session=False)
     # db.query(CircularEntity).delete(synchronize_session=False)

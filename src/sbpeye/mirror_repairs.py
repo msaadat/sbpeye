@@ -19,7 +19,10 @@ def _repair_circular(db, circular):
 
 def repair_migration_indexes(manifest):
     from .database import SessionLocal, collection
+    from .vector_store import circular_store
     from .models import Circular
+
+    collection = circular_store(collection)
     with SessionLocal() as db:
         for mapping in manifest["mappings"]:
             circular = db.get(Circular, mapping["new_id"])

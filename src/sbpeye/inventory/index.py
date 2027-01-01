@@ -87,17 +87,11 @@ def load_snapshot(
     documents: list[str] = []
     orphans = 0
 
-    offset = 0
+    from ..vector_store import pages
+
     try:
-        while True:
-            page = collection.get(
-                limit=PAGE_SIZE,
-                offset=offset,
-                include=["metadatas", "documents", "embeddings"],
-            )
-            ids = page.get("ids") or []
-            if not ids:
-                break
+        for page in pages(collection, limit=PAGE_SIZE, include=["metadatas", "documents", "embeddings"]):
+            ids = page["ids"]
             page_metas = page.get("metadatas") or [{}] * len(ids)
             page_docs = page.get("documents") or [""] * len(ids)
             page_embeddings = page.get("embeddings")
@@ -111,7 +105,6 @@ def load_snapshot(
                 metadatas.append(page_metas[position])
                 documents.append(page_docs[position])
                 embeddings.append(page_embeddings[position])
-            offset += len(ids)
     except Exception as exc:  # noqa: BLE001 - never fall back to top-K search
         raise VectorStoreUnavailable(str(exc)) from exc
 

@@ -7,7 +7,7 @@ laws-vs-circulars isolation actually has to hold.
 See docs/LAWS_REGULATIONS_PLAN.md.
 """
 
-from datetime import datetime
+from datetime import UTC, datetime
 
 import pytest
 from sqlalchemy import create_engine, text
@@ -533,7 +533,7 @@ def test_api_version_detail_exposes_text_and_pending_state(client):
     db.add(RegDocumentVersion(
         id="doc-1-future", document_id="doc-1", content_hash="future",
         file_type="pdf", content_text="Applies next year.",
-        effective_from=datetime(2027, 1, 1), is_current=0,
+        effective_from=datetime(datetime.now(UTC).year + 1, 1, 1), is_current=0,
         first_seen_at=datetime(2026, 8, 1),
     ))
     db.commit()

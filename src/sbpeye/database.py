@@ -1,4 +1,3 @@
-import chromadb
 import logging
 import os
 from pathlib import Path
@@ -6,6 +5,8 @@ from sqlalchemy import bindparam, create_engine, event, inspect, text
 from sqlalchemy.orm import sessionmaker
 
 from .embeddings import EmbeddingConfig, create_embedding_backend
+from .vector_store import SplitIndex, create_split, open_index
+
 # Re-exported: most of the codebase reaches the data root through `database`, and the
 # test suite monkeypatches it there. `env` owns the definition — see the comment on
 # DATA_ROOT for why it is not derived from this file's location.
@@ -156,12 +157,8 @@ def get_app_db():
     finally:
         db.close()
 
-chroma_client = chromadb.PersistentClient(path=str(CHROMA_DB_DIR))
 
-try:
-    collection = chroma_client.get_or_create_collection(name="circulars", embedding_function=None)
-except ValueError:
-    collection = chroma_client.get_collection(name="circulars", embedding_function=None)
+chroma_client, collection = open_index(CHROMA_DB_DIR)
 
 
 def has_vector_store_data() -> bool:
@@ -169,7 +166,7 @@ def has_vector_store_data() -> bool:
 
 
 def reset_collection():
-    """Drop and recreate the shared collection, rebinding every module-level handle.
+    """Recreate the active vector collections, rebinding every module-level handle.
 
     Dropping the collection is the only cheap way to reset it: deleting its records
     one batch at a time makes Chroma tombstone and recompact a 100 MB+ HNSW segment,
@@ -186,13 +183,14 @@ def reset_collection():
     global collection
     import sys
 
-    try:
-        chroma_client.delete_collection("circulars")
-    except Exception:
-        pass
-    collection = chroma_client.get_or_create_collection(
-        name="circulars", embedding_function=None
-    )
+    chroma_client.delete_collection("circulars")
+    if isinstance(collection, SplitIndex):
+        chroma_client.delete_collection("laws")
+        collection = create_split(chroma_client)
+    else:
+        collection = chroma_client.get_or_create_collection(
+            name="circulars", embedding_function=None
+        )
     for module_name in (
         "sbpeye.search",
         "sbpeye.chat_retrieval",

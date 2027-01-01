@@ -7,6 +7,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from ..models import RegDocument, RegDocumentVersion
+from ..vector_store import CIRCULAR_FILTER, LAW_FILTER, SplitIndex, circular_store, law_store
 from .evidence import (
     MatchEvidence,
     _collect_evidence,
@@ -34,6 +35,7 @@ class SemanticRetriever:
         self,
         embeddings,
         *,
+        store,
         where_base: dict | None,
         id_field: str,
         ids: list[str],
@@ -50,7 +52,7 @@ class SemanticRetriever:
             batch = ids[start : start + self._CHROMA_IN_BATCH_SIZE]
             id_clause = {id_field: {"$in": batch}}
             where = {"$and": [where_base, id_clause]} if where_base else id_clause
-            res = self.collection.query(
+            res = store.query(
                 query_embeddings=embeddings,
                 n_results=n_results,
                 where=where,
@@ -99,7 +101,8 @@ class SemanticRetriever:
 
         try:
             embeddings = self.embedding_backend.embed_queries([query])
-            where = {"doc_type": {"$in": ["circular", "attachment"]}}
+            store = circular_store(self.collection)
+            where = None if isinstance(self.collection, SplitIndex) else CIRCULAR_FILTER
 
             def eligible(meta):
                 return meta.get("doc_type") in ("circular", "attachment") and (
@@ -113,7 +116,7 @@ class SemanticRetriever:
                 requested = self.CANDIDATE_COUNT
                 if eligible_ids is not None:
                     requested *= self.VECTOR_OVERFETCH
-                raw = self.collection.query(
+                raw = store.query(
                     query_embeddings=embeddings,
                     n_results=requested,
                     where=where,
@@ -127,6 +130,7 @@ class SemanticRetriever:
             if results is None:
                 results = self._query_chunks_batched(
                     embeddings,
+                    store=store,
                     where_base=where,
                     id_field="circular_id",
                     ids=sorted(eligible_ids),
@@ -191,7 +195,7 @@ class SemanticRetriever:
         if not wanted:
             return
         try:
-            stored = self.collection.get(
+            stored = circular_store(self.collection).get(
                 ids=list(wanted), include=["documents", "metadatas"]
             )
         except Exception:
@@ -289,11 +293,13 @@ class SemanticRetriever:
         """
         try:
             embeddings = self.embedding_backend.embed_queries([query])
+            store = law_store(self.collection)
+            where = None if isinstance(self.collection, SplitIndex) else LAW_FILTER
             if db is None:
-                results = self.collection.query(
+                results = store.query(
                     query_embeddings=embeddings,
                     n_results=self.CANDIDATE_COUNT,
-                    where={"kind": "law"},
+                    where=where,
                     include=["metadatas", "documents", "distances"],
                 )
             elif doc_type and doc_type.strip():
@@ -302,17 +308,18 @@ class SemanticRetriever:
                     return {}, {}
                 results = self._query_chunks_batched(
                     embeddings,
-                    where_base={"kind": "law"},
+                    store=store,
+                    where_base=where,
                     id_field="version_id",
                     ids=sorted(valid_versions.values()),
                     keep_chunk=lambda meta: self._is_valid_law_chunk(meta, valid_versions),
                     n_results=self.CANDIDATE_COUNT,
                 )
             else:
-                raw = self.collection.query(
+                raw = store.query(
                     query_embeddings=embeddings,
                     n_results=self.CANDIDATE_COUNT,
-                    where={"kind": "law"},
+                    where=where,
                     include=["metadatas", "documents", "distances"],
                 )
                 metas = raw["metadatas"][0] if raw.get("metadatas") and raw["metadatas"] else []
@@ -337,7 +344,8 @@ class SemanticRetriever:
                     if all_valid:
                         results = self._query_chunks_batched(
                             embeddings,
-                            where_base={"kind": "law"},
+                            store=store,
+                            where_base=where,
                             id_field="version_id",
                             ids=sorted(all_valid.values()),
                             keep_chunk=lambda meta: self._is_valid_law_chunk(meta, all_valid),

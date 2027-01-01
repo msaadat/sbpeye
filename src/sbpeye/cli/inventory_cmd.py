@@ -19,10 +19,16 @@ def inventory_status():
     """Show what the semantic index can and cannot currently search."""
     from sbpeye.database import collection, embedding_config
     from sbpeye.inventory.ledger import reconcile, snapshot_id
+    from sbpeye.vector_store import SplitIndex
 
     db = SessionLocal()
     try:
         report = reconcile(db, collection, embedding_config, write=False)
+        if isinstance(collection, SplitIndex):
+            click.echo(f"Split index:       {collection.circulars.count()} circular/attachment chunks, "
+                       f"{collection.laws.count()} law chunks")
+        else:
+            click.echo("Shared index:      use sbpeye split-vectors offline to migrate")
         click.echo(f"Snapshot:          {snapshot_id(db)[:24]}...")
         click.echo(f"Embedding:         {embedding_config.model}")
         click.echo(f"Chunker:           {report.chunker_version}")
@@ -95,21 +101,20 @@ def _purge_orphans(db, collection, batch_size: int = 500) -> int:
 
     # One pass over the store collecting doomed ids. Metadata keys differ by source kind,
     # so match on the chunk-id prefix, which is uniform across all three.
-    doomed: list[str] = []
-    offset = 0
-    while True:
-        ids = collection.get(limit=PAGE_SIZE, offset=offset).get("ids", [])
-        if not ids:
-            break
-        doomed.extend(
-            chunk_id for chunk_id in ids
-            if chunk_id.rsplit(CHUNK_ID_SEPARATOR, 1)[0] not in known
-        )
-        offset += len(ids)
+    from sbpeye.vector_store import pages, stores
 
-    for start in range(0, len(doomed), batch_size):
-        collection.delete(ids=doomed[start:start + batch_size])
-    return len(doomed)
+    removed = 0
+    for store in stores(collection):
+        doomed = [
+            key
+            for page in pages(store, limit=PAGE_SIZE, include=[])
+            for key in page["ids"]
+            if key.rsplit(CHUNK_ID_SEPARATOR, 1)[0] not in known
+        ]
+        for start in range(0, len(doomed), batch_size):
+            store.delete(ids=doomed[start:start + batch_size])
+        removed += len(doomed)
+    return removed
 
 
 def _repair(db, report) -> tuple[int, int]:

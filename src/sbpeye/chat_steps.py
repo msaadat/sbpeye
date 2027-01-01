@@ -208,6 +208,76 @@ def _economic_hits(payload: dict) -> list[dict]:
     return hits
 
 
+def _economic_analysis_hits(payload: dict) -> list[dict]:
+    """One hit per analysis result so the research-steps panel summarizes the stats."""
+    op = payload.get("operation")
+    alignment = payload.get("alignment") if isinstance(payload.get("alignment"), dict) else {}
+    span = (f"{alignment.get('start')} to {alignment.get('end')}"
+            if alignment.get("start") and alignment.get("end") else None)
+    if op == "regression":
+        r2 = payload.get("r_squared")
+        n = payload.get("n")
+        return [_hit(
+            citation=None,
+            title=_clip(payload.get("equation") or "OLS regression", 200),
+            date=span,
+            department=_clip(alignment.get("source"), 120),
+            snippet=_clip(f"R² = {r2}, n = {n}, freq = {alignment.get('frequency')}", _SNIPPET_CHARS),
+            note=_clip("; ".join(payload.get("notes") or []), _SNIPPET_CHARS) if payload.get("notes") else None,
+        )]
+    if op == "correlation":
+        hits = []
+        for pair in _rows(payload, "pairs"):
+            a = (pair.get("series_a") or {}).get("name", "")
+            b = (pair.get("series_b") or {}).get("name", "")
+            hits.append(_hit(
+                citation=None,
+                title=_clip(f"{a} vs {b}", 200) or "Correlation",
+                date=span,
+                department=_clip(alignment.get("source"), 120),
+                snippet=_clip(f"r = {pair.get('pearson_r')}, rho = {pair.get('spearman_rho')} (n = {pair.get('n')})", _SNIPPET_CHARS),
+            ))
+        return hits
+    if op == "cross_correlation":
+        best = payload.get("best_lag") or {}
+        y_name = (payload.get("y") or {}).get("name", "")
+        x_name = (payload.get("x") or {}).get("name", "")
+        return [_hit(
+            citation=None,
+            title=_clip(f"Cross-correlation: {y_name} vs {x_name}", 200),
+            date=span,
+            department=_clip(alignment.get("source"), 120),
+            snippet=_clip(f"Strongest lag = {best.get('lag')} (r = {best.get('pearson_r')}, n = {best.get('n')})", _SNIPPET_CHARS),
+        )]
+    if op == "derived":
+        hits = []
+        for row in _rows(payload, "series"):
+            first = (row.get("first") or {}).get("date")
+            last = (row.get("last") or {}).get("date")
+            hits.append(_hit(
+                citation=None,
+                title=_clip(row.get("label") or payload.get("title"), 200) or "Derived series",
+                date=f"{first} to {last}" if first and last else None,
+                department=_clip(payload.get("source"), 120),
+                snippet=_clip(f"mean = {row.get('mean')}, last = {(row.get('last') or {}).get('value')} {row.get('unit') or ''}".strip(), _SNIPPET_CHARS),
+                note=f"{row.get('count')} values ({payload.get('frequency')})" if row.get("count") else None,
+            ))
+        return hits
+    if op == "summary":
+        hits = []
+        for row in _rows(payload, "results"):
+            hits.append(_hit(
+                citation=None,
+                title=_clip(row.get("name"), 200) or "Indicator",
+                date=f"{row.get('start')} to {row.get('end')}" if row.get("start") and row.get("end") else None,
+                department=_clip(row.get("source"), 120),
+                snippet=_clip(f"mean = {row.get('mean')}, std = {row.get('std')}, n = {row.get('count')}", _SNIPPET_CHARS),
+                note=_clip(row.get("note") or "; ".join(row.get("notes") or []), _SNIPPET_CHARS),
+            ))
+        return hits
+    return []
+
+
 def _law_hits(payload: dict) -> list[dict]:
     """One hit per passage returned from inside a single law."""
     citation = payload.get("citation")
@@ -374,6 +444,8 @@ def _hits_for(name: str, payload: dict) -> list[dict]:
         return _value_hits(payload)
     if name == "get_economic_data":
         return _economic_hits(payload)
+    if name == "analyze_economic_data":
+        return _economic_analysis_hits(payload)
     if name == "get_law_details":
         return _law_hits(payload)
     if name == "read_attachment":
@@ -415,6 +487,8 @@ def _summary(name: str, payload: dict, hits: list[dict], omitted: int) -> str:
         noun = "passage"
     elif name in ("query_regulatory_values", "get_economic_data"):
         noun = "value"
+    elif name == "analyze_economic_data":
+        noun = "result"
     else:
         noun = "document"
     line = f"{total} {noun}{'s' if total != 1 else ''}"

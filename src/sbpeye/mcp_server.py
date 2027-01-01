@@ -44,6 +44,7 @@ from starlette.routing import Route
 
 from . import corpus_tools
 from .intelligence.prompts import (
+    _ANALYZE_ECONOMIC_DATA_TOOL,
     _ECONOMIC_DATA_TOOL,
     _LIST_DOCUMENTS_TOOL,
     _QUERY_VALUES_TOOL,
@@ -93,7 +94,9 @@ INSTRUCTIONS = (
     "`passages_not_provided_earlier`). If you no longer have them, repeat the call with "
     "`fresh: true`.\n"
     "For the level of a market rate or statistic (KIBOR, policy rate, USD/PKR, reserves, "
-    "inflation), use get_economic_data and state the date each figure is for.\n"
+    "inflation), use get_economic_data and state the date each figure is for. For statistical "
+    "analysis (regression, correlation, lag analysis, spreads, rolling stats) over the full "
+    "stored series, use analyze_economic_data.\n"
     "Cite SBP documents by reference and `sbp_url`."
 )
 
@@ -409,6 +412,44 @@ def get_economic_data(
 ) -> dict[str, Any]:
     arguments = {"query": query, "start_date": start_date, "end_date": end_date}
     return _chat_tool(ctx, "get_economic_data", arguments, max_chars)
+
+
+@server.tool(name="analyze_economic_data", annotations=READ_ONLY, description=_ANALYZE_ECONOMIC_DATA_TOOL["function"]["description"])
+def analyze_economic_data(
+    operation: Annotated[str, Field(description="One of: regression, correlation, cross_correlation, summary, derived")],
+    y: Annotated[str | None, Field(default=None, description="Dependent indicator id or name (for regression or cross_correlation)")] = None,
+    x: Annotated[str | list[str] | None, Field(default=None, description="Predictor indicator id/name, or list of predictors for multiple regression")] = None,
+    indicators: Annotated[list[str] | None, Field(default=None, description="List of indicator ids or names (for summary, correlation, or derived)")] = None,
+    derived_kind: Annotated[str | None, Field(default=None, description="For derived: spread, ratio, index, rolling_mean, rolling_std, or rolling_corr")] = None,
+    start_date: Annotated[str | None, Field(default=None, description="Start date: '2020', '2020-06' or '2020-06-30'")] = None,
+    end_date: Annotated[str | None, Field(default=None, description="End date, same formats")] = None,
+    freq: Annotated[str, Field(default="auto", description="Alignment frequency: auto, D, W, M, Q, or Y")] = "auto",
+    agg: Annotated[str, Field(default="mean", description="Aggregation when downsampling: mean, last, or sum")] = "mean",
+    transform: Annotated[str, Field(default="level", description="Transform: level, diff, pct_change, yoy_diff, or yoy_pct")] = "level",
+    lag: Annotated[int | None, Field(default=None, description="Lag in aligned periods on x (positive k uses x(t-k) against y(t))")] = None,
+    lags: Annotated[list[int] | None, Field(default=None, description="Per-predictor lags matching x for multiple regression")] = None,
+    max_lag: Annotated[int, Field(default=12, ge=1, le=24, description="Max lag each way for cross_correlation")] = 12,
+    window: Annotated[int | None, Field(default=None, ge=2, le=365, description="Rolling window in periods for derived rolling ops")] = None,
+    max_chars: MaxChars = None,
+    ctx: Context | None = None,
+) -> dict[str, Any]:
+    arguments = {
+        "operation": operation,
+        "y": y,
+        "x": x,
+        "indicators": indicators,
+        "derived_kind": derived_kind,
+        "start_date": start_date,
+        "end_date": end_date,
+        "freq": freq,
+        "agg": agg,
+        "transform": transform,
+        "lag": lag,
+        "lags": lags,
+        "max_lag": max_lag,
+        "window": window,
+    }
+    return _chat_tool(ctx, "analyze_economic_data", arguments, max_chars)
 
 
 @server.tool(

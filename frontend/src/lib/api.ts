@@ -1501,8 +1501,95 @@ export interface EcoHistory {
   points: Array<[string, number]>
 }
 
+export interface EcoScatterAxis {
+  id: string
+  name: string
+  unit: string
+  /** What the values are, with any change or lag: "KIBOR 6-month offer, monthly change". */
+  label: string
+}
+
+export interface EcoScatterRegression {
+  slope: number
+  intercept: number
+  r_squared: number
+  r: number | null
+  p_value: number | null
+  durbin_watson: number | null
+  n: number
+  line: Array<[number, number]>
+}
+
+export interface EcoScatter {
+  x: EcoScatterAxis
+  y: EcoScatterAxis
+  title: string
+  source: string
+  freq: string
+  agg: string
+  transform: string
+  lag: number
+  start: string
+  end: string
+  count: number
+  /** `[YYYY-MM-DD, xValue, yValue]`, oldest first. */
+  points: Array<[string, number, number]>
+  regression: EcoScatterRegression | null
+  notes: string[]
+}
+
+export interface EcoDerived {
+  kind: string
+  indicators: string[]
+  title: string
+  unit: string
+  source: string
+  freq: string
+  agg: string
+  window: number | null
+  start: string
+  end: string
+  /** A null is a day the measure does not exist for, such as a correlation with a flat series. */
+  lines: Array<{ label: string; unit: string; points: Array<[string, number | null]> }>
+  notes: string[]
+}
+
 export const getEcoIndicators = () => requestJson<EcoIndicator[]>('/ecodata/indicators')
 export const getEcoHistory = (id: string) => requestJson<EcoHistory>(`/ecodata/history${toQueryString({ id })}`)
+export const getEcoScatter = (params: {
+  x: string
+  y: string
+  start?: string
+  end?: string
+  freq?: string
+  agg?: string
+  transform?: string
+  lag?: number
+  fit?: string
+  through?: string
+}) => requestJson<EcoScatter>(`/ecodata/scatter${toQueryString(params)}`)
+
+export const getEcoDerived = (params: {
+  kind: string
+  indicators: string[]
+  start?: string
+  end?: string
+  freq?: string
+  agg?: string
+  window?: number | null
+  through?: string
+}) => {
+  const search = new URLSearchParams()
+  search.set('kind', params.kind)
+  for (const id of params.indicators) search.append('indicators', id)
+  if (params.start) search.set('start', params.start)
+  if (params.end) search.set('end', params.end)
+  if (params.freq) search.set('freq', params.freq)
+  if (params.agg) search.set('agg', params.agg)
+  if (params.through) search.set('through', params.through)
+  if (params.window != null) search.set('window', String(params.window))
+  return requestJson<EcoDerived>(`/ecodata/derived?${search.toString()}`)
+}
 
 export interface EasyDataStatus {
   email: string

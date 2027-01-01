@@ -220,6 +220,12 @@ def search(db: Session, query: str, limit: int = MAX_INDICATORS) -> list[Indicat
     return [indicator for score, indicator in scored if score == best][:limit]
 
 
+def names_every_word(indicator: Indicator, query: str) -> bool:
+    """Whether the indicator is all of what was asked for, and not just near it."""
+    wanted = _words(query) - _IGNORED
+    return bool(wanted) and wanted <= _words(f"{indicator.name} {indicator.key.replace('_', ' ')} {indicator.category}")
+
+
 # --------------------------------------------------------------------------- payloads
 
 

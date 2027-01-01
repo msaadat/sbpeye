@@ -8,7 +8,7 @@ export function loadChartJs(): Promise<typeof Chart> {
   loading ??= import('chart.js').then((mod) => {
     mod.Chart.register(
       mod.LineController, mod.LineElement, mod.PointElement, mod.BarController, mod.BarElement,
-      mod.PieController, mod.ArcElement, mod.CategoryScale, mod.LinearScale, mod.Tooltip,
+      mod.PieController, mod.ArcElement, mod.ScatterController, mod.CategoryScale, mod.LinearScale, mod.Tooltip,
     )
     return mod.Chart
   }).catch((error) => {

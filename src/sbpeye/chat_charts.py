@@ -35,10 +35,10 @@ from typing import Any, Iterable
 
 from sqlalchemy.orm import Session
 
-from . import economic_data
+from . import economic_analysis, economic_data
 from .citation_handles import TOKEN_PATTERN
 
-TYPES = ("line", "bar", "pie")
+TYPES = ("line", "bar", "pie", "scatter")
 MAX_CHARTS = 4
 MAX_ITEMS = 30
 #: One line for each colour the page has.
@@ -169,6 +169,126 @@ def _items(spec: dict, known: list[float]) -> dict:
     return {"type": spec["type"], "title": title, "unit": _text(spec.get("unit"))[:24], "data": data}
 
 
+def _not_worked_out(error: ValueError) -> ChartError:
+    """Why, in fixed words: the error quotes the model's own text, and a figure in it would be
+    vouched for next turn by the note this becomes."""
+    return ChartError(getattr(error, "reason", economic_analysis.AnalysisError.reason))
+
+
+def _scatter(spec: dict, db: Session) -> dict:
+    x_ref = str(spec.get("x") or "").strip()
+    y_ref = str(spec.get("y") or "").strip()
+    if not x_ref or not y_ref:
+        raise ChartError("a scatter chart needs both `x` and `y` indicators")
+    try:
+        start = economic_data.parse_day("start", spec.get("start"))
+        end = economic_data.parse_day("end", spec.get("end"), end=True)
+        through = economic_data.parse_day("through", spec.get("through"), end=True)
+    except ValueError:
+        raise ChartError("its dates could not be read") from None
+    raw_fit = spec.get("fit", "linear")
+    fit = "none" if raw_fit in (None, False, "", "none") else str(raw_fit).strip().lower()
+    raw_lag = spec.get("lag", 0)
+    if raw_lag is None:
+        raw_lag = 0
+    if not isinstance(raw_lag, int) or isinstance(raw_lag, bool):
+        raise ChartError("its lag must be a whole number")
+    try:
+        result = economic_analysis.scatter_data(
+            db, x_ref, y_ref,
+            start=start, end=end,
+            freq=spec.get("freq") or "auto",
+            agg=spec.get("agg") or "mean",
+            transform=spec.get("transform") or "level",
+            lag=raw_lag,
+            fit=fit,
+            through=through,
+        )
+    except ValueError as error:
+        raise _not_worked_out(error) from None
+    regression = None
+    if result["regression"]:
+        regression = {k: v for k, v in result["regression"].items() if k != "line"}
+    return {
+        "type": "scatter",
+        "x": result["x"],
+        "y": result["y"],
+        "title": result["title"],
+        "source": result["source"],
+        # The days measured. The page asks with these again, and gets the same points.
+        "start": result["start"],
+        "end": result["end"],
+        **({"through": result["through"]} if result["through"] else {}),
+        "freq": result["freq"],
+        "agg": result["agg"],
+        "transform": result["transform"],
+        "lag": result["lag"],
+        "fit": fit,
+        "count": result["count"],
+        **({"regression": regression} if regression else {}),
+    }
+
+
+def _derived(spec: dict, db: Session) -> dict:
+    kind = str(spec.get("derived") or "").strip().lower()
+    wanted = _wanted(spec)
+    if not wanted or not all(wanted):
+        raise ChartError("a derived chart needs at least one rate or series held here")
+    try:
+        start = economic_data.parse_day("start", spec.get("start"))
+        end = economic_data.parse_day("end", spec.get("end"), end=True)
+        through = economic_data.parse_day("through", spec.get("through"), end=True)
+    except ValueError:
+        raise ChartError("its dates could not be read") from None
+    raw_window = spec.get("window")
+    if raw_window is not None and (not isinstance(raw_window, int) or isinstance(raw_window, bool)):
+        raise ChartError("its rolling window must be a whole number")
+    try:
+        computed = economic_analysis.derived_data(
+            db, kind, wanted,
+            start=start, end=end,
+            freq=spec.get("freq") or "auto",
+            agg=spec.get("agg") or "mean",
+            window=raw_window,
+            through=through,
+        )
+    except ValueError as error:
+        raise _not_worked_out(error) from None
+
+    summaries = []
+    for line in computed["lines"]:
+        pts = economic_analysis.held_points(line)
+        hist = economic_data.history_payload(pts)
+        summaries.append({
+            "title": line["label"],
+            "unit": line["unit"],
+            "source": computed["source"],
+            "start": hist["first"]["date"],
+            "end": hist["last"]["date"],
+            "count": hist["count"],
+            **{key: hist[key] for key in ("first", "last", "lowest", "highest")},
+        })
+
+    base = {
+        "type": "line",
+        "derived": computed["kind"],
+        "indicators": computed["indicators"],
+        "freq": computed["freq"],
+        "agg": computed["agg"],
+        **({"window": computed["window"]} if computed["window"] is not None else {}),
+        "title": computed["title"],
+        "unit": computed["unit"],
+        "source": computed["source"],
+        "start": computed["start"],
+        "end": computed["end"],
+        **({"through": computed["through"]} if computed["through"] else {}),
+    }
+    if len(summaries) == 1:
+        only = summaries[0]
+        return {**base, "count": only["count"], **{k: only[k] for k in ("first", "last", "lowest", "highest")}}
+    return {**base, "series": summaries}
+
+
 def _resolve(source: str, db: Session, known: list[float]) -> dict:
     try:
         spec = json.loads(source)
@@ -176,6 +296,12 @@ def _resolve(source: str, db: Session, known: list[float]) -> dict:
         raise ChartError("its description could not be read") from None
     if not isinstance(spec, dict) or spec.get("type") not in TYPES:
         raise ChartError(f"only {', '.join(TYPES[:-1])} and {TYPES[-1]} charts can be drawn")
+    if spec["type"] == "scatter":
+        return _scatter(spec, db)
+    if spec.get("derived"):
+        if spec["type"] != "line":
+            raise ChartError("derived series can only be drawn as a line chart")
+        return _derived(spec, db)
     of_series = spec.get("indicator") or spec.get("indicators")
     if spec["type"] == "pie" and of_series:
         raise ChartError("values over time are not parts of a whole, so a pie cannot show them")
@@ -214,6 +340,13 @@ def _figure(value: float) -> str:
     return f"{value:,.4f}".rstrip("0").rstrip(".") if isinstance(value, float) else f"{value:,}"
 
 
+def _coefficient(value: float) -> str:
+    """Four digits that count, however small: per cent on USD million is 0.0007564."""
+    if not value or abs(value) >= 1:
+        return _figure(value)
+    return f"{value:.{3 - math.floor(math.log10(abs(value)))}f}".rstrip("0")
+
+
 def _series_in_words(line: dict) -> str:
     """Opened by the caller's bracket: "61 values). First 11 on ..."."""
     at = {key: f"{_figure(line[key]['value'])} on {line[key]['date']}" for key in ("first", "last", "lowest", "highest")}
@@ -228,8 +361,20 @@ def charts_as_text(content: str | None) -> str:
     def replace(match: re.Match[str]) -> str:
         try:
             chart = json.loads(match.group(1))
+            if chart.get("type") == "scatter":
+                reg = chart.get("regression") or {}
+                parts = [f"{chart['count']:,} aligned observations ({chart.get('freq') or 'auto'})"]
+                if "slope" in reg and "intercept" in reg:
+                    sign = "+" if reg["intercept"] >= 0 else "-"
+                    parts.append(f"OLS fit: y = {_coefficient(reg['slope'])}x {sign} {_coefficient(abs(reg['intercept']))}")
+                if reg.get("r_squared") is not None:
+                    parts.append(f"R² = {_figure(reg['r_squared'])}")
+                if reg.get("r") is not None:
+                    parts.append(f"r = {_figure(reg['r'])}")
+                return (f"**{chart['title']}, {chart['start']} to {chart['end']}** "
+                        f"(scatter chart: {'; '.join(parts)}). Source: {chart['source']}.")
             unit = f" ({chart['unit']})" if chart.get("unit") else ""
-            if chart.get("indicator"):
+            if chart.get("indicator") or (chart.get("derived") and not chart.get("series")):
                 return (f"**{chart['title']}{unit}, {chart['start']} to {chart['end']}** (chart of "
                         f"{_series_in_words(chart)} Source: {chart['source']}.")
             if chart.get("series"):

@@ -1,6 +1,7 @@
 """Model calls and chat orchestration. Existing AI imports remain available here."""
 
 import base64
+import hashlib
 import json
 import re
 import threading
@@ -1064,6 +1065,10 @@ class AIClient(GenerationMixin, CorpusTools):
                 self._result_documents.add(("economic_data", "|".join(str(part) for part in (
                     row.get("id"), row.get("as_of"), period.get("first"), period.get("last"),
                     period.get("from"), period.get("to")))))
+        if name == "analyze_economic_data" and isinstance(payload, dict) and not payload.get("error"):
+            # The whole result: one over other dates, series or lags is something new.
+            self._result_documents.add((
+                "economic_analysis", hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()))
 
     def draw_charts(self, answer: str, db: Session) -> str:
         """The finished answer with its charts checked against what this turn was given.

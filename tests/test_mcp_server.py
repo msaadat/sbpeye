@@ -427,6 +427,44 @@ def test_a_market_rate_is_looked_up_and_not_searched_for(mcp_env):
     assert "start_date" in str(refused)
 
 
+def test_mcp_can_run_economic_regression(mcp_env):
+    from datetime import date, datetime
+
+    from sbpeye.models import EasyDataSeries, EcoRate
+    from sbpeye.scraper.homepage_rates import save_observations, utcnow
+
+    _client, factory, _secret = mcp_env
+    now = datetime(2026, 12, 31, 12, 0)
+    with factory() as db:
+        db.add_all([
+            EcoRate(key="policy_rate", name="SBP policy (target) rate", category="Policy rate",
+                    value=12.0, unit="% p.a.", as_of=None, checked_at=now, sort_order=0),
+            EcoRate(key="kibor_6m_offer", name="KIBOR 6-month offer", category="KIBOR",
+                    value=12.8, unit="% p.a.", as_of=date(2026, 6, 30), checked_at=now, sort_order=1),
+            EasyDataSeries(key="TS_GP_IR_SIRPR_AH.SBPOL0030", name="Policy rate", unit="Percent", synced_at=now),
+            EasyDataSeries(key="TS_GP_BAM_SIRKIBOR_D.KIBOR0030", name="KIBOR 6-month offer", unit="Percent", synced_at=now),
+        ])
+        save_observations(db, "TS_GP_IR_SIRPR_AH.SBPOL0030", {
+            date(2026, 1, 1): 10.0, date(2026, 3, 1): 11.0, date(2026, 5, 1): 12.0,
+        })
+        save_observations(db, "TS_GP_BAM_SIRKIBOR_D.KIBOR0030", {
+            date(2026, 1, 15): 10.8, date(2026, 2, 15): 10.9, date(2026, 3, 15): 11.8,
+            date(2026, 4, 15): 11.9, date(2026, 5, 15): 12.8, date(2026, 6, 15): 12.9,
+        })
+        db.commit()
+
+    async def run(session):
+        return await session.call_tool("analyze_economic_data", {
+            "operation": "regression", "y": "kibor_6m_offer", "x": "policy_rate", "freq": "M",
+        })
+
+    result = _structured(_in_process(run))
+    assert result["operation"] == "regression"
+    assert result["n"] == 6
+    assert result["coefficients"][0]["slope"] == pytest.approx(1.0, abs=0.05)
+    assert result["r_squared"] > 0.98
+
+
 def test_analysis_reports_what_was_never_generated(mcp_env):
     async def run(session):
         return await session.call_tool("get_analysis", {"document": "c-base"})

@@ -5,7 +5,7 @@ import { computed } from 'vue'
 import type { ChartConfiguration, Plugin, TooltipItem } from 'chart.js'
 import ChartCanvas from '@/components/ChartCanvas.vue'
 import { chartColor, tooltipStyle, type ChartTheme } from '@/lib/chartJs'
-import { alignLines, dateTicks, dayTime, type ChartLine } from '@/lib/chartLines'
+import { alignLines, dateTicks, dayTime, type ChartLine, type Point } from '@/lib/chartLines'
 
 const props = defineProps<{ lines: ChartLine[]; unit?: string | null; kind?: 'line' | 'bar' }>()
 
@@ -68,7 +68,8 @@ const configure = computed(() => {
                 borderJoinStyle: 'round' as const,
                 // Level until the next value, then straight up or down to it.
                 stepped: line.holds ? 'before' as const : false as const,
-                spanGaps: true,
+                // Across days only another line has, but not across this line's own gaps.
+                spanGaps: line.points.every(([, value]) => value !== null),
                 pointRadius: 0,
                 pointHoverRadius: 5,
                 pointHoverBorderWidth: 2,
@@ -119,7 +120,7 @@ const configure = computed(() => {
               // A monthly line has no value on most days of a daily one: its last, with its own date.
               footer: (items: TooltipItem<'line' | 'bar'>[]) => (items.length ? lines.flatMap((line, index) => {
                 const at = items[0].dataIndex
-                const past = line.points.filter(([day]) => day <= days[at])
+                const past = line.points.filter((point): point is Point => point[1] !== null && point[0] <= days[at])
                 if (values[index][at] !== null || !past.length || past.length === line.points.length) return []
                 const [day, value] = past[past.length - 1]
                 return [`${line.label}: ${amount(value)} on ${date(day, FULL)}`]

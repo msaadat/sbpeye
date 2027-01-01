@@ -5,7 +5,8 @@ export type Point = [string, number]
 
 export interface ChartLine {
   label: string
-  points: Point[]
+  /** A null breaks the line: there is no value then, rather than none held. */
+  points: Array<[string, number | null]>
   /** In force until the next value, so it is drawn as steps. */
   holds?: boolean
 }

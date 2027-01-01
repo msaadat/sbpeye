@@ -55,6 +55,7 @@ SBPEye/
 │   ├── corpus_tools.py             # Provider-free corpus reads for MCP: CorpusSession, analysis, relationships, files
 │   ├── mcp_server.py               # MCP server mounted at /mcp (read-only tools, audit, rate limits)
 │   ├── economic_data.py            # Looking up rates and series, and rates that hold until changed: what chat, MCP and the page read
+│   ├── economic_analysis.py        # Statistical analysis and mixed-frequency alignment over stored economic series (regression, correlation, derived)
 │   ├── easydata.py                 # SBP's EasyData: API client, sign-in for the 90-day key, sync
 │   ├── sync_schedule.py            # When the daily circular sync runs (Pakistan time), saved or from env
 │   ├── admin_console.py            # What the admin console shows: counts, lists and activity (reads only)
@@ -134,6 +135,7 @@ turn.
 | `list_documents` | pointer rows | Without `query`: circulars newest first, filtered by department, tag and years (was `get_latest_circulars` / `get_circulars_by_tag`). With `query`: the exhaustive inventory sweep (was `search_regulatory_inventory`) — "list all" questions only; rows are unreviewed pointers with one short excerpt. |
 | `query_regulatory_values` | circulars | Structured values. **Offered only while `circular_entities` covers `VALUES_TOOL_MIN_COVERAGE` of circulars** (0.19% on 2026-09-26, so withheld). |
 | `get_economic_data` | rates and series | The level of a market rate or statistic (`economic_data.lookup`): latest value with unit and date, and history when given a period. **Offered only once a rate is stored**; the prompt names it only then. A result has no citation, so `_note_round_result` records each figure as evidence itself, or C6 would end the turn. |
+| `analyze_economic_data` | full stored series | Deterministic statistical and time-series analysis (`economic_analysis.run_tool`): OLS regression (simple/multiple with lags & transforms), Pearson/Spearman correlation, lagged cross-correlation, descriptive summary stats, and derived series (`spread`, `ratio`, `index`, `rolling_mean`, `rolling_std`, `rolling_corr`). Aligns mixed frequencies and step-held rates automatically. A period covers only the days asked for, an annual series sets where the year ends (GDP: July to June), a partial period is left out of a sum and otherwise named in `notes`, and a name that is not fully matched is refused. **Offered under the same gate as `get_economic_data`**. Pinned by `tests/test_economic_analysis.py`. |
 
 The nine old names are still served by `_execute_tool`, labelled in `TOOL_LABELS` and digested
 by `chat_steps` — a replayed conversation can prompt a call to one, and stored research steps
@@ -222,7 +224,10 @@ page draws it (`ChatChart.vue`). `{"type": "line"|"bar", "indicator": …, "star
 rate or series, whose values come from `/api/ecodata/history` and not from the model. `"indicators": […]`
 puts up to `MAX_SERIES` of them on one axis; different units are refused, since a second scale misleads.
 Every chart is drawn with Chart.js through `ChartCanvas.vue`, which loads it when first needed, follows the
-theme and answers the arrow keys: `SeriesChart.vue` for series, `ItemsChart.vue` for other bars and pies.
+theme and answers the arrow keys: `SeriesChart.vue` for series (raw and derived via `/api/ecodata/derived`), `ScatterChart.vue` for two-series scatter plots with optional OLS regression fit (`/api/ecodata/scatter`, supporting different units on X and Y), `ItemsChart.vue` for other bars and pies.
+A scatter or derived spec saves `through`, the last day its finer series were read to. The page asks with it again, which
+is what keeps the fit the same as the answer's. An analysis error becomes its fixed `reason`, never its message, which quotes
+the model.
 `{"type": "bar"|"pie", "title", "unit", "data": [{"label", "value"}]}` is anything else, and each value
 must appear (or round from one that does) in what the turn gave the model: context, tool results,
 the user's words and earlier answers, but not its own tool-calling messages. That stops invented
@@ -252,7 +257,7 @@ responses, stateful). Plan and as-built notes: `docs/MCP_SERVER_PLAN.md`. Pinned
 `tests/test_mcp_server.py`.
 
 - **Tools:** the chat's `search_corpus`, `open_document`, `list_documents` and (coverage-gated)
-  `query_regulatory_values`, `get_economic_data`, plus `get_analysis`, `get_relationships`, `get_consolidation`,
+  `query_regulatory_values`, `get_economic_data`, `analyze_economic_data`, plus `get_analysis`, `get_relationships`, `get_consolidation`,
   `list_facets` and `get_file`. No tool calls a model, syncs or generates: missing analysis is
   `not_generated`, a stale chain is served as `stale`. The chat loop is **not** exposed.
 - **The tool code is shared with chat.** `ai.CorpusTools` is the provider-free base class of

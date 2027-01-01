@@ -1167,6 +1167,14 @@ class CorpusTools:
                 except ValueError as error:
                     return json.dumps({"error": str(error)})
 
+            elif name == "analyze_economic_data":
+                from .. import economic_analysis
+
+                try:
+                    return json.dumps(economic_analysis.run_tool(db, arguments))
+                except ValueError as error:
+                    return json.dumps({"error": str(error)})
+
             elif name == "search_regulatory_inventory":
                 return self._inventory_tool(arguments, db)
 

@@ -3,11 +3,11 @@
 import logging
 from datetime import date
 
-from fastapi import APIRouter, Body, Depends, HTTPException
+from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 
-from .. import easydata, economic_data
+from .. import easydata, economic_analysis, economic_data
 from ..auth_routes import require_admin
 from ..database import AppSessionLocal, SessionLocal, get_app_db, get_db
 from ..maintenance import maintenance
@@ -38,6 +38,60 @@ def indicator_history(id: str, db: Session = Depends(get_db)):
     return {"id": found.key, "name": found.name, "unit": found.unit, "source": found.history_source,
             "holds": found.holds, "known_until": until.isoformat() if until else None,
             "points": [[day.isoformat(), value] for day, value in points]}
+
+
+@router.get("/api/ecodata/scatter")
+def indicator_scatter(
+    x: str,
+    y: str,
+    start: str | None = None,
+    end: str | None = None,
+    freq: str = "auto",
+    agg: str = "mean",
+    transform: str = "level",
+    lag: int = 0,
+    fit: str = "linear",
+    through: str | None = None,
+    db: Session = Depends(get_db),
+):
+    """Aligned (date, x, y) observations and optional OLS regression line for two indicators."""
+    try:
+        start_day = economic_data.parse_day("start", start)
+        end_day = economic_data.parse_day("end", end, end=True)
+        return economic_analysis.scatter_data(
+            db, x, y,
+            start=start_day, end=end_day,
+            freq=freq, agg=agg, transform=transform, lag=lag, fit=fit,
+            through=economic_data.parse_day("through", through, end=True),
+        )
+    except ValueError as error:
+        raise HTTPException(400, str(error)) from None
+
+
+@router.get("/api/ecodata/derived")
+def indicator_derived(
+    kind: str,
+    indicators: list[str] = Query(...),
+    start: str | None = None,
+    end: str | None = None,
+    freq: str = "auto",
+    agg: str = "mean",
+    window: int | None = None,
+    through: str | None = None,
+    db: Session = Depends(get_db),
+):
+    """Derived time series (spread, ratio, base-100 index, or rolling stats) over stored indicators."""
+    try:
+        start_day = economic_data.parse_day("start", start)
+        end_day = economic_data.parse_day("end", end, end=True)
+        return economic_analysis.derived_data(
+            db, kind, indicators,
+            start=start_day, end=end_day,
+            freq=freq, agg=agg, window=window,
+            through=economic_data.parse_day("through", through, end=True),
+        )
+    except ValueError as error:
+        raise HTTPException(400, str(error)) from None
 
 
 # ------------------------------------------------------------------ the EasyData account

@@ -30,6 +30,7 @@ TOOL_LABELS = {
     "read_attachment": "Reading the annexure",
     "query_regulatory_values": "Looking up regulatory values",
     "get_economic_data": "Looking up economic data",
+    "analyze_economic_data": "Analyzing economic data",
     "get_circulars_by_tag": "Browsing circulars by tag",
     "search_regulatory_inventory": "Taking inventory across every document",
 }
@@ -309,6 +310,116 @@ _ECONOMIC_DATA_TOOL = {
     },
 }
 
+_ANALYZE_ECONOMIC_DATA_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "analyze_economic_data",
+        "description": (
+            "Run statistical and time-series analysis on the full stored history of SBP "
+            "economic indicators (never thinned). Handles mixed frequencies (daily, weekly, "
+            "monthly, quarterly, annual) and step-held rates (policy rate) automatically by "
+            "aligning on calendar periods.\n"
+            "Operations:\n"
+            "- `regression`: OLS regression of `y` on one or more predictors in `x` (with "
+            "optional `lag`/`lags` and `transform`). Returns slope(s), intercept, standard "
+            "errors, t-stats, p-values, R-squared, adjusted R-squared, RMSE, Durbin-Watson, "
+            "sample size `n`, date range, equation, methodological notes, and a `chart_spec` "
+            "you can embed as a scatter chart.\n"
+            "- `correlation`: pairwise Pearson r, Spearman rho, and p-values across two or "
+            "more indicators (`indicators`, optional `lag` for two series).\n"
+            "- `cross_correlation`: lagged Pearson correlations between `y` and `x` across "
+            "leads and lags (`max_lag`), identifying the strongest lag (positive lag k means "
+            "x leads y by k periods).\n"
+            "- `summary`: descriptive statistics (mean, median, std, min/max with dates, "
+            "percentiles, change, pct_change, CAGR) for one or more `indicators`.\n"
+            "- `derived`: compute a derived series over time (`derived_kind`: `spread` for "
+            "first minus second, `ratio` for first divided by second, `index` for base-100 "
+            "indexing across different-unit series, `rolling_mean`, `rolling_std`, or "
+            "`rolling_corr` with `window`), returning stats and a `chart_spec`.\n"
+            "Pass exact indicator `id`s (from get_economic_data); a name that is not held is "
+            "refused, not guessed at. A percentage change or index needs a series that stays above "
+            "zero, so use `diff` or `yoy_diff` for a balance. Use `agg: 'sum'` to total a flow such "
+            "as remittances. Annual GDP is for July to June, and is compared on those years. Always "
+            "report the period, frequency, sample size `n`, and any methodological `notes`."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "operation": {
+                    "type": "string",
+                    "enum": ["regression", "correlation", "cross_correlation", "summary", "derived"],
+                    "description": "The analysis to run.",
+                },
+                "y": {
+                    "type": "string",
+                    "description": "Dependent indicator id or name (for regression or cross_correlation).",
+                },
+                "x": {
+                    "oneOf": [
+                        {"type": "string"},
+                        {"type": "array", "items": {"type": "string"}},
+                    ],
+                    "description": "Predictor indicator id/name, or list of predictors for multiple regression.",
+                },
+                "indicators": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "List of indicator ids or names (for summary, correlation, or derived).",
+                },
+                "derived_kind": {
+                    "type": "string",
+                    "enum": ["spread", "ratio", "index", "rolling_mean", "rolling_std", "rolling_corr"],
+                    "description": "For `operation: 'derived'`: which derived series to compute.",
+                },
+                "start_date": {
+                    "type": "string",
+                    "description": "Optional start date: '2020', '2020-06', or '2020-06-30'.",
+                },
+                "end_date": {
+                    "type": "string",
+                    "description": "Optional end date, same formats.",
+                },
+                "freq": {
+                    "type": "string",
+                    "enum": ["auto", "D", "W", "M", "Q", "Y"],
+                    "description": "Alignment frequency. 'auto' (default) aligns to the coarsest non-step series.",
+                    "default": "auto",
+                },
+                "agg": {
+                    "type": "string",
+                    "enum": ["mean", "last", "sum"],
+                    "description": "How higher-frequency series are aggregated when downsampling (default 'mean').",
+                    "default": "mean",
+                },
+                "transform": {
+                    "type": "string",
+                    "enum": ["level", "diff", "pct_change", "yoy_diff", "yoy_pct"],
+                    "description": "Transform applied before analysis: raw levels, first differences, % changes, or YoY (default 'level').",
+                    "default": "level",
+                },
+                "lag": {
+                    "type": "integer",
+                    "description": "Optional lag in aligned periods on `x` (positive k uses x(t-k) against y(t)).",
+                },
+                "lags": {
+                    "type": "array",
+                    "items": {"type": "integer"},
+                    "description": "Per-predictor lags matching the list in `x` for multiple regression.",
+                },
+                "max_lag": {
+                    "type": "integer",
+                    "description": "For cross_correlation: maximum lag in periods each way (default 12).",
+                },
+                "window": {
+                    "type": "integer",
+                    "description": "For derived rolling operations: rolling window length in aligned periods.",
+                },
+            },
+            "required": ["operation"],
+        },
+    },
+}
+
 # Every tool a turn can be offered, in its fullest form. A given turn gets the subset
 # `tools_for_turn` decides it can serve.
 TOOLS = [
@@ -317,6 +428,7 @@ TOOLS = [
     _LIST_DOCUMENTS_TOOL,
     _QUERY_VALUES_TOOL,
     _ECONOMIC_DATA_TOOL,
+    _ANALYZE_ECONOMIC_DATA_TOOL,
 ]
 _SEARCH_CORPUS_UNSCOPED = _search_corpus_tool(scoped=False)
 
@@ -355,6 +467,7 @@ def tools_for_turn(
         tools.append(_QUERY_VALUES_TOOL)
     if economic_data.available(db):
         tools.append(_ECONOMIC_DATA_TOOL)
+        tools.append(_ANALYZE_ECONOMIC_DATA_TOOL)
     return tools
 
 
@@ -422,6 +535,19 @@ returned. The app reads every stored value itself, so do not list them. Use "lin
 a balance). The policy rate is drawn as steps, flat while it did not change.
 - To put several on the same chart, give `"indicators": ["<id>", "<id>"]` in place of `indicator`, with
 "line". They must be in the same unit. Do this when the user asks for them together or to compare them.
+- To show the relationship or regression between two series (even in different units), use a scatter chart:
+```chart
+{"type": "scatter", "x": "<id>", "y": "<id>", "start": "YYYY-MM", "end": "YYYY-MM", "fit": "linear"}
+```
+Optional fields: `"freq"` (`"auto"`, `"D"`, `"W"`, `"M"`, `"Q"`, `"Y"`), `"agg"` (`"mean"`, `"last"`, `"sum"`),
+`"transform"` (`"level"`, `"diff"`, `"pct_change"`, `"yoy_diff"`, `"yoy_pct"`), and `"lag"`.
+- To plot a derived time series (a spread, a ratio, a base-indexed comparison of different-unit series, or a
+rolling average, volatility, or correlation), use `"derived"` on a `"line"` chart:
+```chart
+{"type": "line", "derived": "spread", "indicators": ["<id>", "<id>"], "start": "YYYY-MM", "end": "YYYY-MM"}
+```
+Valid `"derived"` values: `"spread"`, `"ratio"`, `"index"`, `"rolling_mean"`, `"rolling_std"`, `"rolling_corr"`
+(with optional `"freq"`, `"agg"`, and `"window"`). When an analysis tool returns a `chart_spec`, copy it directly.
 - For any other figures, give them, exactly as the sources state them:
 ```chart
 {"type": "bar", "title": "...", "unit": "...", "data": [{"label": "...", "value": <number>}]}
@@ -440,8 +566,12 @@ ECONOMIC DATA
 - For the level of a market rate or statistic — KIBOR, the policy rate, exchange rates,
 reserves, auction yields, inflation — use get_economic_data. Never answer one from memory,
 and never from a circular: a circular's figure is the level on the day it was issued.
-- State the figure with its unit and the date it is for, and name the source in prose. It
-has no handle."""
+- For quantitative or statistical analysis of economic series — regressions, correlations,
+lagged relationships, spreads, real interest rates, rolling statistics, or summary stats —
+use analyze_economic_data rather than calculating from thinned points by hand. Always state
+the date range, alignment frequency, sample size, and any methodological cautions it returns.
+- State every figure with its unit and the date or period it is for, and name the source in
+prose. Economic data has no handle."""
 
 
 def chat_system_prompt(circulars_context: str | None = None, *, offers_economic_data: bool = False) -> str:

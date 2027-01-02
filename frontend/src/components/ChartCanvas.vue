@@ -12,6 +12,8 @@ const props = defineProps<{
   height: string
   /** Where the arrow keys stop; every value, unless given. */
   stops?: number[]
+  /** Part of a button that says the same in words, so nothing in it takes focus or is read out. */
+  decorative?: boolean
 }>()
 
 /** Enter on the value the arrow keys reached, for a chart that can be chosen from. */
@@ -84,9 +86,11 @@ onBeforeUnmount(() => {
   <div v-show="!failed" ref="frame" class="frame" :style="{ height }">
     <canvas
       ref="canvas"
-      role="img"
-      :aria-label="label"
-      tabindex="0"
+      :class="{ decorative }"
+      :role="decorative ? undefined : 'img'"
+      :aria-label="decorative ? undefined : label"
+      :aria-hidden="decorative || undefined"
+      :tabindex="decorative ? undefined : 0"
       @blur="point(undefined)"
       @keydown.left.prevent="step(-1)"
       @keydown.right.prevent="step(1)"
@@ -103,6 +107,10 @@ onBeforeUnmount(() => {
 
 canvas {
   touch-action: pan-y;
+}
+
+canvas.decorative {
+  pointer-events: none;
 }
 
 canvas:focus-visible {

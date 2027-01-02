@@ -68,6 +68,8 @@ IDs are two-letter phase codes, because `F1`–`F7` already belong to `LAWS_FRON
 | **LW1** | Text view first, PDF as a toggle | `LawDetailPane.vue`, `LawText.vue` | M | ☑ landed |
 | **LW2** | Amendment footnotes as inline provenance markers | `LawText.vue`, `lib/lawText.ts` | L | ☑ landed |
 | **LW3** | Editions panel and contents outline | `LawDetailPane.vue` | M | ◐ editions landed, outline not built |
+| **VE1** | Values: everything held, grouped by document, filters on the band | `RegulatoryValuesView.vue`, `lib/regulatoryValue.ts` | M | ☑ landed |
+| **VE2** | Economic data: the policy rate and its history first, then tiles | `EcoRatesPanel.vue`, `EcoDataView.vue` | M | ☑ landed |
 | **TD1** | `/today` home: follows, latest, standing, releases | new `TodayView.vue`, router | M | ☐ |
 | **TD2** | "Changes to what you follow" from workspace pins | API + `TodayView.vue` | M | ☐ |
 | **MB1** | Phone reader: inline change notes, segmented Letter · Lineage · Requires | `CircularDetailPane.vue` | S | ☐ |
@@ -367,6 +369,23 @@ list of rows at different depths, for browsing and for search results.
   The last is a web page with no file to show, so it opens as text regardless.
 - The National Accountability Ordinance prints its notes as endnotes, so its numbers stay as printed.
 - The switch keeps the page. Choosing the PDF is remembered for the next law; opening one page in it is not.
+
+## 7a. Values and Economic data (VE)
+
+**As built (2027-01-02).** Both open with the green band and no `PageHeader`; Settings, Admin and
+Debug keep that.
+
+- **Values** shows everything at first instead of asking for a search. `group=true` on the query
+  keeps a document's values together, newest document first, and counts the types. A law whose
+  edition has no date of its own goes last.
+- The figure is worked out from the stored number ("360 months" reads 30 years). SBP's words
+  are quoted under it only where they say more: "fifteen (15) working days" is not 15 days.
+- **Economic data**: the tiles are a fixed list (`TILES`) and one is left out if its series is not
+  held. Whatever has no place of its own goes under "Other indicators", so nothing is dropped.
+  Every figure opens its history (`EcoHistoryDialog.vue`).
+- The US dollar tile gives the day's rate over a line of monthly averages, and says so, because
+  the daily series only began in September 2026.
+- The releases are all closed at first, except where a filter finds something.
 
 ## 8. Today (TD)
 

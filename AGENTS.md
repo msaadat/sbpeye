@@ -420,6 +420,7 @@ sbpeye dry-run --dept bprd --year 2025  # Preview what would be scraped
 | GET | `/api/circulars/tags` | List all tags with counts |
 | GET | `/api/ecodata` | Get economic data series |
 | GET | `/api/ecodata/entries` | List EcoData entries |
+| GET | `/api/circulars/entities/query` | Regulatory values from circulars and laws. Filters: `metric`, `entity_type`, `unit`, `comparator`, `subject`, `department`, `min_value`, `max_value`, `current_only`, `source`. `group=true` keeps each document's values together, newest first, and adds `types`, the count of each type |
 | GET | `/api/ecodata/indicators` | Every rate and series held, with its latest value |
 | GET | `/api/ecodata/history` | Every stored value of one indicator, and whether it holds until changed. Query: `id` |
 | GET | `/api/easydata` | The EasyData account and its series (admin; never the password or key) |

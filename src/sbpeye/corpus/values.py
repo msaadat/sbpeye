@@ -37,7 +37,14 @@ def values_coverage(db: Session | None) -> float:
     return covered / circulars
 
 
-def regulatory_values(
+# What `current_only` keeps one of: the same metric for the same subject.
+_GROUPING = (
+    func.lower(func.coalesce(CircularEntity.metric, "")),
+    func.lower(func.coalesce(CircularEntity.subject, "")),
+)
+
+
+def _filtered(
     db: Session,
     *,
     metric=None,
@@ -50,11 +57,7 @@ def regulatory_values(
     max_value=None,
     current_only=False,
     source="all",
-    offset=0,
-    limit=50,
-    count=False,
 ):
-    """Rank IDs in SQL, then hydrate just the requested page and citation labels."""
     # Outer joins, not inner: a law-sourced value has no circular, and the inner join this
     # replaced would have silently dropped every one of them from the browser.
     query = (
@@ -104,34 +107,72 @@ def regulatory_values(
                 ),
             )
         )
+    return query
+
+
+def value_type_counts(db: Session, **filters) -> dict[str, int]:
+    """How many values of each type match, and `all` of them, leaving the type filter out."""
+    key = _GROUPING if filters.get("current_only") else (CircularEntity.id,)
+    query = _filtered(db, **{**filters, "entity_type": None})
+    rows = query.with_entities(CircularEntity.entity_type, *key).distinct().subquery()
+    types = db.query(rows.c.entity_type, func.count()).group_by(rows.c.entity_type).all()
+    return {"all": query.with_entities(*key).distinct().count(), **dict(types)}
+
+
+def regulatory_values(
+    db: Session,
+    *,
+    current_only=False,
+    by_document=False,
+    offset=0,
+    limit=50,
+    count=False,
+    **filters,
+):
+    """Rank IDs in SQL, then hydrate just the requested page and citation labels.
+
+    `by_document` keeps each document's values together, newest document first. A law has no
+    date of its own unless its edition states one, and those without come last: when SBPEye
+    first saw it is not when it was issued.
+    """
+    query = _filtered(db, current_only=current_only, **filters)
+    grouping = _GROUPING
 
     # Rank within groups before pagination. The ID breaks ties across successive pages.
     effective = CircularEntity.effective_date
     published = func.coalesce(Circular.date, RegDocumentVersion.first_seen_at)
     order = (effective.desc().nullslast(), published.desc().nullslast(), CircularEntity.id)
-    grouping = (
-        func.lower(func.coalesce(CircularEntity.metric, "")),
-        func.lower(func.coalesce(CircularEntity.subject, "")),
-    )
     total = None
     if count:
         # Counting the groups directly avoids sorting the full window twice.
         counts = query.with_entities(*grouping).distinct() if current_only else query
         total = counts.count()
-    query = query.add_columns(effective.label("effective"), published.label("published"))
+    issued = func.coalesce(Circular.date, RegDocumentVersion.effective_from)
+    document = func.coalesce(CircularEntity.circular_id, CircularEntity.document_id)
+    query = query.add_columns(
+        effective.label("effective"),
+        published.label("published"),
+        issued.label("issued"),
+        document.label("document"),
+    )
     if current_only:
         position = func.row_number().over(partition_by=grouping, order_by=order)
         ranked = query.add_columns(position.label("position")).subquery()
-        query = db.query(ranked.c.id, ranked.c.effective, ranked.c.published).filter(
-            ranked.c.position == 1
-        )
-        order = (
-            ranked.c.effective.desc().nullslast(),
-            ranked.c.published.desc().nullslast(),
-            ranked.c.id,
-        )
+        query = db.query(
+            ranked.c.id, ranked.c.effective, ranked.c.published, ranked.c.issued, ranked.c.document
+        ).filter(ranked.c.position == 1)
+        effective, published = ranked.c.effective, ranked.c.published
+        issued, document = ranked.c.issued, ranked.c.document
+        order = (effective.desc().nullslast(), published.desc().nullslast(), ranked.c.id)
+    if by_document:
+        order = (issued.desc().nullslast(), document, order[-1])
 
     page = query.order_by(*order).offset(offset).limit(limit).subquery()
+    shown = (
+        (page.c.issued.desc().nullslast(), page.c.document)
+        if by_document
+        else (page.c.effective.desc().nullslast(), page.c.published.desc().nullslast())
+    )
     rows = (
         db.query(CircularEntity)
         .join(page, page.c.id == CircularEntity.id)
@@ -149,9 +190,7 @@ def regulatory_values(
             .load_only(RegDocument.title),
             joinedload(CircularEntity.version).load_only(RegDocumentVersion.is_current),
         )
-        .order_by(
-            page.c.effective.desc().nullslast(), page.c.published.desc().nullslast(), page.c.id
-        )
+        .order_by(*shown, page.c.id)
         .all()
     )
     return rows, total

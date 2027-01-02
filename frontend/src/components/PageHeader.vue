@@ -1,8 +1,7 @@
 <script setup lang="ts">
 /**
- * The heading of a page that is not a reader or a workspace: Values, EcoData, Settings,
- * Admin and Debug. The eyebrow repeats the navigation label, the title says what the page
- * holds, and actions on the page as a whole go in the default slot.
+ * The heading of Settings, Admin and Debug. The eyebrow repeats the navigation label, the
+ * title says what the page holds, and actions on the page as a whole go in the default slot.
  */
 defineProps<{ eyebrow?: string; title: string; description?: string }>()
 </script>

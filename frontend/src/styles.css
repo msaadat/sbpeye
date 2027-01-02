@@ -573,7 +573,7 @@ textarea {
   font-size: var(--sbp-fs-body);
 }
 
-/* A page that scrolls as a whole (Values, EcoData, Settings, Admin, Debug). One inset and one
+/* A page that scrolls as a whole (Settings, Admin, Debug). One inset and one
    measure, left-aligned, so moving between them does not move the heading. */
 .view-stack {
   display: grid;
@@ -1218,6 +1218,11 @@ textarea {
 
 .p-accordioncontent-content {
   padding: 0.65rem;
+}
+
+/* These open with a green band that runs to the edges, and scroll with the page. */
+.app-main:has(> :is(.values-view, .eco-data-view)) {
+  padding: 0;
 }
 
 .app-main:has(.circular-workspace),
@@ -3227,13 +3232,6 @@ body.sbp-pane-resizing iframe {
     height: 2.75rem;
     margin: -0.5rem -0.6rem -0.5rem 0;
   }
-
-  /* ---- L4 · EcoData ---- The rows' card layout lives in EcoDataTable.vue, with the table. */
-  .eco-data-view .eco-data-toolbar {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr);
-    gap: 0.6rem;
-  }
 }
 
 @keyframes sbp-sheet-in {
@@ -3272,8 +3270,7 @@ body.sbp-pane-resizing iframe {
   .p-textarea.p-textarea,
   .p-inputnumber-input.p-inputnumber-input,
   .p-autocomplete-input.p-autocomplete-input,
-  .sbp-search-field input,
-  .eco-data-search input {
+  .sbp-search-field input {
     font-size: 1rem;
   }
 
@@ -3297,18 +3294,8 @@ body.sbp-pane-resizing iframe {
   }
 
   /* The remaining sub-44px controls: chips, tabs and section headers that size to
-     their text, and the inline links inside the EcoData cards. The links need a box
-     before a height means anything to them. */
+     their text. */
   .p-accordionheader {
-    min-height: 2.75rem;
-  }
-
-  .eco-data-view .record-title,
-  .eco-data-view .easydata-link,
-  .eco-data-view .archive-link,
-  .eco-data-view .toolbar-quick-link {
-    display: inline-flex;
-    align-items: center;
     min-height: 2.75rem;
   }
 }

@@ -1,19 +1,13 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import Accordion from 'primevue/accordion'
-import AccordionPanel from 'primevue/accordionpanel'
-import AccordionHeader from 'primevue/accordionheader'
-import AccordionContent from 'primevue/accordioncontent'
 import Button from 'primevue/button'
 import Dialog from 'primevue/dialog'
-import InputText from 'primevue/inputtext'
 import Message from 'primevue/message'
 import ProgressSpinner from 'primevue/progressspinner'
-import Tag from 'primevue/tag'
 import EcoDataTable from '@/components/EcoDataTable.vue'
 import EcoRatesPanel from '@/components/EcoRatesPanel.vue'
-import PageHeader from '@/components/PageHeader.vue'
 import StateBlock from '@/components/StateBlock.vue'
+import { displayTitle } from '@/lib/displayTitle'
 import { useKeepScroll } from '@/lib/useKeepScroll'
 import {
   getEcoDataEntries,
@@ -31,9 +25,10 @@ const searchQuery = ref('')
 const debouncedQuery = ref('')
 let filterTimer: ReturnType<typeof setTimeout> | null = null
 
-// Active accordion section keys (keyed by section name so toggling stays stable across filters)
-const activeSections = ref<string[]>([])
-const activeSubsectionIndexes = ref<Record<string, string[]>>({})
+/** The headings that are open. None at first: the list of them is the contents of the page. */
+const openGroups = ref(new Set<string>())
+/** What was open before filtering, to go back to when the filter is cleared. */
+let openBefore: Set<string> | null = null
 
 // Dialog visibility states
 const pdfDialogVisible = ref(false)
@@ -129,107 +124,52 @@ const sectionOrdering = computed(() => {
   return { sections, subsectionsBySection }
 })
 
-interface GroupedSection {
-  name: string
-  entries: EcoDataEntry[]
-  subsections: Array<{ name: string; entries: EcoDataEntry[] }>
-  totalCount: number
-}
+interface ReleaseGroup { key: string; name: string; entries: EcoDataEntry[] }
 
-const groupedSections = computed<GroupedSection[]>(() => {
-  const sectionsMap = new Map<string, {
-    entries: EcoDataEntry[]
-    subsections: Map<string, EcoDataEntry[]>
-    totalCount: number
-  }>()
-
+const sections = computed<Array<{ name: string; groups: ReleaseGroup[] }>>(() => {
+  const entries = new Map<string, EcoDataEntry[]>()
+  const keyOf = (section: string, name: string) => `${section}|${name}`
   for (const entry of filteredEntries.value) {
     if (entry.is_quick_link) continue
-    let bucket = sectionsMap.get(entry.section)
-    if (!bucket) {
-      bucket = { entries: [], subsections: new Map(), totalCount: 0 }
-      sectionsMap.set(entry.section, bucket)
-    }
-    if (entry.subsection) {
-      let sub = bucket.subsections.get(entry.subsection)
-      if (!sub) {
-        sub = []
-        bucket.subsections.set(entry.subsection, sub)
-      }
-      sub.push(entry)
-    } else {
-      bucket.entries.push(entry)
-    }
-    bucket.totalCount++
+    const key = keyOf(entry.section, entry.subsection ?? '')
+    entries.set(key, [...(entries.get(key) ?? []), entry])
   }
-
-  const result: GroupedSection[] = []
-  for (const secName of sectionOrdering.value.sections) {
-    const bucket = sectionsMap.get(secName)
-    if (!bucket) continue
-    const subOrder = sectionOrdering.value.subsectionsBySection.get(secName) ?? []
-    const orderedSubsections: Array<{ name: string; entries: EcoDataEntry[] }> = []
-    for (const subName of subOrder) {
-      const items = bucket.subsections.get(subName)
-      if (items?.length) orderedSubsections.push({ name: subName, entries: items })
-    }
-    result.push({
-      name: secName,
-      entries: bucket.entries,
-      subsections: orderedSubsections,
-      totalCount: bucket.totalCount,
+  return sectionOrdering.value.sections.flatMap((section) => {
+    const names = ['', ...(sectionOrdering.value.subsectionsBySection.get(section) ?? [])]
+    const groups = names.flatMap((name) => {
+      const key = keyOf(section, name)
+      const found = entries.get(key)
+      return found ? [{ key, name: name || 'General', entries: found }] : []
     })
-  }
-  return result
+    return groups.length ? [{ name: section, groups }] : []
+  })
 })
 
-const allExpanded = computed(() =>
-  groupedSections.value.length > 0 && activeSections.value.length >= groupedSections.value.length,
-)
+const groupKeys = computed(() => sections.value.flatMap(({ groups }) => groups.map(({ key }) => key)))
+const allExpanded = computed(() => groupKeys.value.length > 0 && groupKeys.value.every((key) => openGroups.value.has(key)))
+const releaseCount = computed(() => allEntries.value.filter((entry) => !entry.is_quick_link).length)
+const matchCount = computed(() => filteredEntries.value.filter((entry) => !entry.is_quick_link).length)
 
-function toggleExpandAll() {
-  if (allExpanded.value) {
-    activeSections.value = []
-    activeSubsectionIndexes.value = {}
-    return
-  }
-  activeSections.value = groupedSections.value.map((section) => section.name)
-  const nextSub: Record<string, string[]> = {}
-  for (const section of groupedSections.value) {
-    nextSub[section.name] = section.subsections.map((sub) => sub.name)
-  }
-  activeSubsectionIndexes.value = nextSub
+function toggleGroup(key: string) {
+  const next = new Set(openGroups.value)
+  if (!next.delete(key)) next.add(key)
+  openGroups.value = next
 }
 
-watch(
-  [groupedSections, debouncedQuery],
-  ([sections, activeQuery]) => {
-    if (!sections.length) return
-    if (activeQuery.trim()) {
-      // Auto-expand matching sections and subsections while actively filtering.
-      activeSections.value = sections.map((section) => section.name)
-      const nextSub: Record<string, string[]> = {}
-      for (const section of sections) {
-        nextSub[section.name] = section.subsections.map((sub) => sub.name)
-      }
-      activeSubsectionIndexes.value = nextSub
-      return
-    }
-    // On initial browse, open only the first section (and its first subsection) so we
-    // don't mount every statistical table in the corpus at once.
-    if (!activeSections.value.length) {
-      const first = sections[0]
-      activeSections.value = [first.name]
-      if (first.subsections.length && !activeSubsectionIndexes.value[first.name]?.length) {
-        activeSubsectionIndexes.value = {
-          ...activeSubsectionIndexes.value,
-          [first.name]: [first.subsections[0].name],
-        }
-      }
-    }
-  },
-  { immediate: true },
-)
+function toggleExpandAll() {
+  openGroups.value = allExpanded.value ? new Set() : new Set(groupKeys.value)
+}
+
+// A filter opens everything it finds, and clearing it puts back what was open.
+watch(debouncedQuery, (query) => {
+  if (query.trim()) {
+    openBefore ??= openGroups.value
+    openGroups.value = new Set(groupKeys.value)
+  } else if (openBefore) {
+    openGroups.value = openBefore
+    openBefore = null
+  }
+})
 
 function openPdfPreview(entry: EcoDataEntry) {
   if (!entry.url) return
@@ -282,74 +222,33 @@ function refresh(): void {
 </script>
 
 <template>
-  <section class="view-stack eco-data-view">
-    <PageHeader
-      eyebrow="EcoData"
-      title="Economic data"
-      description="Current rates, and SBP's statistical releases with when each was last updated."
-    >
-      <Button
-        label="Refresh"
-        icon="pi pi-refresh"
-        severity="secondary"
-        outlined
-        size="small"
-        :loading="loading"
-        @click="refresh"
-      />
-    </PageHeader>
+  <section class="eco-data-view">
+    <EcoRatesPanel ref="ratesPanel" :refreshing="loading" @refresh="refresh" />
 
-    <EcoRatesPanel ref="ratesPanel" />
-
-    <h2 class="eco-releases-title">Statistical releases</h2>
-    <div class="eco-data-toolbar">
-      <span class="eco-data-search">
-        <i class="pi pi-search" />
-        <InputText
-          v-model="searchQuery"
-          placeholder="Filter by description, section, or frequency"
-        />
-        <Button
-          v-if="searchQuery"
-          icon="pi pi-times"
-          severity="secondary"
-          text
-          rounded
-          aria-label="Clear filter"
-          title="Clear filter"
-          @click="searchQuery = ''"
-        />
-      </span>
-
-      <div v-if="quickLinks.length" class="toolbar-quick-links">
-        <a
-          v-for="entry in quickLinks"
-          :key="entry.id"
-          :href="entry.url || undefined"
-          target="_blank"
-          rel="noopener noreferrer"
-          class="toolbar-quick-link"
-          :class="{ 'is-disabled': !entry.url }"
-        >
-          <span>{{ entry.description }}</span>
-          <i v-if="entry.url" class="pi pi-external-link" />
-        </a>
+    <div class="releases-head">
+      <h2>Statistical releases</h2>
+      <p>SBP's own files, and when each was last updated.</p>
+      <div v-if="quickLinks.length" class="quick-links">
+        <template v-for="entry in quickLinks" :key="entry.id">
+          <a v-if="entry.url" :href="entry.url" target="_blank" rel="noopener noreferrer">{{ entry.description }}</a>
+          <span v-else>{{ entry.description }}</span>
+        </template>
       </div>
-
-      <div class="toolbar-actions">
-        <Button
-          v-if="groupedSections.length > 1"
-          :label="allExpanded ? 'Collapse all' : 'Expand all'"
-          :icon="allExpanded ? 'pi pi-angle-double-up' : 'pi pi-angle-double-down'"
-          size="small"
-          text
-          @click="toggleExpandAll"
-        />
+      <div class="releases-tools">
+        <span class="sbp-search-field">
+          <i class="pi pi-search" />
+          <input v-model="searchQuery" type="search" placeholder="Filter by name, section or frequency" aria-label="Filter the releases">
+          <button v-if="searchQuery" type="button" class="sbp-search-clear" aria-label="Clear filter" title="Clear filter" @click="searchQuery = ''">
+            <i class="pi pi-times" />
+          </button>
+        </span>
+        <span v-if="releaseCount" class="releases-count" aria-live="polite">{{ debouncedQuery.trim() ? `${matchCount} of ${releaseCount}` : `${releaseCount} releases` }}</span>
+        <Button v-if="groupKeys.length > 1" :label="allExpanded ? 'Close all' : 'Open all'" text size="small" @click="toggleExpandAll" />
       </div>
     </div>
 
     <!-- Loading State -->
-    <div v-if="loading && !allEntries.length">
+    <div v-if="loading && !allEntries.length" class="releases-state">
       <StateBlock
         state="loading"
         title="Loading Economic Data"
@@ -358,7 +257,7 @@ function refresh(): void {
     </div>
 
     <!-- Error State -->
-    <div v-else-if="error">
+    <div v-else-if="error" class="releases-state">
       <StateBlock
         state="error"
         title="Connection Error"
@@ -369,7 +268,7 @@ function refresh(): void {
     </div>
 
     <!-- Empty State -->
-    <div v-else-if="!allEntries.length">
+    <div v-else-if="!allEntries.length" class="releases-state">
       <StateBlock
         state="empty"
         title="No Economic Data Available"
@@ -380,7 +279,7 @@ function refresh(): void {
     </div>
 
     <!-- Filtered Empty State -->
-    <div v-else-if="!filteredEntries.length">
+    <div v-else-if="!filteredEntries.length" class="releases-state">
       <StateBlock
         state="empty"
         title="No Matching Entries"
@@ -391,62 +290,20 @@ function refresh(): void {
     </div>
 
     <!-- Main Content -->
-    <div v-else class="eco-data-content">
-      <div class="accordion-container">
-        <Accordion v-model:value="activeSections" multiple class="section-accordion">
-          <AccordionPanel
-            v-for="section in groupedSections"
-            :key="section.name"
-            :value="section.name"
-          >
-            <AccordionHeader>
-              <div class="flex items-center justify-between w-full pr-4">
-                <span class="font-semibold text-base md:text-lg text-color">{{ section.name }}</span>
-                <Tag :value="`${section.totalCount} items`" severity="secondary" class="ml-auto text-xs" />
-              </div>
-            </AccordionHeader>
-            <AccordionContent>
-              <div v-if="section.entries.length" class="table-shell mb-4">
-                <EcoDataTable
-                  :entries="section.entries"
-                  @preview="openPdfPreview"
-                  @summary="openSummary"
-                />
-              </div>
-
-              <div v-if="section.subsections.length" class="subsection-container space-y-4">
-                <Accordion
-                  v-model:value="activeSubsectionIndexes[section.name]"
-                  multiple
-                  class="subsection-accordion"
-                >
-                  <AccordionPanel
-                    v-for="sub in section.subsections"
-                    :key="sub.name"
-                    :value="sub.name"
-                  >
-                    <AccordionHeader>
-                      <div class="flex items-center justify-between w-full pr-4">
-                        <span class="font-semibold text-sm md:text-base text-color">{{ sub.name }}</span>
-                        <Tag :value="`${sub.entries.length} items`" severity="secondary" class="ml-auto text-xs" />
-                      </div>
-                    </AccordionHeader>
-                    <AccordionContent>
-                      <div class="table-shell">
-                        <EcoDataTable
-                          :entries="sub.entries"
-                          @preview="openPdfPreview"
-                          @summary="openSummary"
-                        />
-                      </div>
-                    </AccordionContent>
-                  </AccordionPanel>
-                </Accordion>
-              </div>
-            </AccordionContent>
-          </AccordionPanel>
-        </Accordion>
-      </div>
+    <div v-else class="sections">
+      <section v-for="section in sections" :key="section.name">
+        <h3>{{ section.name }}</h3>
+        <div v-for="group in section.groups" :key="group.key" class="release-group">
+          <h4>
+            <button type="button" :aria-expanded="openGroups.has(group.key)" @click="toggleGroup(group.key)">
+              <i class="pi" :class="openGroups.has(group.key) ? 'pi-chevron-down' : 'pi-chevron-right'" />
+              <span>{{ displayTitle(group.name) }}</span>
+              <span class="releases-count">{{ group.entries.length }}</span>
+            </button>
+          </h4>
+          <EcoDataTable v-if="openGroups.has(group.key)" :entries="group.entries" @preview="openPdfPreview" @summary="openSummary" />
+        </div>
+      </section>
     </div>
 
     <!-- PDF Preview Dialog -->
@@ -505,146 +362,137 @@ function refresh(): void {
 </template>
 
 <style scoped>
-.eco-releases-title {
+.eco-data-view {
+  min-height: 100%;
+  padding-bottom: 2rem;
+  background: var(--sbp-bg);
+}
+
+.releases-head,
+.sections,
+.releases-state {
+  margin-inline: 1.75rem;
+}
+
+.releases-head {
+  padding: 2rem 0 0.9rem;
+}
+
+h2 {
   margin: 0;
-  font-size: var(--sbp-fs-title);
+  font-family: var(--sbp-font-serif);
+  font-size: var(--sbp-fs-heading);
   font-weight: 600;
+  line-height: 1.25;
 }
 
-.eco-data-toolbar {
-  display: grid;
-  grid-template-columns: minmax(25rem, 1.35fr) minmax(0, 3fr) auto;
-  align-items: center;
-  gap: 0.5rem;
-}
-
-/* Pinned to the last track. Auto-placed, it slid into the 3fr quick-links track
-   whenever there were no quick links and stretched ~900px wide. */
-.toolbar-actions {
-  grid-column: -2 / -1;
-  display: inline-flex;
-  align-items: center;
-  gap: 0.35rem;
-}
-
-.eco-data-search {
-  position: relative;
-  display: flex;
-  align-items: center;
-}
-
-.eco-data-search > .pi-search {
-  position: absolute;
-  z-index: 1;
-  left: 0.75rem;
+.releases-head p,
+.releases-count {
+  margin: 0;
   color: var(--sbp-muted);
-  pointer-events: none;
-}
-
-.eco-data-search :deep(.p-inputtext) {
-  width: 100%;
-  padding-left: 2.25rem;
-  padding-right: 2.4rem;
-}
-
-.eco-data-search :deep(.p-button) {
-  position: absolute;
-  right: 0.15rem;
-}
-
-.toolbar-quick-links {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 0.35rem;
-  min-width: 0;
-}
-
-.toolbar-quick-link {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.35rem;
-  min-width: 0;
-  min-height: 2.65rem;
-  padding: 0.4rem 0.55rem;
-  border: 1px solid var(--sbp-border);
-  border-radius: var(--sbp-radius);
-  background: var(--sbp-surface);
-  color: var(--sbp-text);
   font-size: var(--sbp-fs-sm);
-  font-weight: 600;
-  line-height: 1.15;
-  transition: border-color 0.15s ease, background 0.15s ease;
 }
 
-.toolbar-quick-link span {
-  overflow: hidden;
-  text-overflow: ellipsis;
+.quick-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem 1.25rem;
+  padding-top: 0.5rem;
 }
 
-.toolbar-quick-link .pi {
+.quick-links a {
   color: var(--sbp-green-text);
-  font-size: var(--sbp-fs-meta);
-  flex: 0 0 auto;
+  text-decoration: underline;
+  text-underline-offset: 0.18em;
 }
 
-.toolbar-quick-link:hover {
-  border-color: var(--sbp-green);
-  background: color-mix(in srgb, var(--sbp-green) 6%, var(--sbp-surface));
+.releases-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 1rem;
+  padding-top: 0.9rem;
 }
 
-.toolbar-quick-link.is-disabled {
-  pointer-events: none;
+.releases-tools .sbp-search-field {
+  flex: 1 1 18rem;
+  max-width: 34rem;
+  min-height: 2.5rem;
+}
+
+.sections {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1rem;
+}
+
+.sections > section {
+  padding: 1.1rem 1.25rem 0.5rem;
+  border-radius: 0.75rem;
+  background: var(--sbp-surface);
+  box-shadow: var(--sbp-shadow-paper);
+}
+
+h3,
+h4 {
+  margin: 0;
+  font-size: var(--sbp-fs-body);
+  font-weight: 600;
+}
+
+h3 {
+  padding-bottom: 0.6rem;
+}
+
+.release-group {
+  border-top: 1px solid var(--sbp-border);
+}
+
+h4 button {
+  display: flex;
+  align-items: baseline;
+  gap: 0.7rem;
+  width: 100%;
+  min-height: 2.5rem;
+  padding: 0.5rem 0;
+  border: 0;
+  color: inherit;
+  background: none;
+  font: inherit;
+  font-weight: 400;
+  text-align: left;
+  cursor: pointer;
+}
+
+h4 button[aria-expanded='true'] {
+  font-weight: 600;
+}
+
+h4 button:hover > span:not(.releases-count) {
+  text-decoration: underline;
+  text-underline-offset: 0.18em;
+}
+
+h4 button:focus-visible {
+  outline: 2px solid var(--sbp-green-text);
+  outline-offset: 2px;
+  border-radius: 0.25rem;
+}
+
+h4 i {
   color: var(--sbp-muted);
+  font-size: 0.7rem;
 }
 
-.eco-data-content {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 0.5rem;
+h4 .releases-count {
+  margin-left: auto;
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
 }
 
-.eco-data-view :deep(.p-accordionheader) {
-  min-height: 0;
-  padding: 0.42rem 0.6rem;
-}
-
-.eco-data-view :deep(.p-accordioncontent-content) {
-  padding: 0.35rem 0.45rem 0.45rem;
-}
-
-.section-accordion > :deep(.p-accordionpanel > .p-accordionheader) {
-  border: 1px solid color-mix(in srgb, var(--sbp-green) 28%, var(--sbp-border));
-  background: color-mix(in srgb, var(--sbp-green) 10%, var(--sbp-surface));
-}
-
-.section-accordion > :deep(.p-accordionpanel > .p-accordionheader:hover) {
-  background: color-mix(in srgb, var(--sbp-green) 15%, var(--sbp-surface));
-}
-
-.subsection-accordion > :deep(.p-accordionpanel > .p-accordionheader) {
-  border: 1px solid var(--sbp-border);
-  background: color-mix(in srgb, var(--sbp-green) 5%, var(--sbp-surface));
-}
-
-.eco-data-view :deep(.p-tag) {
-  padding: 0.15rem 0.38rem;
-  font-size: var(--sbp-fs-meta);
-}
-
-.eco-data-view :deep(.p-button-sm) {
-  padding: 0.28rem 0.48rem;
-  font-size: var(--sbp-fs-meta);
-}
-
-.eco-data-view .table-shell {
-  border-radius: var(--sbp-radius);
-}
-
-.eco-data-view .subsection-container {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 0.35rem;
+.release-group > table {
+  margin: 0 0 0.75rem 1.4rem;
+  width: calc(100% - 1.4rem);
 }
 
 .summary-body {
@@ -653,15 +501,23 @@ function refresh(): void {
   line-height: 1.6;
 }
 
-@media (max-width: 760px) {
-  .eco-data-toolbar {
-    grid-template-columns: 1fr auto;
+@media (max-width: 960px) {
+  .releases-head,
+  .sections,
+  .releases-state {
+    margin-inline: 1rem;
+  }
+}
+
+@media (max-width: 768px) {
+  h4 button,
+  .quick-links a {
+    min-height: 2.75rem;
   }
 
-  .toolbar-quick-links {
-    grid-column: 1 / -1;
-    grid-row: 2;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+  .release-group > table {
+    width: 100%;
+    margin-left: 0;
   }
 }
 </style>

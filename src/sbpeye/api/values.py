@@ -3,7 +3,7 @@
 from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 
-from ..corpus.values import regulatory_values
+from ..corpus.values import regulatory_values, value_type_counts
 from ..database import get_db
 from ..models import CircularEntity
 from .serializers import split_law_title
@@ -69,6 +69,7 @@ def query_circular_entities(
     max_value: float | None = None,
     current_only: bool = False,
     source: str = "all",
+    group: bool = False,
     page: int = 1,
     per_page: int = 50,
     db: Session = Depends(get_db),
@@ -80,21 +81,28 @@ def query_circular_entities(
     `source` selects the corpus: circulars | laws | all (default). It defaults to `all`
     because the values people look for — CAR, MCR, LTV ceilings — are stated in the
     Prudential Regulations and only moved by circulars.
+
+    `group` keeps each document's values together, newest document first, and adds `types`:
+    how many of each type match the other filters.
     """
     per_page = max(1, min(per_page, 200))
     page = max(1, page)
+    filters = {
+        "metric": metric,
+        "entity_type": entity_type,
+        "unit": unit,
+        "comparator": comparator,
+        "subject": subject,
+        "department": department,
+        "min_value": min_value,
+        "max_value": max_value,
+        "current_only": current_only,
+        "source": source,
+    }
     window, total = regulatory_values(
         db,
-        metric=metric,
-        entity_type=entity_type,
-        unit=unit,
-        comparator=comparator,
-        subject=subject,
-        department=department,
-        min_value=min_value,
-        max_value=max_value,
-        current_only=current_only,
-        source=source,
+        **filters,
+        by_document=group,
         offset=(page - 1) * per_page,
         limit=per_page,
         count=True,
@@ -104,4 +112,5 @@ def query_circular_entities(
         "page": page,
         "per_page": per_page,
         "results": [_entity_dict(e, include_circular=True) for e in window],
+        **({"types": value_type_counts(db, **filters)} if group else {}),
     }

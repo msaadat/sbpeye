@@ -430,6 +430,8 @@ export interface EntityQueryParams {
   max_value?: number
   current_only?: boolean
   source?: 'circulars' | 'laws' | 'all'
+  /** Keep each document's values together, newest first, and count the types. */
+  group?: boolean
   page?: number
   per_page?: number
 }
@@ -439,6 +441,8 @@ export interface EntityQueryResponse {
   page: number
   per_page: number
   results: CircularEntity[]
+  /** With `group`: how many match by type, and `all`, whatever type is asked for. */
+  types?: Partial<Record<EntityType | 'all', number>>
 }
 
 export interface AIGenerationJob {

@@ -1470,3 +1470,52 @@ def test_a_circular_export_is_unchanged_by_the_generalisation():
     ]
     assert workbook["Summary"]["B2"].value == "BPRD/1"
     assert circular_subject(circular).safe_filename() == "BPRD_1_checklist.xlsx"
+
+
+def test_grouped_values_keep_each_document_together_newest_first(law_client):
+    """A law's value has an effective date, and its document none: it goes last, not first."""
+    from sbpeye.models import Circular
+    from test_laws_search import add_law
+
+    test_client, db, _ = law_client
+    _, version = add_law(db, "doc-1", file_type="html", index=False)
+    for name, year in (("old", 2020), ("new", 2025)):
+        db.add(Circular(id=name, title=name, reference=name, date=datetime(year, 1, 1), status="active"))
+    db.commit()
+    add_value(db, document_id="doc-1", version_id=version.id, effective_date=datetime(2030, 1, 1))
+    for name, metric in (("old", "CAR"), ("new", "CAR"), ("old", "LCR"), ("new", "NSFR")):
+        add_value(db, subject_kind="circular", circular_id=name, metric=metric)
+
+    def grouped(**params):
+        return test_client.get(
+            "/api/circulars/entities/query", params={"group": True, **params}
+        ).json()
+
+    rows = grouped()["results"]
+    assert [row["circular_id"] for row in rows] == ["new", "new", "old", "old", None]
+    pages = [grouped(per_page=2, page=page)["results"] for page in (1, 2, 3)]
+    assert [row["id"] for page in pages for row in page] == [row["id"] for row in rows]
+
+
+def test_the_type_counts_leave_the_chosen_type_out(law_client):
+    from sbpeye.models import Circular
+
+    test_client, db, _ = law_client
+    for name, year in (("old", 2020), ("new", 2025)):
+        db.add(Circular(id=name, title=name, reference=name, date=datetime(year, 1, 1), status="active"))
+    db.commit()
+    for name in ("old", "new"):
+        add_value(db, subject_kind="circular", circular_id=name)
+        add_value(db, subject_kind="circular", circular_id=name, metric="Fee", entity_type="monetary_threshold",
+                  unit="PKR")
+
+    def query(**params):
+        return test_client.get("/api/circulars/entities/query", params=params).json()
+
+    chosen = query(group=True, entity_type="ratio")
+    assert chosen["total"] == 2
+    assert chosen["types"] == {"all": 4, "ratio": 2, "monetary_threshold": 2}
+    assert query(group=True, unit="PKR")["types"] == {"all": 2, "monetary_threshold": 2}
+    # Two circulars give the same metric, and only the later one is current.
+    assert query(group=True, current_only=True)["types"] == {"all": 2, "ratio": 1, "monetary_threshold": 1}
+    assert "types" not in query()

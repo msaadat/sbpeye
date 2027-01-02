@@ -575,7 +575,7 @@ onBeforeUnmount(() => {
       </Message>
       <main class="app-main">
         <RouterView v-slot="{ Component }">
-          <KeepAlive :include="['CircularsView', 'LawsView', 'ChatView', 'EcoDataView']">
+          <KeepAlive :include="['CircularsView', 'LawsView', 'ChatView', 'EcoDataView', 'RegulatoryValuesView']">
             <component :is="Component" />
           </KeepAlive>
         </RouterView>

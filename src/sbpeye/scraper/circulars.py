@@ -19,7 +19,7 @@ from ..checklist import PAGE_MARKER_RE, prepare_index_chunks, prepare_reference_
 from ..ocr import with_stored_pages
 from ..pdf import open_pdf, page_text
 from ..search import index_circular_fts
-from .clean_html import extract_automation_path, extract_sbp_text
+from .clean_html import extract_automation_path, extract_sbp_text, is_circular_list
 from ..link_routing import normalize_reference, normalize_sbp_url
 from ..circular_identity import circular_identity
 import uuid
@@ -74,20 +74,24 @@ _CACHE_CHALLENGE_MARKERS = (
 )
 
 
+_LIST_PAGE_LINK = re.compile(rb"/circulars/P\d+")
+
+
 def _looks_like_valid_cached_page(content: bytes) -> bool:
     """Fast O(1) sanity check for an already-validated disk cache file.
 
     `fetch_page_cached` runs full `_valid_circular_html` validation before atomically
     writing new HTML to disk, so re-parsing an 85 KB page twice with BeautifulSoup on
     every read only wastes CPU and triggers GC pauses. Any file carrying a challenge
-    marker still falls back to full validation.
+    marker still falls back to full validation, and so does one that may be SBP's list of
+    circulars, which was accepted as a letter until 2027.
     """
     if not content:
         return False
     if content.startswith(b"%PDF"):
         return True
     head = content[:16384].lower()
-    if any(marker in head for marker in _CACHE_CHALLENGE_MARKERS):
+    if any(marker in head for marker in _CACHE_CHALLENGE_MARKERS) or _LIST_PAGE_LINK.search(content):
         return _valid_circular_html(content)
     return bool(content.strip())
 
@@ -103,18 +107,37 @@ def fetch_page_cached(url: str, force: bool = False) -> bytes:
         if _looks_like_valid_cached_page(cached):
             return cached
 
+    content = _download_page(url)
+    if _is_list_page(content):
+        # SBP's addresses are case-sensitive and its own list can link one in the wrong
+        # case: DFIs & ECID Circular No. 1 of 2011 is only at the lowercase address.
+        parts = urlparse(url)
+        lowercase = parts._replace(path=parts.path.lower()).geturl()
+        if lowercase != url:
+            content = _download_page(lowercase)
+        if _is_list_page(content):
+            raise EmptyCircularContent(f"SBP answered with its list of circulars, not the circular at {url}")
+    if not content.startswith(b"%PDF") and not _valid_circular_html(content):
+        raise EmptyCircularContent(f"Empty or invalid circular HTML from {url}")
+    temp_file = cache_file.with_suffix(".html.part")
+    temp_file.write_bytes(content)
+    temp_file.replace(cache_file)
+    return content
+
+
+def _download_page(url: str) -> bytes:
     response = _get_sbp(url, headers=HEADERS, timeout=50)
     try:
         response.raise_for_status()
-        content = response.content
-        if not content.startswith(b"%PDF") and not _valid_circular_html(content):
-            raise EmptyCircularContent(f"Empty or invalid circular HTML from {url}")
-        temp_file = cache_file.with_suffix(".html.part")
-        temp_file.write_bytes(content)
-        temp_file.replace(cache_file)
-        return content
+        return response.content
     finally:
         response.close()
+
+
+def _is_list_page(content: bytes) -> bool:
+    return bool(_LIST_PAGE_LINK.search(content)) and is_circular_list(
+        BeautifulSoup(content, "html.parser")
+    )
 
 
 def _valid_circular_html(content: bytes) -> bool:

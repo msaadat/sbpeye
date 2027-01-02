@@ -26,6 +26,14 @@
   --sbp-muted: #5d6a64;
   --sbp-subtle: #eef1ed;
 
+  /* The dark green panels: the rail, and the card of key figures. One colour carries the
+     identity, so nothing around it needs a tint of its own. */
+  --sbp-rail: #0c3f31;
+  --sbp-rail-text: #d5e6de;
+  --sbp-deep: #0c3f31;
+  --sbp-deep-text: #cfe3d9;
+  --sbp-shadow-paper: 0 1px 2px rgba(12, 40, 30, 0.06), 0 10px 28px -14px rgba(12, 40, 30, 0.22);
+
   /* Standing (FN4): one chip per state, the same everywhere a circular's status shows.
      Each pair clears 6:1; they also differ in lightness, so they survive greyscale. */
   --sbp-standing-in-force-bg: #e5f0ea;
@@ -133,6 +141,10 @@
   --sbp-text: #e6eee9;
   --sbp-muted: #93a39b;
   --sbp-subtle: #1a241f;
+  --sbp-rail: #0a1f19;
+  --sbp-rail-text: #b5cabf;
+  --sbp-deep: #123a2e;
+  --sbp-shadow-paper: 0 1px 2px rgba(0, 0, 0, 0.4), 0 12px 30px -16px rgba(0, 0, 0, 0.7);
   --sbp-green-text: #6cc59f;
   --sbp-chart-1: #17966a;
   --sbp-chart-2: #c98f1c;
@@ -254,7 +266,6 @@ textarea {
    0.62rem/0.07em and the pinned heading 0.66rem/0.08em. One rule now. */
 .sbp-eyebrow,
 .group-label,
-.detail-eyebrow,
 .generation-menu-title,
 .provenance-open h3,
 .workspace-brandline span,
@@ -505,8 +516,7 @@ textarea {
   flex-direction: column;
   align-items: center;
   padding: 0.6rem 0 0.5rem;
-  border-right: 1px solid var(--sbp-border);
-  background: color-mix(in srgb, var(--sbp-surface) 94%, var(--sbp-bg));
+  background: var(--sbp-rail);
   overflow: hidden;
   z-index: 10;
 }
@@ -525,8 +535,8 @@ textarea {
   height: 2rem;
   place-items: center;
   border-radius: var(--sbp-radius);
-  color: #fff;
-  background: var(--sbp-green);
+  color: #0c3f31;
+  background: #fff;
   font-weight: 700;
   font-size: var(--sbp-fs-sm);
 }
@@ -548,19 +558,26 @@ textarea {
   width: 3.4rem;
   padding: 0.5rem 0.1rem;
   border-radius: var(--sbp-radius);
-  color: var(--sbp-muted);
+  color: var(--sbp-rail-text);
   text-decoration: none;
   transition: color 0.18s var(--sbp-ease), background-color 0.18s var(--sbp-ease);
 }
 
 .sidebar-nav-item:hover {
-  color: var(--sbp-text);
-  background: color-mix(in srgb, var(--sbp-green) 7%, var(--sbp-surface));
+  color: #fff;
+  background: rgb(255 255 255 / 0.1);
 }
 
 .sidebar-nav-item.is-active {
-  color: var(--sbp-green-text);
-  background: color-mix(in srgb, var(--sbp-green) 11%, var(--sbp-surface));
+  color: #fff;
+  background: rgb(255 255 255 / 0.16);
+}
+
+.sidebar-nav-item:focus-visible,
+.sidebar-more:focus-visible,
+.sidebar-tools .p-button:focus-visible {
+  outline: 2px solid #e8bf63;
+  outline-offset: -2px;
 }
 
 .sidebar-nav-item .pi {
@@ -583,15 +600,17 @@ textarea {
   padding-top: 0.4rem;
 }
 
-.sidebar-status {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 2rem;
-  height: 2rem;
-  color: var(--sbp-muted);
-  font-size: var(--sbp-fs-sm);
-  cursor: help;
+/* On the rail's green in both themes, so these are fixed rather than the theme's status
+   colours, which are tuned for the page. */
+.sidebar-tools .p-button,
+.sidebar-tools .sync-status-button.is-checking,
+.sidebar-tools .sync-status-button.is-running {
+  color: var(--sbp-rail-text);
+}
+
+.sidebar-tools .p-button:not(:disabled):hover {
+  color: #fff;
+  background: rgb(255 255 255 / 0.1);
 }
 
 .sync-status-button {
@@ -599,21 +618,56 @@ textarea {
   height: 2rem;
 }
 
-.sync-status-button.is-checking,
-.sync-status-button.is-running {
+.sidebar-tools .sync-status-button.is-fresh {
+  color: #7fd0ac;
+}
+
+.sidebar-tools .sync-status-button.is-stale {
+  color: #e8bf63;
+}
+
+.sidebar-tools .sync-status-button.is-error {
+  color: #f2a39b;
+}
+
+.account-button {
+  position: relative;
+}
+
+.account-button.needs-attention::after {
+  content: '';
+  position: absolute;
+  top: 0.3rem;
+  right: 0.3rem;
+  width: 0.5rem;
+  height: 0.5rem;
+  border-radius: 50%;
+  background: #e8bf63;
+}
+
+.account-menu-head {
+  display: grid;
+  gap: 0.15rem;
+  max-width: 17rem;
+  padding: 0.55rem 0.75rem 0.45rem;
+  overflow-wrap: anywhere;
+  font-size: var(--sbp-fs-sm);
+}
+
+.account-menu-head strong {
+  font-weight: 600;
+}
+
+.account-menu-head span {
   color: var(--sbp-muted);
+  font-size: var(--sbp-fs-meta);
+  white-space: pre-line;
 }
 
-.sync-status-button.is-fresh {
-  color: var(--sbp-success);
-}
-
-.sync-status-button.is-stale {
-  color: var(--sbp-warning);
-}
-
-.sync-status-button.is-error {
-  color: var(--sbp-danger);
+.p-menu {
+  --p-menu-background: var(--sbp-surface);
+  font-size: var(--sbp-fs-sm);
+  box-shadow: var(--sbp-shadow-paper);
 }
 
 /* Wrapper for a control the current account may see but not use. A disabled button
@@ -631,30 +685,6 @@ textarea {
 .sidebar-tools .sync-status-button.p-disabled {
   opacity: 1;
   cursor: default;
-}
-
-.llm-status {
-  background: none;
-  border: none;
-  padding: 0;
-  cursor: pointer;
-}
-
-.llm-status.is-checking,
-.llm-status.is-unknown {
-  color: var(--sbp-muted);
-}
-
-.llm-status.is-online {
-  color: var(--sbp-success);
-}
-
-.llm-status.is-warn {
-  color: var(--sbp-warning);
-}
-
-.llm-status.is-error {
-  color: var(--sbp-danger);
 }
 
 /* ---- App body (the right column) ---- */
@@ -833,45 +863,6 @@ textarea {
 
 .sbp-source-content a {
   color: #0f6b4b;
-}
-
-.document-pills {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.5rem;
-}
-
-.document-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.42rem;
-  max-width: 100%;
-  padding: 0.42rem 0.65rem;
-  border: 1px solid color-mix(in srgb, var(--sbp-green) 34%, var(--sbp-border));
-  border-radius: var(--sbp-radius-lg);
-  color: var(--sbp-green-text) !important;
-  background: color-mix(in srgb, var(--sbp-green) 8%, var(--sbp-surface));
-  font: inherit;
-  font-size: var(--sbp-fs-sm);
-  line-height: 1.25;
-  text-decoration: none;
-  cursor: pointer;
-}
-
-.document-pill:hover,
-.document-pill:focus-visible {
-  border-color: var(--sbp-green);
-  background: color-mix(in srgb, var(--sbp-green) 14%, var(--sbp-surface));
-}
-
-.document-pill span {
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.document-pill small {
-  color: var(--sbp-muted);
-  font-size: var(--sbp-fs-eyebrow);
 }
 
 /* A reference inside running text is a link, not a pill (RD5): a pill taller than the line
@@ -2218,7 +2209,7 @@ a.context-chip:hover {
 }
 
 /* ---- Context strip ---- */
-/* Plays the same role as the Circulars search-controls bar: a quiet band under
+/* A quiet band under
    the top of the pane holding the controls that scope what follows. */
 /* Height is bounded by the children that can actually grow (the chip list and
    the result list), each of which scrolls on its own. Clipping the whole bar
@@ -2333,121 +2324,12 @@ a.context-chip:hover {
   position: relative;
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  grid-template-rows: auto auto minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr);
   width: 100%;
   height: 100%;
   min-height: 0;
   overflow: hidden;
   background: var(--sbp-surface);
-}
-
-.workspace-tabs-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.75rem;
-  min-width: 0;
-  min-height: 3rem;
-  padding: 0.45rem 0.75rem;
-  border: 1px solid var(--sbp-border);
-  border-bottom: 1px solid var(--sbp-border);
-  background: color-mix(in srgb, var(--sbp-subtle) 82%, var(--sbp-surface));
-  box-shadow: 0 2px 6px -2px rgba(20, 33, 27, 0.08);
-}
-
-.workspace-tabs {
-  display: flex;
-  align-items: center;
-  gap: 0.35rem;
-  min-width: 0;
-  overflow-x: auto;
-  scrollbar-width: thin;
-}
-
-.workspace-tab {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.38rem;
-  max-width: 13rem;
-  min-height: 2.1rem;
-  padding: 0.35rem 0.55rem;
-  border: 1px solid var(--sbp-border);
-  border-radius: var(--sbp-radius);
-  color: var(--sbp-text);
-  font: inherit;
-  font-size: var(--sbp-fs-sm);
-  background: color-mix(in srgb, var(--sbp-surface) 72%, var(--sbp-subtle));
-  cursor: pointer;
-  transition: border-color 0.15s, background 0.15s, box-shadow 0.15s;
-}
-
-.workspace-tab:hover {
-  border-color: color-mix(in srgb, var(--sbp-green) 30%, var(--sbp-border));
-  color: var(--sbp-text);
-  background: color-mix(in srgb, var(--sbp-surface) 90%, var(--sbp-subtle));
-}
-
-.workspace-tab.active {
-  border-color: color-mix(in srgb, var(--sbp-green) 55%, var(--sbp-border));
-  color: var(--sbp-text);
-  background: var(--sbp-surface);
-  box-shadow: inset 0 2px 0 var(--sbp-green);
-  font-weight: 600;
-}
-
-.workspace-tab-label {
-  min-width: 0;
-  overflow: hidden;
-  font-weight: 600;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.workspace-tab-count {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-width: 1.35rem;
-  height: 1.2rem;
-  padding-inline: 0.28rem;
-  border-radius: var(--sbp-radius-pill);
-  color: var(--sbp-muted);
-  font-size: var(--sbp-fs-eyebrow);
-  background: color-mix(in srgb, var(--sbp-border) 72%, transparent);
-}
-
-.workspace-tab.active .workspace-tab-count {
-  color: var(--sbp-green-text);
-  background: color-mix(in srgb, var(--sbp-green) 9%, var(--sbp-surface));
-}
-
-.workspace-actions {
-  display: flex;
-  align-items: center;
-  gap: 0.25rem;
-  flex: 0 0 auto;
-}
-
-.workspace-pinned-summary {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.32rem;
-  min-height: 2rem;
-  padding-inline: 0.45rem;
-  color: var(--sbp-muted);
-  font-size: var(--sbp-fs-meta);
-  font-weight: 600;
-  white-space: nowrap;
-}
-
-.workspace-pinned-summary i {
-  color: var(--sbp-gold);
-  font-size: var(--sbp-fs-sm);
-}
-
-.workspace-create-tab {
-  width: min(20rem, 46vw);
-  padding-inline: 0.2rem;
 }
 
 .circular-workspace {
@@ -2492,73 +2374,293 @@ body.sbp-pane-resizing iframe {
   pointer-events: none;
 }
 
-/* ---- Horizontal search controls bar (below workspace tabs) ---- */
-.search-controls-bar {
-  display: flex;
-  align-items: center;
-  gap: 0.4rem;
-  padding: 0.3rem 0.6rem;
-  border-inline: 1px solid var(--sbp-border);
-  border-bottom: 1px solid var(--sbp-border);
-  background: color-mix(in srgb, var(--sbp-subtle) 30%, var(--sbp-surface));
-  overflow-x: auto;
-  scrollbar-width: thin;
-}
-
-.search-controls-form {
-  display: flex;
-  align-items: center;
-  gap: 0.3rem;
-  flex: 1 1 auto;
+/* ---- The full list ----
+   One green band holds the search and the years; below it the results are a single sheet,
+   with the filters beside them on the page itself. */
+.circulars-band {
+  display: grid;
+  gap: 0.9rem;
   min-width: 0;
+  padding: 1.15rem 1.75rem 0.85rem;
+  color: #fff;
+  background: var(--sbp-rail);
 }
 
-/* The Circulars search box is the shared .sbp-search-field; this only gives it
-   the flexible width the controls bar needs. */
-.search-input-wrap {
-  flex: 1 1 auto;
-  min-width: 8rem;
-  max-width: 22rem;
-}
-
-.year-range {
+.band-top {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 0.18rem;
+  gap: 0.4rem 1rem;
+}
+
+.band-top h1 {
+  margin: 0;
+  font-family: var(--sbp-font-serif);
+  font-size: 1.75rem;
+  font-weight: 600;
+  line-height: 1.2;
+}
+
+.band-top .workspace-create-form {
+  flex: 0 1 20rem;
+  margin-left: auto;
+}
+
+.band-actions {
+  display: flex;
+  gap: 0.25rem;
+  min-width: 0;
+  margin-left: auto;
+}
+
+.band-top .workspace-create-form + .band-actions {
+  margin-left: 0;
+}
+
+/* On the band's green in both themes, as the rail's controls are. */
+.band-top .p-button.p-button-text {
+  color: var(--sbp-rail-text);
+}
+
+.band-top .p-button.p-button-text:not(:disabled):hover {
+  color: #fff;
+  background: rgb(255 255 255 / 0.1);
+}
+
+.circulars-band :is(button, canvas):focus-visible {
+  outline: 2px solid #e8bf63;
+  outline-offset: 2px;
+}
+
+.circulars-band .results-search {
+  padding: 0;
+}
+
+.circulars-band .sbp-search-field {
+  max-width: none;
+  color: var(--sbp-text);
+  background: var(--sbp-surface);
+}
+
+/* The column of filters is in view above this width, so the button would repeat it. */
+@media (min-width: 961px) {
+  .circulars-band .results-filter.p-button {
+    display: none;
+  }
+}
+
+.circular-workspace:not(.has-detail) {
+  grid-template-columns: minmax(0, 1fr) 15rem;
+  gap: 1.5rem;
+  padding: 1rem 1.75rem 0;
+  border-inline: 0;
+  background: var(--sbp-bg);
+}
+
+.circular-workspace:not(.has-detail) .circular-results-pane {
+  border: 0;
+}
+
+.circular-workspace:not(.has-detail) .circular-result-list {
+  gap: 0;
+  padding: 0;
+  border-radius: 0.75rem 0.75rem 0 0;
+  background: var(--sbp-surface);
+  box-shadow: var(--sbp-shadow-paper);
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--sbp-muted) 45%, transparent) transparent;
+}
+
+.circular-workspace:not(.has-detail) .circular-result-item {
   flex: 0 0 auto;
+  padding: 0.9rem 1.25rem;
+  border-bottom: 1px solid var(--sbp-border);
+  border-radius: 0;
 }
 
-.year-range .year-input {
-  width: 4.8rem;
+.circular-workspace:not(.has-detail) .circular-result-item:focus-visible {
+  outline-offset: -2px;
 }
 
-.year-range .year-input .p-inputnumber-input {
-  width: 100%;
+.circular-workspace:not(.has-detail) .pinned-results-section {
+  gap: 0;
+  flex: 0 0 auto;
+  margin: 0;
+  padding: 0;
+  border: 0;
 }
 
-.year-sep {
+.circular-workspace:not(.has-detail) .result-content > strong {
+  font-size: var(--sbp-fs-body);
+}
+
+.circular-workspace:not(.has-detail) .result-snippet {
+  font-size: var(--sbp-fs-sm);
+  line-height: 1.45;
+}
+
+.circular-workspace:not(.has-detail) .results-toolbar {
+  margin: 0 -1px;
+  background: var(--sbp-bg);
+}
+
+.results-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.25rem 1rem;
+  min-height: 2.5rem;
+  padding-bottom: 0.4rem;
   color: var(--sbp-muted);
   font-size: var(--sbp-fs-sm);
+}
+
+.results-line strong {
+  color: var(--sbp-text);
+  font-weight: 600;
+}
+
+.results-clear {
+  padding: 0;
+  border: 0;
+  color: var(--sbp-green-text);
+  background: none;
+  font: inherit;
+  text-decoration: underline;
+  text-underline-offset: 0.18em;
+  cursor: pointer;
+}
+
+.results-sort {
+  margin-left: auto;
+}
+
+.results-sort.p-select {
+  border-color: transparent;
+  background: none;
+  box-shadow: none;
+}
+
+.results-sort.p-select:hover {
+  background: color-mix(in srgb, var(--sbp-green) 9%, var(--sbp-bg));
+}
+
+/* ---- The list beside an open circular ----
+   The band gives its height to the document, and its controls move here: search and
+   filters, then the count and a menu holding the rest. */
+.circulars-screen.is-reading {
+  grid-template-rows: minmax(0, 1fr);
+}
+
+/* Three columns scroll side by side here, and three full-width scrollbars read as rules
+   drawn between them. */
+.is-reading :is(.circular-result-list, .detail-main, .detail-rail) {
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--sbp-muted) 45%, transparent) transparent;
+}
+
+.is-reading .circular-workspace {
+  border-inline: 0;
+}
+
+.is-reading .circular-result-list {
+  padding: 0.15rem 0.85rem 0.85rem;
+}
+
+.is-reading .circular-result-item {
+  padding: 0.65rem 0.8rem;
+  border-radius: 0.6rem;
+}
+
+.is-reading .circular-result-item.active {
+  background: var(--sbp-surface);
+  box-shadow: var(--sbp-shadow-paper);
+}
+
+.is-reading .pane-resizer:not(:hover, .resizing) {
+  background: var(--sbp-bg);
+}
+
+.is-reading .results-toolbar {
+  margin: 0;
+}
+
+.results-search {
+  display: flex;
+  gap: 0.5rem;
+  padding: 0.85rem 0.85rem 0.4rem;
+}
+
+.results-search .sbp-search-field {
+  flex: 1 1 auto;
+  min-height: 2.5rem;
+}
+
+.results-search .results-filter.p-button {
+  position: relative;
   flex: 0 0 auto;
+  width: 2.5rem !important;
+  height: 2.5rem !important;
+  border-color: var(--sbp-border);
+  border-radius: var(--sbp-radius);
+  color: var(--sbp-text);
+  background: var(--sbp-surface);
 }
 
-.search-select {
-  min-width: 7rem;
-  max-width: 11rem;
+.results-search .results-filter.has-filters {
+  border-color: var(--sbp-green-text);
+  color: var(--sbp-green-text);
 }
 
-.search-select-sm {
-  min-width: 5rem;
-  max-width: 8rem;
+.results-head > .workspace-create-form {
+  margin: 0 0.85rem;
 }
 
-.search-utilities {
+.results-summary {
   display: flex;
   align-items: center;
-  gap: 0.1rem;
-  flex: 0 0 auto;
-  padding-left: 0.45rem;
-  border-left: 1px solid var(--sbp-border);
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0 0.85rem 0.3rem 1.65rem;
+  color: var(--sbp-muted);
+  font-size: var(--sbp-fs-meta);
+  font-variant-numeric: tabular-nums;
+}
+
+.results-workspace {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  min-width: 0;
+  min-height: 2rem;
+  padding: 0 0.5rem;
+  border: 0;
+  border-radius: var(--sbp-radius);
+  color: var(--sbp-text);
+  background: none;
+  font: inherit;
+  cursor: pointer;
+}
+
+.results-workspace span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.results-workspace:hover {
+  background: color-mix(in srgb, var(--sbp-green) 9%, var(--sbp-bg));
+}
+
+.filter-popover {
+  display: grid;
+  gap: 1rem;
+  width: 17rem;
+}
+
+.filter-popover-actions {
+  display: flex;
+  justify-content: space-between;
 }
 
 /* ---- Results / detail pane borders (no filter sidebar) ---- */
@@ -2629,10 +2731,6 @@ body.sbp-pane-resizing iframe {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   gap: 0.25rem;
-}
-
-.workspace-create-tab {
-  grid-template-columns: minmax(8rem, 1fr) auto auto;
 }
 
 .filter-stack {
@@ -2742,14 +2840,6 @@ body.sbp-pane-resizing iframe {
   z-index: 2;
 }
 
-.results-count strong {
-  color: var(--sbp-green-text);
-  font-family: var(--sbp-font-mono);
-  font-size: var(--sbp-fs-body);
-  font-weight: 600;
-}
-
-.results-count span,
 .results-toolbar-actions,
 .results-pagination {
   color: var(--sbp-muted);
@@ -2784,10 +2874,9 @@ body.sbp-pane-resizing iframe {
   display: flex;
   flex-direction: column;
   gap: 2px;
-  margin-bottom: 0.3rem;
-  border-bottom: 1px solid color-mix(in srgb, var(--sbp-green) 26%, var(--sbp-border));
-  background: color-mix(in srgb, var(--sbp-bg) 92%, var(--sbp-gold) 8%);
-  box-shadow: 0 8px 18px color-mix(in srgb, #000 8%, transparent);
+  margin-bottom: 0.35rem;
+  padding-bottom: 0.35rem;
+  border-bottom: 1px solid var(--sbp-border);
 }
 
 .pinned-results-heading {
@@ -2841,10 +2930,6 @@ body.sbp-pane-resizing iframe {
   grid-template-columns: 1.35rem minmax(0, 1fr);
 }
 
-.pinned-result-item {
-  background: color-mix(in srgb, var(--sbp-bg) 84%, var(--sbp-gold) 16%);
-}
-
 .pinned-result-item .result-select .p-button {
   color: var(--sbp-gold);
 }
@@ -2881,26 +2966,34 @@ body.sbp-pane-resizing iframe {
   overflow: hidden;
   color: var(--sbp-text);
   font-size: var(--sbp-fs-sm);
-  font-weight: 400;
+  font-weight: 600;
   line-height: 1.35;
 }
 
-.circular-result-item.active .result-content > strong {
-  color: var(--sbp-green-text);
-  font-weight: 600;
+/* A superseded or cancelled circular is history: said in words below the title, and the
+   title steps back so the rows still in force stand out. */
+.result-content.is-past > strong {
+  color: var(--sbp-muted);
+}
+
+/* Reference · date · standing, in that order on every row. The separator belongs to the
+   item it follows, so a wrapped line never starts with one. */
+.result-facts {
+  color: var(--sbp-muted);
+  font-size: var(--sbp-fs-meta);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.35;
+}
+
+.result-facts > span:not(:last-child)::after {
+  content: ' · ';
 }
 
 /* --sbp-muted is tuned for the plain surface; on the selected row's green tint it
    measured 4.2:1, under AA. A step toward the text colour clears it. */
-.circular-result-item.active .result-reference,
+.circular-result-item.active .result-facts,
 .circular-result-item.active .result-snippet {
   color: color-mix(in srgb, var(--sbp-muted) 80%, var(--sbp-text));
-}
-
-/* The same chip the detail header shows, so a status reads one way everywhere. */
-.result-topline .status-chip {
-  flex: 0 0 auto;
-  padding: 0.08rem 0.42rem;
 }
 
 .result-topline,
@@ -2920,25 +3013,13 @@ body.sbp-pane-resizing iframe {
 
 /* Reference + date is the row's sub-line, the same role .sbp-row-sub plays in
    the Laws tree and the Chat session list — quiet grey, not an accent. */
-/* References and counts set in mono (FN6): "No. 03 of 2022" is an identifier, and a fixed
-   pitch makes a column of them scan as one. Mono runs wide, so it sits a step smaller
-   than the sans around it to keep the same optical size. Not in the results rail: at
-   ~300px, mono cut the reference off before its number. There the sans keeps tabular
-   figures instead, until SR1 widens the list. */
-.detail-eyebrow,
+/* A reference is an identifier (FN6), and a fixed pitch makes a column of them scan as one. */
 .relationship-ref-pill {
   font-family: var(--sbp-font-mono);
 }
 
 .result-reference {
   font-variant-numeric: tabular-nums;
-}
-
-.detail-eyebrow {
-  font-size: var(--sbp-fs-eyebrow);
-  font-weight: 500;
-  letter-spacing: 0;
-  text-transform: none;
 }
 
 .result-reference {
@@ -2948,23 +3029,9 @@ body.sbp-pane-resizing iframe {
   font-size: var(--sbp-fs-meta);
   font-weight: 400;
   line-height: 1.3;
-  /* The date takes a second line when it does not fit, rather than being cut off. */
   display: flex;
   flex-wrap: wrap;
   column-gap: 0.9rem;
-}
-
-/* The separator hangs in the gap, so when the date starts a line it falls outside the
-   box and is clipped instead of leading the line. */
-.result-date {
-  position: relative;
-  white-space: nowrap;
-}
-
-.result-date::before {
-  content: '·';
-  position: absolute;
-  left: -0.6rem;
 }
 
 .result-meta,
@@ -2989,8 +3056,7 @@ body.sbp-pane-resizing iframe {
 }
 
 .result-tags .p-tag,
-.result-topline .p-tag,
-.detail-badges .p-tag {
+.result-topline .p-tag{
   padding: 0.12rem 0.38rem;
   font-size: var(--sbp-fs-eyebrow);
 }
@@ -3028,10 +3094,6 @@ body.sbp-pane-resizing iframe {
 .laws-reader.is-loading {
   opacity: 0.55;
   transition: opacity 0.14s ease;
-}
-
-.detail-pane-layout > .detail-document-header {
-  flex: 0 0 auto;
 }
 
 .detail-tabbar {
@@ -3170,39 +3232,9 @@ body.sbp-pane-resizing iframe {
   }
 }
 
-.detail-document-header,
 .detail-section {
   padding: 0.8rem 0.9rem;
   border-bottom: 1px solid var(--sbp-border);
-}
-
-.detail-document-header {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 0.35rem;
-  border-top: 2px solid var(--sbp-green);
-  background: color-mix(in srgb, var(--sbp-green) 6%, var(--sbp-surface));
-}
-
-.detail-header-topline,
-.detail-meta-actions {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.5rem;
-}
-
-.detail-header-topline {
-  min-height: 1.65rem;
-}
-
-.detail-document-header h1 {
-  margin: 0;
-  font-family: var(--sbp-font-serif);
-  font-size: clamp(1.25rem, 1.7vw, var(--sbp-fs-heading));
-  font-weight: 600;
-  line-height: 1.25;
-  letter-spacing: -0.01em;
 }
 
 .status-chip {
@@ -3254,32 +3286,6 @@ body.sbp-pane-resizing iframe {
   border-color: var(--sbp-border);
 }
 
-.detail-actions-sep {
-  width: 1px;
-  align-self: stretch;
-  margin: 0.1rem 0.15rem;
-  background: var(--sbp-border);
-}
-
-.detail-badges,
-.detail-inline-meta,
-.detail-actions {
-  display: flex;
-  align-items: center;
-  gap: 0.4rem;
-  flex-wrap: wrap;
-}
-
-.detail-inline-meta {
-  gap: 0.65rem;
-  color: var(--sbp-muted);
-  font-size: var(--sbp-fs-meta);
-}
-
-.detail-inline-meta i {
-  font-size: var(--sbp-fs-meta);
-}
-
 .generation-progress {
   display: flex;
   align-items: center;
@@ -3319,17 +3325,9 @@ body.sbp-pane-resizing iframe {
   gap: 0.55rem;
 }
 
-.intelligence-section,
-.regulations-section,
-.documents-section {
+.intelligence-section{
   background: color-mix(in srgb, var(--sbp-green) 2.5%, var(--sbp-surface));
   box-shadow: inset 3px 0 0 color-mix(in srgb, var(--sbp-green) 18%, transparent);
-}
-
-/* Both of these can follow another tinted section, which would otherwise merge into it. */
-.regulations-section,
-.documents-section {
-  border-top: 1px solid color-mix(in srgb, var(--sbp-green) 8%, var(--sbp-border));
 }
 
 .detail-section h2,
@@ -3403,11 +3401,6 @@ body.sbp-pane-resizing iframe {
   border-color: color-mix(in srgb, var(--sbp-green) 35%, var(--sbp-border));
   color: var(--sbp-green-text);
   background: color-mix(in srgb, var(--sbp-green) 9%, var(--sbp-surface));
-}
-
-.header-tag-pill {
-  padding-block: 0.18rem;
-  font-size: var(--sbp-fs-eyebrow);
 }
 
 .result-reference-location {
@@ -3710,21 +3703,6 @@ body.sbp-pane-resizing iframe {
     display: none;
   }
 
-  .workspace-tabs-bar {
-    align-items: stretch;
-    flex-direction: column;
-    gap: 0.45rem;
-  }
-
-  .workspace-tabs,
-  .workspace-actions {
-    width: 100%;
-  }
-
-  .workspace-actions {
-    justify-content: space-between;
-  }
-
   .circular-workspace,
   .circular-workspace.has-detail,
   .circular-workspace:not(.has-detail) {
@@ -3740,6 +3718,11 @@ body.sbp-pane-resizing iframe {
     grid-template-rows: minmax(12rem, 0.55fr) minmax(15rem, 1fr);
   }
 
+  .circulars-band,
+  .circular-workspace:not(.has-detail) {
+    padding-inline: 1rem;
+  }
+
   .circular-results-pane,
   .circular-detail-pane {
     border-right: 0;
@@ -3753,10 +3736,6 @@ body.sbp-pane-resizing iframe {
   .circular-result-list {
     max-height: none;
     overflow-y: auto;
-  }
-
-  .search-controls-form {
-    flex-wrap: wrap;
   }
 
   .detail-pane-scroll {
@@ -4132,19 +4111,6 @@ body.sbp-pane-resizing iframe {
   .debug-filters {
     grid-template-columns: 1fr;
   }
-  .workspace-tab {
-    max-width: 10rem;
-  }
-
-  .workspace-create-tab {
-    width: min(18rem, 74vw);
-  }
-
-  .workspace-actions .p-button-label {
-    max-width: 6.5rem;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
 
   .filter-stack {
     grid-template-columns: 1fr;
@@ -4204,16 +4170,8 @@ body.sbp-pane-resizing iframe {
    their list rather than replacing it, so neither needs a way back. */
 .sidebar-more,
 .sidebar-sheet,
-.detail-meta-status,
-.detail-back,
-.filter-toggle {
+.detail-back{
   display: none;
-}
-
-/* The four scoping controls are their own element only so the phone tier can collapse
-   them. Everywhere else they stay direct flex children of the bar, as before. */
-.search-filter-group {
-  display: contents;
 }
 
 /* ---- L1 · Top status bar, content, bottom tab bar ----
@@ -4257,8 +4215,7 @@ body.sbp-pane-resizing iframe {
     justify-content: flex-end;
     gap: 0.1rem;
     padding: 0.15rem 0.4rem;
-    border-bottom: 1px solid var(--sbp-border);
-    background: color-mix(in srgb, var(--sbp-surface) 94%, var(--sbp-bg));
+    background: var(--sbp-rail);
   }
 
   .app-body {
@@ -4270,8 +4227,7 @@ body.sbp-pane-resizing iframe {
   .sidebar-more {
     grid-row: 3;
     padding-bottom: env(safe-area-inset-bottom, 0);
-    border-top: 1px solid var(--sbp-border);
-    background: color-mix(in srgb, var(--sbp-surface) 94%, var(--sbp-bg));
+    background: var(--sbp-rail);
   }
 
   .sidebar-nav {
@@ -4313,11 +4269,9 @@ body.sbp-pane-resizing iframe {
     width: 100%;
     min-height: 3.25rem;
     padding: 0.4rem 0.15rem;
-    border-right: 0;
-    border-bottom: 0;
-    border-left: 0;
-    color: var(--sbp-muted);
-    background: color-mix(in srgb, var(--sbp-surface) 94%, var(--sbp-bg));
+    border: 0;
+    color: var(--sbp-rail-text);
+    background: var(--sbp-rail);
     font: inherit;
     cursor: pointer;
   }
@@ -4328,8 +4282,8 @@ body.sbp-pane-resizing iframe {
 
   .sidebar-more.is-active,
   .sidebar-more.is-open {
-    color: var(--sbp-green-text);
-    background: color-mix(in srgb, var(--sbp-green) 11%, var(--sbp-surface));
+    color: #fff;
+    background: color-mix(in srgb, var(--sbp-rail) 84%, #fff);
   }
 
   /* ---- The More sheet ---- */
@@ -4460,49 +4414,6 @@ body.sbp-pane-resizing iframe {
     margin: 0.35rem 0.85rem -0.2rem;
   }
 
-  /* Redundant next to the back control, and the two together read as two ways out.
-     Two classes deep so it outranks PrimeVue's own .p-button, injected after this
-     sheet — the same reason .chat-view .rail-toggle is written that way. */
-  .detail-header-topline .detail-close {
-    display: none;
-  }
-
-  /* Back, the reference and the chips were three stacked rows. One row, with the
-     chips scrolling sideways if they run long — nothing is dropped. */
-  .detail-header-topline {
-    flex-wrap: nowrap;
-    align-items: center;
-    gap: 0.5rem;
-    min-height: 2.75rem;
-  }
-
-  .detail-header-topline .detail-badges {
-    flex: 1 1 auto;
-    flex-wrap: nowrap;
-    min-width: 0;
-    overflow-x: auto;
-    overscroll-behavior-x: contain;
-    scrollbar-width: none;
-  }
-
-  .detail-header-topline .detail-badges::-webkit-scrollbar {
-    display: none;
-  }
-
-  .detail-header-topline .detail-badges > * {
-    flex: 0 0 auto;
-  }
-
-  /* Standing is never hidden: beside a long reference the chip ran off the screen, so
-     here it sits with the department and date, which always fit. */
-  .detail-header-topline .detail-badges > .status-chip {
-    display: none;
-  }
-
-  .detail-inline-meta > .detail-meta-status {
-    display: inline-flex;
-  }
-
   /* ---- Less detail on a phone ----
      The tag chips come off the result rows: they are classification, not identity,
      and dropping them takes a row from ~120px to 94px, so seven results fit where
@@ -4514,40 +4425,6 @@ body.sbp-pane-resizing iframe {
     display: none;
   }
 
-  /* The header is the only chrome left between the tab bars and the document, so it
-     is worth the trim: a tighter title, and the meta and actions sharing a row when
-     they fit. Seven 2.75rem actions leave a 375px phone ~35px for the meta, which
-     then broke one word per line ("Jul / 05, / 2022") — five lines, taller than
-     letting the actions wrap under it as one row. */
-  .detail-document-header {
-    gap: 0.2rem;
-  }
-
-  .detail-document-header h1 {
-    font-size: 1.25rem;
-  }
-
-  .detail-meta-actions {
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 0 0.35rem;
-  }
-
-  .detail-inline-meta {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 0.25rem 0.6rem;
-  }
-
-  .detail-inline-meta > span {
-    white-space: nowrap;
-  }
-
-  .detail-actions {
-    flex-wrap: nowrap;
-    gap: 0;
-  }
-
   .detail-back {
     flex: 0 0 auto;
     align-self: center;
@@ -4556,13 +4433,79 @@ body.sbp-pane-resizing iframe {
     padding-right: 0.15rem;
   }
 
-  /* Both bars belong to the results list: the filters scope it, and the workspace
-     strip switches, pins, exports and deletes it. With a circular open that list is
-     not on screen, so between them they were taking 160px from the document for
-     controls that act on something the reader cannot see. Back is one tap. */
-  .circulars-screen:has(.circular-workspace.has-detail) .search-controls-bar,
-  .circulars-screen:has(.circular-workspace.has-detail) .workspace-tabs-bar {
+  /* A year's bar would be 9px wide under a thumb; the filters take years typed in. */
+  .band-years {
     display: none;
+  }
+
+  .circulars-band {
+    gap: 0.5rem;
+    padding-block: 0.5rem 0.75rem;
+  }
+
+  .band-top h1 {
+    font-size: 1.375rem;
+  }
+
+  .circular-workspace:not(.has-detail) {
+    padding-top: 0.35rem;
+  }
+
+  /* One line for the heading and its controls; a long workspace name is cut, not wrapped. */
+  .band-top:not(:has(.workspace-create-form)) {
+    flex-wrap: nowrap;
+  }
+
+  .band-top h1 {
+    flex: 0 0 auto;
+  }
+
+  .band-actions .p-button:first-child {
+    flex: 0 1 auto;
+    min-width: 0;
+  }
+
+  .band-actions .p-button-label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  /* The order is chosen with the filters here. */
+  .results-sort,
+  .results-sort.p-select {
+    display: none;
+  }
+
+  /* The unpin button's 44px reach past its column rather than widening it. */
+  .circular-result-item.pinned-result-item {
+    grid-template-columns: 1.5rem minmax(0, 1fr);
+  }
+
+  .pinned-result-item .result-select .p-button {
+    width: 2.75rem;
+    height: 2.75rem;
+    margin: -0.7rem -0.6rem;
+  }
+
+  .circulars-screen .results-toolbar-actions {
+    align-items: center;
+  }
+
+  .results-clear {
+    position: relative;
+  }
+
+  .results-clear::after {
+    content: '';
+    position: absolute;
+    inset: -0.85rem -0.25rem;
+  }
+
+  .sbp-search-field .sbp-search-clear {
+    width: 2.75rem;
+    height: 2.75rem;
+    margin: -0.5rem -0.6rem -0.5rem 0;
   }
 
   /* ---- L4 · EcoData ---- The rows' card layout lives in EcoDataTable.vue, with the table. */
@@ -4614,111 +4557,15 @@ body.sbp-pane-resizing iframe {
     font-size: 1rem;
   }
 
-  /* ---- L3 · Filters behind a toggle ----
-     Five stacked rows of desktop-sized controls made this bar 212px — a quarter of
-     the screen before the first result. Search and submit stay inline; the rest
-     collapse. Not height-guarded: a landscape phone has width to spare and 420px of
-     height, so it needs the row back more than a portrait one does. */
-  .filter-toggle {
-    display: inline-flex;
-    align-items: center;
-    gap: 0.35rem;
-    flex: 0 0 auto;
-    min-height: var(--sbp-control-h);
-    padding: 0 0.7rem;
-    border: 1px solid var(--sbp-border);
-    border-radius: var(--sbp-radius);
-    color: var(--sbp-text);
-    background: var(--sbp-surface);
-    font: inherit;
-    font-size: var(--sbp-fs-sm);
-    cursor: pointer;
-  }
-
-  .filter-toggle.is-open {
-    color: var(--sbp-green-text);
-    border-color: color-mix(in srgb, var(--sbp-green) 40%, var(--sbp-border));
-    background: color-mix(in srgb, var(--sbp-green) 8%, var(--sbp-surface));
-  }
-
-  .filter-toggle-count {
-    display: inline-grid;
-    place-items: center;
-    min-width: 1.25rem;
-    height: 1.25rem;
-    padding: 0 0.3rem;
-    border-radius: var(--sbp-radius-pill);
-    color: #fff;
-    background: var(--sbp-green);
-    font-size: var(--sbp-fs-eyebrow);
-    font-weight: 700;
-  }
-
-  /* The bar sat the form and the Select/CSV pair side by side with no wrapping, which
-     squeezed the form to 229px and orphaned the submit button on a line of its own.
-     The form takes a full row here; the bulk actions take the next one. */
-  .search-controls-bar {
-    flex-wrap: wrap;
-    gap: 0.35rem 0.5rem;
-  }
-
-  .search-controls-form {
-    flex: 1 1 100%;
-    flex-wrap: wrap;
-    gap: 0.45rem;
-  }
-
-  .search-utilities {
-    flex: 1 1 100%;
-    justify-content: flex-end;
-  }
-
-  .search-input-wrap {
-    flex: 1 1 8rem;
-    min-width: 0;
-  }
-
-  .search-filter-group {
-    display: none;
-    grid-template-columns: minmax(0, 1fr);
-    gap: 0.45rem;
-    order: 10;
-    width: 100%;
-  }
-
-  .search-controls-form.filters-open .search-filter-group {
-    display: grid;
-  }
-
-  .search-filter-group .search-select,
-  .search-filter-group .search-select-sm,
-  .search-filter-group .year-range {
-    width: 100%;
-    max-width: none;
-  }
-
-  .search-filter-group .year-range {
-    display: flex;
-    align-items: center;
-    gap: 0.4rem;
-  }
-
-  .search-filter-group .year-input {
-    flex: 1 1 0;
-    min-width: 0;
-  }
-
   /* ---- Fix 3 · 44px tap targets ----
      The glyphs keep their size; the hit area grows around them. */
   .p-button,
-  .sidebar-status,
   .sync-status-button {
     min-width: 2.75rem;
     min-height: 2.75rem;
   }
 
   .p-button.p-button-icon-only,
-  .sidebar-status,
   .sync-status-button {
     width: 2.75rem;
     height: 2.75rem;
@@ -4733,7 +4580,6 @@ body.sbp-pane-resizing iframe {
      their text, and the inline links inside the EcoData cards. The links need a box
      before a height means anything to them. */
   .sbp-filter-pill,
-  .workspace-tab,
   .p-accordionheader {
     min-height: 2.75rem;
   }

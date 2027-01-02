@@ -6,11 +6,17 @@ import { useConfirm } from 'primevue/useconfirm'
 import { useToast } from 'primevue/usetoast'
 import Button from 'primevue/button'
 import Checkbox from 'primevue/checkbox'
-import InputNumber from 'primevue/inputnumber'
 import InputText from 'primevue/inputtext'
+import Menu from 'primevue/menu'
+import type { MenuItem } from 'primevue/menuitem'
 import Message from 'primevue/message'
+import Popover from 'primevue/popover'
 import Select from 'primevue/select'
+import CircularFacets from '@/components/CircularFacets.vue'
+import CircularFilters from '@/components/CircularFilters.vue'
 import CircularResultContent from '@/components/CircularResultContent.vue'
+import CircularSearchField from '@/components/CircularSearchField.vue'
+import YearChart from '@/components/YearChart.vue'
 import { isHeadingTo } from '@/lib/navigation'
 import { useKeepScroll } from '@/lib/useKeepScroll'
 import { useResizablePane } from '@/lib/useResizablePane'
@@ -20,6 +26,7 @@ import {
   downloadBatchZip,
   downloadCsvExport,
   getCircularDepartments,
+  getCircularFacets,
   getCircularSearch,
   getCircularTags,
   getResearchWorkspace,
@@ -28,6 +35,7 @@ import {
   prefetchCircular,
   updateResearchWorkspace,
   unpinWorkspaceCircular,
+  type CircularFacets as Facets,
   type CircularSummary,
   type DepartmentCount,
   type ResearchWorkspace,
@@ -35,7 +43,7 @@ import {
   type TagCount,
 } from '@/lib/api'
 
-// Keep Dialog, Popover, ProgressSpinner, and detail components off the initial /circulars
+// Keep Dialog, ProgressSpinner, and detail components off the initial /circulars
 // critical path until a circular is actually opened.
 const CircularDetailPane = defineAsyncComponent(() => import('@/components/CircularDetailPane.vue'))
 
@@ -76,21 +84,30 @@ const department = ref<string | null>(null)
 const tag = ref<string | null>(null)
 const startYear = ref<number | null>(null)
 const endYear = ref<number | null>(null)
+// The stored statuses to show; none chosen means all.
+const statuses = ref<string[]>([])
 const sortBy = ref('relevance')
 let searchController: AbortController | undefined
+const facets = ref<Facets | null>(null)
+let facetsController: AbortController | undefined
+let facetsKey = ''
 let prefetchTimer: number | undefined
 
 const selectedCircularId = computed(() =>
   route.path.startsWith('/circulars') && typeof route.params.id === 'string' ? route.params.id : '',
 )
-const resultsPane = useResizablePane('sbp:resultsPaneWidth', 320, 224, 640)
+const resultsPane = useResizablePane('sbp:resultsPaneWidth', 352, 224, 640)
 const totalPages = computed(() => Math.max(1, Math.ceil(totalRecords.value / perPage.value)))
-const hasFilters = computed(() => Boolean(query.value.trim() || department.value || tag.value || startYear.value || endYear.value))
-// Phone only: the four scoping controls collapse behind a Filters button, which
-// carries this count so a narrowed search is never silently hidden. The search box
-// stays inline, so the query itself is not counted.
-const activeFilterCount = computed(() => [department.value, tag.value, startYear.value, endYear.value].filter(Boolean).length)
-const filtersOpen = ref(false)
+// Shown on the Filters button, so a narrowed search is never silently hidden. The search box
+// stays in view, so the query itself is not counted.
+const activeFilterCount = computed(() =>
+  [department.value, tag.value, startYear.value, endYear.value, statuses.value.length].filter(Boolean).length)
+const filterPopover = ref<InstanceType<typeof Popover> | null>(null)
+const filterPopoverOpen = ref(false)
+const workspaceMenu = ref<InstanceType<typeof Menu> | null>(null)
+const workspaceMenuOpen = ref(false)
+const listMenu = ref<InstanceType<typeof Menu> | null>(null)
+const listMenuOpen = ref(false)
 const activeWorkspace = computed(() => workspaces.value.find((workspace) => workspace.id === activeWorkspaceId.value) || null)
 const defaultWorkspace = computed(() => workspaces.value.find((workspace) => workspace.is_default) || workspaces.value[0] || null)
 const pinnedCirculars = computed(() => activeWorkspace.value?.pinned_circulars || [])
@@ -100,7 +117,7 @@ const allPageSelected = computed(() => Boolean(searchRows.value.length) && searc
 const canDeleteActiveWorkspace = computed(() => Boolean(activeWorkspace.value && !activeWorkspace.value.is_default))
 
 const sortOptions: SelectOption[] = [
-  { label: 'Relevance', value: 'relevance' },
+  { label: 'Most relevant first', value: 'relevance' },
   { label: 'Newest first', value: 'date' },
 ]
 const departmentOptions = computed<SelectOption[]>(() => [
@@ -109,6 +126,19 @@ const departmentOptions = computed<SelectOption[]>(() => [
     label: `${item.department} (${item.count.toLocaleString()})`, value: item.department || '',
   })),
 ])
+// 0 until the departments answer, and then the heading has its number.
+const corpusTotal = computed(() => departments.value.reduce((sum, item) => sum + item.count, 0))
+// What the shown results answer, which the search box may already have moved on from.
+const searchedFor = ref('')
+const resultsLabel = computed(() => {
+  if (!searchedFor.value && !activeFilterCount.value) return 'Latest circulars'
+  return `${totalRecords.value.toLocaleString()} circular${totalRecords.value === 1 ? '' : 's'}`
+})
+const workspaceLabel = computed(() => {
+  const workspace = activeWorkspace.value
+  if (!workspace) return 'Workspace'
+  return workspace.is_default ? 'Default workspace' : workspace.name
+})
 const tagOptions = computed<SelectOption[]>(() => [
   { label: 'All tags', value: '' },
   ...tags.value.map((item) => ({ label: `${item.tag} (${item.count.toLocaleString()})`, value: item.tag })),
@@ -116,6 +146,7 @@ const tagOptions = computed<SelectOption[]>(() => [
 const filters = computed<SearchFilters>(() => ({
   q: query.value.trim(), start_year: startYear.value, end_year: endYear.value,
   department: department.value || null, sort_by: sortBy.value, tag: tag.value || null,
+  status: statuses.value.join(',') || null,
   page: page.value, per_page: perPage.value,
 }))
 
@@ -123,10 +154,15 @@ function queryString(value: unknown): string {
   return Array.isArray(value) ? String(value[0] || '') : typeof value === 'string' ? value : ''
 }
 
+function parseStatuses(value: unknown): string[] {
+  return typeof value === 'string' && value ? value.split(',') : []
+}
+
 function readRouteFilters() {
   query.value = queryString(route.query.q)
   department.value = queryString(route.query.department) || null
   tag.value = queryString(route.query.tag) || null
+  statuses.value = parseStatuses(queryString(route.query.status))
   startYear.value = Number(queryString(route.query.start_year)) || null
   endYear.value = Number(queryString(route.query.end_year)) || null
   sortBy.value = queryString(route.query.sort_by) || 'relevance'
@@ -139,6 +175,7 @@ function routeHasSearchState(): boolean {
     queryString(route.query.q)
     || queryString(route.query.department)
     || queryString(route.query.tag)
+    || queryString(route.query.status)
     || queryString(route.query.start_year)
     || queryString(route.query.end_year)
     || queryString(route.query.sort_by)
@@ -151,6 +188,7 @@ function applySearchState(state: SearchFilters = {}) {
   query.value = typeof state.q === 'string' ? state.q : ''
   department.value = typeof state.department === 'string' && state.department ? state.department : null
   tag.value = typeof state.tag === 'string' && state.tag ? state.tag : null
+  statuses.value = parseStatuses(state.status)
   startYear.value = Number(state.start_year) || null
   endYear.value = Number(state.end_year) || null
   sortBy.value = typeof state.sort_by === 'string' && state.sort_by ? state.sort_by : 'relevance'
@@ -164,6 +202,7 @@ function routeQuery(): Record<string, string> {
   if (query.value.trim()) result.q = query.value.trim()
   if (department.value) result.department = department.value
   if (tag.value) result.tag = tag.value
+  if (statuses.value.length) result.status = statuses.value.join(',')
   if (startYear.value) result.start_year = String(startYear.value)
   if (endYear.value) result.end_year = String(endYear.value)
   if (sortBy.value !== 'relevance') result.sort_by = sortBy.value
@@ -312,6 +351,28 @@ async function loadOptions() {
   } finally { optionsLoading.value = false }
 }
 
+/**
+ * The counts beside the full list. Asked for apart from the results, which never wait for
+ * them, and not at all while a circular is open, when nothing shows them. A failure leaves the
+ * last counts: they help choose a filter, and every filter works without them.
+ */
+async function loadFacets() {
+  if (selectedCircularId.value) return
+  const { page: _page, per_page: _perPage, sort_by: _sortBy, ...scope } = filters.value
+  const key = JSON.stringify(scope)
+  if (key === facetsKey) return
+  facetsController?.abort()
+  const controller = new AbortController()
+  facetsController = controller
+  facetsKey = key
+  try {
+    const counts = await getCircularFacets(scope, controller.signal)
+    if (controller === facetsController) facets.value = counts
+  } catch {
+    if (controller === facetsController) facetsKey = ''
+  }
+}
+
 async function loadCirculars(resetPage = false, scrollToTop = false) {
   if (resetPage) page.value = 1
   searchController?.abort()
@@ -320,11 +381,14 @@ async function loadCirculars(resetPage = false, scrollToTop = false) {
   const timeout = window.setTimeout(() => controller.abort('timeout'), 30_000)
   loading.value = true
   errorMessage.value = ''
+  void loadFacets()
+  const asked = filters.value.q || ''
   try {
     const response = await getCircularSearch(filters.value, controller.signal)
     if (controller !== searchController) return
     rows.value = response.items
     totalRecords.value = response.total
+    searchedFor.value = asked
     resultsLoaded.value = true
     page.value = response.page
     perPage.value = response.per_page
@@ -489,12 +553,13 @@ async function togglePinned(id: string) {
   }
 }
 
+/** The filters only: clearing them must not take the search words with it. */
 function clearFilters() {
-  query.value = ''
   department.value = null
   tag.value = null
   startYear.value = null
   endYear.value = null
+  statuses.value = []
   sortBy.value = 'relevance'
   void loadCirculars(true, true)
 }
@@ -557,11 +622,52 @@ function handoffWorkspaceToChat() {
   if (activeWorkspace.value) void router.push({ path: '/chat', query: { workspace: activeWorkspace.value.id } })
 }
 
+const workspaceItems = computed<MenuItem[]>(() => [
+  ...workspaces.value.map((workspace) => ({
+    label: workspace.pinned_count ? `${workspace.name} (${workspace.pinned_count} pinned)` : workspace.name,
+    icon: workspace.id === activeWorkspaceId.value ? 'pi pi-check' : 'pi pi-folder',
+    command: () => void openWorkspaceTab(workspace.id),
+  })),
+  { separator: true },
+  { label: 'New workspace', icon: 'pi pi-plus', command: beginCreateWorkspace },
+  {
+    label: 'Delete workspace',
+    icon: 'pi pi-trash',
+    disabled: !canDeleteActiveWorkspace.value || workspaceSaving.value,
+    command: confirmDeleteWorkspace,
+  },
+])
+
+const listItems = computed<MenuItem[]>(() => [
+  { label: 'Ask about this workspace', icon: 'pi pi-comments', disabled: !activeWorkspace.value, command: handoffWorkspaceToChat },
+  { label: selectionMode.value ? 'Stop selecting' : 'Select several', icon: 'pi pi-check-square', command: toggleSelectionMode },
+  { label: 'Export results as CSV', icon: 'pi pi-download', disabled: exportLoading.value, command: () => void exportCsv() },
+])
+
+// Beside an open circular there is room for one button, so it holds both menus.
+const narrowListItems = computed<MenuItem[]>(() => [
+  { label: 'Workspaces', items: workspaceItems.value.filter((item) => !item.separator) },
+  { separator: true },
+  ...listItems.value,
+])
+
+function changeYears(start: number | null, end: number | null) {
+  startYear.value = start
+  endYear.value = end
+  void loadCirculars(true, true)
+}
+
+function applyPopoverFilters() {
+  filterPopover.value?.hide()
+  void loadCirculars(true, true)
+}
+
 function changePage(offset: number) {
   page.value = Math.min(totalPages.value, Math.max(1, page.value + offset))
   void loadCirculars(false, true)
 }
 
+watch(selectedCircularId, (id) => { if (!id) void loadFacets() })
 watch(perPage, () => { if (!loading.value) void loadCirculars(true) })
 watch(activeWorkspaceId, (nextWorkspaceId, previousWorkspaceId) => {
   if (nextWorkspaceId && previousWorkspaceId && nextWorkspaceId !== previousWorkspaceId) {
@@ -594,7 +700,8 @@ onActivated(() => {
     const nextQ = queryString(route.query.q)
     const nextDept = queryString(route.query.department) || null
     const nextTag = queryString(route.query.tag) || null
-    if (nextQ !== query.value || nextDept !== department.value || nextTag !== tag.value) {
+    const nextStatus = queryString(route.query.status)
+    if (nextQ !== query.value || nextDept !== department.value || nextTag !== tag.value || nextStatus !== statuses.value.join(',')) {
       readRouteFilters()
       void loadCirculars()
     }
@@ -607,191 +714,66 @@ onActivated(() => {
 onBeforeUnmount(() => {
   window.clearTimeout(prefetchTimer)
   searchController?.abort()
+  facetsController?.abort()
 })
 </script>
 
 <template>
-  <section class="circulars-screen">
-    <header class="workspace-tabs-bar">
-      <div class="workspace-tabs" role="tablist" aria-label="Research workspaces">
-        <button
-          v-for="workspace in workspaces"
-          :key="workspace.id"
-          type="button"
-          class="workspace-tab"
-          :class="{ active: workspace.id === activeWorkspaceId }"
-          role="tab"
-          :aria-selected="workspace.id === activeWorkspaceId"
-          @click="openWorkspaceTab(workspace.id)"
-        >
-          <i class="pi" :class="workspace.is_default ? 'pi-home' : 'pi-folder'" />
-          <span class="workspace-tab-label">{{ workspace.name }}</span>
-          <span class="workspace-tab-count">{{ workspace.pinned_count.toLocaleString() }}</span>
-        </button>
-
-        <form v-if="creatingWorkspace" class="workspace-create-form workspace-create-tab" @submit.prevent="createWorkspace">
+  <section class="circulars-screen" :class="{ 'is-reading': selectedCircularId }">
+    <header v-if="!selectedCircularId" class="circulars-band">
+      <div class="band-top">
+        <h1>{{ corpusTotal ? `${corpusTotal.toLocaleString()} circulars` : 'Circulars' }}</h1>
+        <form v-if="creatingWorkspace" class="workspace-create-form" @submit.prevent="createWorkspace">
           <InputText v-model="newWorkspaceName" size="small" maxlength="120" placeholder="Workspace name" autofocus />
           <Button icon="pi pi-check" type="submit" size="small" text rounded aria-label="Create workspace" :disabled="!newWorkspaceName.trim()" :loading="workspaceSaving" />
           <Button icon="pi pi-times" type="button" size="small" text rounded severity="secondary" aria-label="Cancel workspace creation" @click="cancelCreateWorkspace" />
         </form>
-
-        <Button v-else icon="pi pi-plus" size="small" text rounded aria-label="Create workspace" @click="beginCreateWorkspace" />
-      </div>
-
-      <div class="workspace-actions">
-        <span class="workspace-pinned-summary"><i class="pi pi-bookmark-fill" />{{ pinnedCirculars.length.toLocaleString() }} pinned</span>
-        <Button label="Chat" icon="pi pi-comments" size="small" text :disabled="!activeWorkspace" @click="handoffWorkspaceToChat" />
-        <Button
-          icon="pi pi-trash"
-          size="small"
-          text
-          rounded
-          severity="danger"
-          aria-label="Delete workspace"
-          :disabled="!canDeleteActiveWorkspace || workspaceSaving"
-          @click="confirmDeleteWorkspace"
-        />
-      </div>
-    </header>
-
-    <section class="search-controls-bar" aria-label="Search controls">
-      <form
-        class="search-controls-form"
-        :class="{ 'filters-open': filtersOpen }"
-        @submit.prevent="loadCirculars(true)"
-      >
-        <span class="sbp-search-field search-input-wrap">
-          <i class="pi pi-search" />
-          <input
-            v-model="query"
-            type="search"
-            placeholder="Reference, title, policy..."
-            aria-label="Search circulars"
-          >
-          <button
-            v-if="query"
-            type="button"
-            class="sbp-search-clear"
-            aria-label="Clear search"
-            title="Clear search"
-            @click="query = ''; loadCirculars(true)"
-          ><i class="pi pi-times" /></button>
-        </span>
-
-        <!-- Phone only: opens the group below. display:none above the phone tier,
-             where the same controls are already inline. -->
-        <button
-          type="button"
-          class="filter-toggle"
-          :class="{ 'is-open': filtersOpen }"
-          :aria-expanded="filtersOpen"
-          aria-label="Filters"
-          @click="filtersOpen = !filtersOpen"
-        >
-          <i class="pi pi-sliders-h" />
-          <span>Filters</span>
-          <span v-if="activeFilterCount" class="filter-toggle-count">{{ activeFilterCount }}</span>
-        </button>
-
-        <!-- display:contents above the phone tier, so the bar stays the single inline
-             row it has always been; a real box that collapses only on phones. -->
-        <div class="search-filter-group">
-          <Select
-            v-model="department"
-            :options="departmentOptions"
-            option-label="label"
-            option-value="value"
-            size="small"
-            placeholder="Department"
-            :loading="optionsLoading"
-            class="search-select"
-            @change="loadCirculars(true)"
+        <div class="band-actions">
+          <Button
+            :label="workspaceLabel"
+            icon="pi pi-bookmark"
+            text
+            title="Workspaces"
+            aria-haspopup="menu"
+            :aria-expanded="workspaceMenuOpen"
+            @click="workspaceMenu?.toggle($event)"
           />
-
-          <Select
-            v-model="tag"
-            :options="tagOptions"
-            option-label="label"
-            option-value="value"
-            size="small"
-            placeholder="Tag"
-            :loading="optionsLoading"
-            class="search-select search-select-sm"
-            @change="loadCirculars(true)"
-          />
-
-          <span class="year-range">
-            <InputNumber
-              v-model="startYear"
-              size="small"
-              :use-grouping="false"
-              :min="1900"
-              :max="2100"
-              placeholder="From"
-              class="year-input"
-            />
-            <span class="year-sep">–</span>
-            <InputNumber
-              v-model="endYear"
-              size="small"
-              :use-grouping="false"
-              :min="1900"
-              :max="2100"
-              placeholder="To"
-              class="year-input"
-            />
-          </span>
-
-          <Select
-            v-model="sortBy"
-            :options="sortOptions"
-            option-label="label"
-            option-value="value"
-            size="small"
-            class="search-select"
-            @change="loadCirculars(true)"
+          <Button
+            icon="pi pi-ellipsis-h"
+            text
+            aria-label="More actions"
+            title="More actions"
+            :loading="exportLoading"
+            aria-haspopup="menu"
+            :aria-expanded="listMenuOpen"
+            @click="listMenu?.toggle($event)"
           />
         </div>
-
+      </div>
+      <form class="results-search" role="search" @submit.prevent="loadCirculars(true, true)">
+        <CircularSearchField v-model="query" @clear="loadCirculars(true, true)" />
         <Button
-          type="submit"
-          icon="pi pi-search"
-          size="small"
-          :loading="loading"
-          aria-label="Search"
-          title="Search"
-        />
-
-        <Button
-          v-if="hasFilters"
-          icon="pi pi-filter-slash"
-          size="small"
-          text
-          rounded
-          aria-label="Clear all filters"
-          title="Clear all filters"
           type="button"
-          @click="clearFilters"
+          icon="pi pi-sliders-h"
+          outlined
+          severity="secondary"
+          class="results-filter"
+          :class="{ 'has-filters': activeFilterCount }"
+          :aria-label="activeFilterCount ? `Filters, ${activeFilterCount} on` : 'Filters'"
+          :title="activeFilterCount ? `Filters, ${activeFilterCount} on` : 'Filters'"
+          aria-haspopup="dialog"
+          :aria-expanded="filterPopoverOpen"
+          @click="filterPopover?.toggle($event)"
         />
       </form>
-
-      <div class="search-utilities">
-        <Button
-          :label="selectionMode ? 'Done' : 'Select'"
-          icon="pi pi-check-square"
-          size="small"
-          text
-          :title="selectionMode ? 'Exit selection mode' : 'Select circulars'"
-          @click="toggleSelectionMode"
-        />
-        <Button label="CSV" icon="pi pi-download" size="small" text title="Export CSV" :loading="exportLoading" @click="exportCsv" />
-        <!-- Both act on the ticked set, so they appear with one rather than sitting
-             greyed out. `selectedIds` is emptied when selection mode closes, so its
-             length is the only condition needed. -->
-        <Button v-if="selectedIds.length" :label="zipProgress || 'ZIP'" icon="pi pi-file-zip" size="small" text title="Download selected as ZIP" :loading="zipLoading" @click="downloadSelectedZip" />
-        <Button v-if="selectedIds.length" label="Chat" icon="pi pi-comments" size="small" text title="Open selected in Chat" @click="handoffToChat" />
-      </div>
-    </section>
+      <YearChart
+        class="band-years"
+        :years="facets?.years ?? []"
+        :start="startYear"
+        :end="endYear"
+        @change="changeYears"
+      />
+    </header>
 
     <section
       class="circular-workspace"
@@ -799,7 +781,67 @@ onBeforeUnmount(() => {
       :style="{ '--results-pane-width': `${resultsPane.size.value}px` }"
     >
       <main class="circular-results-pane">
-        <Message v-if="errorMessage" severity="error" :closable="false">{{ errorMessage }}</Message>
+        <div class="results-head">
+          <div v-if="!selectedCircularId" class="results-line">
+            <span aria-live="polite">
+              <template v-if="resultsLoaded">
+                <strong>{{ resultsLabel }}</strong><template v-if="searchedFor"> closest to “{{ searchedFor }}”</template>
+              </template>
+              <template v-else>Searching…</template>
+            </span>
+            <button v-if="activeFilterCount" type="button" class="results-clear" @click="clearFilters">Clear filters</button>
+            <!-- Without search words there is nothing to be relevant to, and it is always by date. -->
+            <Select
+              v-if="query.trim()"
+              v-model="sortBy"
+              :options="sortOptions"
+              option-label="label"
+              option-value="value"
+              size="small"
+              aria-label="Sort by"
+              class="results-sort"
+              @change="loadCirculars(true, true)"
+            />
+            <span v-else class="results-sort">Newest first</span>
+          </div>
+          <template v-else>
+            <form class="results-search" @submit.prevent="loadCirculars(true, true)">
+              <CircularSearchField v-model="query" @clear="loadCirculars(true, true)" />
+              <Button
+                type="button"
+                icon="pi pi-sliders-h"
+                outlined
+                severity="secondary"
+                class="results-filter"
+                :class="{ 'has-filters': activeFilterCount }"
+                :aria-label="activeFilterCount ? `Filters, ${activeFilterCount} on` : 'Filters'"
+                :title="activeFilterCount ? `Filters, ${activeFilterCount} on` : 'Filters'"
+                aria-haspopup="dialog"
+                :aria-expanded="filterPopoverOpen"
+                @click="filterPopover?.toggle($event)"
+              />
+            </form>
+            <form v-if="creatingWorkspace" class="workspace-create-form" @submit.prevent="createWorkspace">
+              <InputText v-model="newWorkspaceName" size="small" maxlength="120" placeholder="Workspace name" autofocus />
+              <Button icon="pi pi-check" type="submit" size="small" text rounded aria-label="Create workspace" :disabled="!newWorkspaceName.trim()" :loading="workspaceSaving" />
+              <Button icon="pi pi-times" type="button" size="small" text rounded severity="secondary" aria-label="Cancel workspace creation" @click="cancelCreateWorkspace" />
+            </form>
+            <div class="results-summary">
+              <span aria-live="polite">{{ resultsLoaded ? `${totalRecords.toLocaleString()} circular${totalRecords === 1 ? '' : 's'}` : 'Searching…' }}</span>
+              <button
+                type="button"
+                class="results-workspace"
+                aria-haspopup="menu"
+                :aria-expanded="listMenuOpen"
+                title="Workspaces and list actions"
+                @click="listMenu?.toggle($event)"
+              >
+                <span>{{ activeWorkspace?.name || 'Workspace' }}</span><i class="pi pi-angle-down" />
+              </button>
+            </div>
+          </template>
+          <Message v-if="errorMessage" severity="error" :closable="false">{{ errorMessage }}</Message>
+        </div>
         <div ref="resultsListRef" class="circular-result-list" :class="{ loading }">
           <section v-if="pinnedCirculars.length" class="pinned-results-section" aria-label="Pinned circulars">
 
@@ -829,8 +871,8 @@ onBeforeUnmount(() => {
               </span>
               <CircularResultContent
                 :circular="circular"
-                :show-snippet="true"
-                :max-tags="selectedCircularId ? 1 : 3"
+                :compact="Boolean(selectedCircularId)"
+                :max-tags="0"
               />
             </button>
           </section>
@@ -851,21 +893,23 @@ onBeforeUnmount(() => {
             </span>
             <CircularResultContent
               :circular="row"
-              :show-snippet="true"
-              :max-tags="selectedCircularId ? 1 : 3"
+              :compact="Boolean(selectedCircularId)"
+              :max-tags="0"
             />
           </button>
-          <div v-if="!loading && !pinnedCirculars.length && !searchRows.length" class="empty-table-state"><i class="pi pi-search" /><strong>No circulars found</strong><span>Adjust the filters and try again.</span></div>
+          <div v-if="!loading && resultsLoaded && !rows.length && !errorMessage" class="empty-table-state"><i class="pi pi-search" /><strong>No circulars found</strong><span>Adjust the filters and try again.</span></div>
         </div>
 
         <div class="results-toolbar">
-          <div class="results-count">
-            <template v-if="resultsLoaded"><strong>{{ totalRecords.toLocaleString() }}</strong><span> results</span></template>
-            <span v-else>Searching…</span>
-          </div>
           <div class="results-toolbar-actions">
             <Checkbox v-if="selectionMode" :model-value="allPageSelected" binary aria-label="Select page" :disabled="!searchRows.length" @update:model-value="togglePageSelection" />
             <span v-if="selectionMode && selectedIds.length">{{ selectedIds.length }} selected</span>
+            <span v-else-if="selectionMode && !selectedCircularId">Tick the circulars you want</span>
+            <template v-if="selectedIds.length">
+              <Button label="Ask" icon="pi pi-comments" size="small" :text="Boolean(selectedCircularId)" title="Ask about the selected circulars" @click="handoffToChat" />
+              <Button :label="zipProgress || 'ZIP'" icon="pi pi-file-zip" size="small" text title="Download selected as ZIP" :loading="zipLoading" @click="downloadSelectedZip" />
+            </template>
+            <Button v-if="selectionMode && !selectedCircularId" label="Done" size="small" text severity="secondary" @click="toggleSelectionMode" />
             <div class="results-pagination">
               <Button icon="pi pi-angle-left" text rounded aria-label="Previous page" :disabled="page <= 1 || loading" @click="changePage(-1)" />
               <span v-if="resultsLoaded">Page {{ page }} of {{ totalPages }}</span>
@@ -874,6 +918,20 @@ onBeforeUnmount(() => {
           </div>
         </div>
       </main>
+
+      <CircularFacets
+        v-if="!selectedCircularId"
+        v-model:department="department"
+        v-model:tag="tag"
+        v-model:statuses="statuses"
+        v-model:start-year="startYear"
+        v-model:end-year="endYear"
+        :facets="facets"
+        :tags="tagOptions"
+        :total="totalRecords"
+        :searching="Boolean(searchedFor)"
+        @search="loadCirculars(true, true)"
+      />
 
       <div
         v-if="selectedCircularId"
@@ -895,5 +953,29 @@ onBeforeUnmount(() => {
         @toggle-pin="togglePinned(selectedCircularId)"
       />
     </section>
+
+    <Popover ref="filterPopover" @show="filterPopoverOpen = true" @hide="filterPopoverOpen = false">
+      <form class="filter-popover" @submit.prevent="applyPopoverFilters">
+        <CircularFilters
+          v-model:department="department"
+          v-model:tag="tag"
+          v-model:statuses="statuses"
+          v-model:start-year="startYear"
+          v-model:end-year="endYear"
+          v-model:sort-by="sortBy"
+          :departments="departmentOptions"
+          :tags="tagOptions"
+          :sorts="sortOptions"
+          :loading="optionsLoading"
+          @search="loadCirculars(true)"
+        />
+        <div class="filter-popover-actions">
+          <Button type="button" label="Clear all" text severity="secondary" :disabled="!activeFilterCount" @click="clearFilters" />
+          <Button type="submit" label="Done" />
+        </div>
+      </form>
+    </Popover>
+    <Menu ref="workspaceMenu" :model="workspaceItems" popup @show="workspaceMenuOpen = true" @hide="workspaceMenuOpen = false" />
+    <Menu ref="listMenu" :model="selectedCircularId ? narrowListItems : listItems" popup @show="listMenuOpen = true" @hide="listMenuOpen = false" />
   </section>
 </template>

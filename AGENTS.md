@@ -386,7 +386,8 @@ sbpeye dry-run --dept bprd --year 2025  # Preview what would be scraped
 ### API Routes
 | Method | Path | Description |
 |--------|------|-------------|
-| GET | `/api/circulars/search` | Hybrid search. Query: `q`, `tag`, `department`, `start_year`, `end_year`, `sort_by`, `source` (circulars/laws/all, default circulars), `doc_type` |
+| GET | `/api/circulars/search` | Hybrid search. Query: `q`, `tag`, `department`, `start_year`, `end_year`, `sort_by`, `status` (comma list of active/amended/superseded/cancelled), `source` (circulars/laws/all, default circulars), `doc_type`. A department is matched by its whole name here, in the facets and in the CSV |
+| GET | `/api/circulars/facets` | Counts for the results page's filters: per year, department and status. Same filters as search; each count leaves its own filter out. With words it counts only the closest matches, which is what search ranks. Pinned by `tests/test_search_facets.py` |
 | GET | `/api/laws` | List or search laws & regulations. Query: `q`, `doc_type`, `parent_id`, `top_level`, `include_delisted` |
 | GET | `/api/laws/types` | Document-type facets with counts |
 | GET | `/api/laws/most_cited` | Top-level documents ranked by distinct citing circulars (parts roll up to their container; a circular-backed row's own circular is excluded). Query: `limit` (default 12). Feeds the laws landing page |
@@ -416,7 +417,7 @@ sbpeye dry-run --dept bprd --year 2025  # Preview what would be scraped
 | GET | `/api/ecodata/pdf_summary` | PDF summary for EcoData |
 | GET | `/api/sbp_news` | Scrape SBP homepage news |
 | GET | `/api/pdf_preview` | PDF preview |
-| GET | `/api/circulars/export_csv` | Export search results as CSV |
+| GET | `/api/circulars/export_csv` | Export search results as CSV. Same filters as search |
 | POST | `/api/circulars/batch_download` | Download multiple circulars as ZIP |
 | POST | `/api/chat` | Send chat message with circular context |
 | GET | `/api/chat/sessions` | Every workspace, then the newest conversations. Query: `limit` (default 50) |
@@ -514,8 +515,7 @@ cd frontend && npm run typecheck  # TypeScript type checking
 - A circular's status comes from its relationships through `circular_status.recompute_statuses`, and
   from nowhere else. `clarifies` changes nothing, so it leaves a circular Active. An edge counts only if `can_change` allows it: not from itself, and not from a
   circular of an earlier **year**. It compares years because stored dates are often wrong within
-  one. Links are harvested only from inside the letter, because SBP answers some circular
-  addresses with its list of circulars. Pinned by `tests/test_circular_status.py`
+  one. Links are harvested only from inside the letter. Pinned by `tests/test_circular_status.py`
 - The FTS5 keyword index (`circulars_fts`) is maintained at the application layer, not via SQL triggers — any code path that changes a circular's or attachment's text must call `index_circular_fts(db, circular)` (search.py) alongside the existing ChromaDB write, or the circular won't surface in keyword search
 - `document_structure.py` puts the heading path and clause numbers on every checklist unit. An
   annexure's title sits above all of its sections, because the title can carry the rule: under
@@ -633,7 +633,12 @@ point of display and leave the stored value alone.
    so search, identity and export see SBP's text. Every user-facing title goes through
    `displayTitle()`; the admin console shows the raw title, since operators reconcile against
    sbp.org.pk. A title SBP itself mis-cased in mixed case ("(Ifrs 9)") is left alone.
-3. **Annexure links that only work with JavaScript** — circular pages publish links such as
+3. **Wrong-case addresses answer with the list of circulars** — slugs are case-sensitive, and an
+   unknown one gets a 200 and the newest circulars. SBP's own list links
+   `DFIs-and-ecid-circular-no-1-of-2011`, which exists only in lowercase. `fetch_page_cached`
+   retries in lowercase and otherwise raises, and `extract_sbp_text` reads no text from the list
+   (`is_circular_list`). Pinned by `tests/test_circular_list_page.py`.
+4. **Annexure links that only work with JavaScript** — circular pages publish links such as
    `/assets/document/X.pdf`, which answer 200 with SBP's home page, and `circular-inner.js`
    rewrites them to `/assets/documents/circulars/X.pdf` in the reader's browser.
    `_attachment_candidates` (`scraper/circulars.py`) applies the same rules at download, then

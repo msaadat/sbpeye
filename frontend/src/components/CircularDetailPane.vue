@@ -4,6 +4,8 @@ import { useRouter } from 'vue-router'
 import { useToast } from 'primevue/usetoast'
 import Button from 'primevue/button'
 import Dialog from 'primevue/dialog'
+import Menu from 'primevue/menu'
+import type { MenuItem } from 'primevue/menuitem'
 import Message from 'primevue/message'
 import Popover from 'primevue/popover'
 import ProgressSpinner from 'primevue/progressspinner'
@@ -18,8 +20,6 @@ import {
   type CircularAttachment,
   type GenerationAction,
   type GenerationFeature,
-  type CircularRelationship,
-  type CircularRelationshipTarget,
   type CircularSourceContent,
   type LawSummary,
 } from '@/lib/api'
@@ -27,18 +27,17 @@ import { useResizablePane } from '@/lib/useResizablePane'
 import { circularStanding, standingLabel } from '@/lib/circularStatus'
 import { displayTitle } from '@/lib/displayTitle'
 import { machineReadNote } from '@/lib/machineRead'
-import { formatDate } from '@/lib/formatDate'
+import { formatLongDate } from '@/lib/formatDate'
+import { splitEntities } from '@/lib/keyFigures'
 import { useAiGeneration } from '@/lib/useAiGeneration'
 import { ADMIN_ONLY_EMPTY_HINT, adminOnlyHint, adminOnlyLabel } from '@/lib/adminOnly'
 import { useCurrentUser } from '@/lib/useCurrentUser'
-import RelationshipGroups, {
-  type RelationGroup,
-} from '@/components/RelationshipGroups.vue'
+import KeyFigures from '@/components/KeyFigures.vue'
+import LineageTimeline from '@/components/LineageTimeline.vue'
 import RegulatoryValueList from '@/components/RegulatoryValueList.vue'
 
-// Collapsed on arrival, and it drags marked + DOMPurify (84 KB) in behind it, so an
-// eager import would put a parser for text nobody has asked to see yet on the landing
-// route's critical path.
+// It drags marked + DOMPurify (84 KB) in behind it, and most circulars have no summary, so
+// the parser is fetched only for one that does.
 const SummarySection = defineAsyncComponent(() => import('@/components/SummarySection.vue'))
 const PdfPreviewDialog = defineAsyncComponent(() => import('@/components/PdfPreviewDialog.vue'))
 const CircularGraph = defineAsyncComponent(() => import('@/components/CircularGraph.vue'))
@@ -73,8 +72,19 @@ watch(graphVisible, visible => { if (visible) graphFocusLabel.value = null })
 const graphHeader = computed(
   () => `Related — ${graphFocusLabel.value || circular.value?.reference || displayTitle(circular.value?.title) || ''}`,
 )
+const moreMenu = ref<InstanceType<typeof Menu> | null>(null)
+const moreMenuOpen = ref(false)
+let moreButton: HTMLElement | null = null
 const detailTab = ref<'document' | 'details'>('document')
 const detailRail = useResizablePane('sbp:detailRailWidth', 336, 240, 480, { reverse: true })
+const DETAILS_OPEN_KEY = 'sbp:detailRailOpen'
+const detailsOpen = ref(localStorage.getItem(DETAILS_OPEN_KEY) !== 'false')
+
+function toggleDetails() {
+  detailsOpen.value = !detailsOpen.value
+  localStorage.setItem(DETAILS_OPEN_KEY, String(detailsOpen.value))
+}
+
 let loadController: AbortController | null = null
 let loadEpoch = 0
 
@@ -86,78 +96,20 @@ const generationFeatures: Array<{ feature: GenerationFeature; label: string; ico
   { feature: 'entities', label: 'Regulatory Values', icon: 'pi pi-percentage' },
 ]
 
-const entityCount = computed(() => circular.value?.entities?.length ?? 0)
+const values = computed(() => splitEntities(circular.value?.entities ?? []))
+
+const headerFacts = computed(() => {
+  const { reference, department, date } = circular.value ?? {}
+  // "BPRD Circular No. 05 of 2024" already names its department; an older one may not.
+  const named = department && reference?.startsWith(department)
+  return [reference, named ? '' : department, formatLongDate(date)].filter(Boolean).join(' · ')
+})
 
 const sourceUrl = computed(() => source.value?.url || circular.value?.url || '')
 const sourceWebsiteUrl = computed(() => source.value?.original_url || circular.value?.url || source.value?.url || '')
 const isPdf = computed(() => source.value?.type === 'pdf' || sourceUrl.value.toLowerCase().split('?', 1)[0].endsWith('.pdf'))
 
-function relationshipLabel(value?: string | null): string {
-  return (value || 'Related').replace(/[_-]+/g, ' ').replace(/\b\w/g, (match) => match.toUpperCase())
-}
-
-const INCOMING_LABELS: Record<string, string> = {
-  supersedes: 'Superseded by',
-  amends: 'Amended by',
-  cancels: 'Cancelled by',
-  clarifies: 'Clarified by',
-  adds_to: 'Added to by',
-}
-
-const TYPE_ORDER = ['supersedes', 'amends', 'cancels', 'clarifies', 'adds_to']
 const CONSOLIDATION_RELATION_TYPES = new Set(['amends', 'adds_to'])
-
-function relationTarget(relation: CircularRelationship, direction: 'outgoing' | 'incoming'): CircularRelationshipTarget | null {
-  return direction === 'incoming' ? relation.source || null : relation.target || null
-}
-
-function unresolvedReference(relation: CircularRelationship, direction: 'outgoing' | 'incoming'): string {
-  return direction === 'incoming'
-    ? relation.source_id || 'Unresolved source circular'
-    : relation.target_reference || relation.target_id || 'Unresolved target circular'
-}
-
-function buildGroups(relations: CircularRelationship[], direction: 'outgoing' | 'incoming'): RelationGroup[] {
-  const groups = new Map<string, RelationGroup>()
-  for (const relation of relations) {
-    const type = relation.type || 'related'
-    const key = `${direction}:${type}`
-    let group = groups.get(key)
-    if (!group) {
-      group = {
-        key,
-        direction,
-        type,
-        label: direction === 'incoming' ? INCOMING_LABELS[type] ?? relationshipLabel(type) : relationshipLabel(type),
-        items: [],
-      }
-      groups.set(key, group)
-    }
-    const target = relationTarget(relation, direction)
-    group.items.push({
-      id: target?.id ?? null,
-      label: target?.reference || displayTitle(target?.title) || unresolvedReference(relation, direction),
-    })
-  }
-  return [...groups.values()]
-}
-
-const relationshipGroups = computed<RelationGroup[]>(() => {
-  const relationships = circular.value?.relationships
-  if (!relationships) return []
-  const groups = [
-    ...buildGroups(relationships.outgoing, 'outgoing'),
-    ...buildGroups(relationships.incoming, 'incoming'),
-  ]
-  const rank = (type?: string) => {
-    const index = TYPE_ORDER.indexOf(type || '')
-    return index === -1 ? TYPE_ORDER.length : index
-  }
-  return groups.sort((a, b) => {
-    if (a.direction !== b.direction) return a.direction === 'outgoing' ? -1 : 1
-    return rank(a.type) - rank(b.type)
-  })
-})
 
 function openRelationship(id?: string | null) {
   if (!id) return
@@ -246,7 +198,8 @@ const hasIntelligence = computed(() =>
   Boolean(
     circular.value?.summary ||
       hasRelationships.value ||
-      entityCount.value ||
+      circular.value?.entities?.length ||
+      circular.value?.tags?.length ||
       // Regulations cited are deterministic — URL scans and SBP's own listing, no model
       // involved — so a circular with no AI pass must still show them rather than fall
       // through to "No AI analysis yet". Attachments are in here for the same reason.
@@ -274,6 +227,57 @@ const { activeJob, generate: startGeneration, stop: stopPolling } = useAiGenerat
   refresh: refreshCircular,
   subject: 'circular',
 })
+
+const moreItems = computed<MenuItem[]>(() => [
+  {
+    label: 'View on SBP website',
+    icon: 'pi pi-external-link',
+    url: sourceWebsiteUrl.value,
+    target: '_blank',
+    visible: Boolean(sourceWebsiteUrl.value),
+  },
+  {
+    label: 'Relationship graph',
+    icon: 'pi pi-sitemap',
+    visible: hasRelationships.value,
+    command: () => { graphVisible.value = true },
+  },
+  {
+    label: 'Consolidated view',
+    icon: 'pi pi-history',
+    visible: hasConsolidationChain.value,
+    command: () => { consolidatedVisible.value = true },
+  },
+  {
+    label: 'Checklist in Excel',
+    icon: 'pi pi-file-excel',
+    visible: Boolean(circular.value?.compliance_checklist),
+    disabled: exportingChecklist.value,
+    command: () => void exportChecklist(),
+  },
+  { separator: true },
+  {
+    label: isAdmin.value ? 'Refresh from SBP' : adminOnlyLabel('Refresh from SBP'),
+    icon: 'pi pi-refresh',
+    disabled: !isAdmin.value || refreshingSource.value,
+    command: () => void refreshFromSbp(),
+  },
+  {
+    label: isAdmin.value ? 'Generate AI analysis' : adminOnlyLabel('Generate AI analysis'),
+    icon: 'pi pi-sparkles',
+    disabled: !isAdmin.value,
+    // After this click has finished: the popover closes on any click outside itself, and
+    // the one that chose this item is still on its way up the document.
+    command: ({ originalEvent }) => {
+      window.setTimeout(() => generationPopover.value?.show(originalEvent, moreButton))
+    },
+  },
+])
+
+function toggleMore(event: MouseEvent) {
+  moreButton = event.currentTarget as HTMLElement
+  moreMenu.value?.toggle(event)
+}
 
 function generate(feature: GenerationAction) {
   generationPopover.value?.hide()
@@ -387,8 +391,20 @@ watch(() => props.id, () => void loadCircular())
     <Message v-else-if="errorMessage && !circular" severity="error" :closable="false">{{ errorMessage }}</Message>
 
     <div v-else-if="circular" class="detail-pane-layout" :class="{ 'is-loading': loading }">
-      <header class="detail-document-header">
-        <div class="detail-header-topline">
+      <header class="doc-header">
+        <div class="doc-heading">
+          <p class="doc-meta">
+            <span
+              v-if="circular.status"
+              class="status-chip"
+              :class="`status-${circularStanding(circular.status)}`"
+            >{{ standingLabel(circular.status) }}</span>
+            <span>{{ headerFacts }}</span>
+          </p>
+          <h1>{{ displayTitle(circular.title) }}</h1>
+        </div>
+
+        <div class="doc-actions">
           <!-- Phone only: on that tier the detail replaces the results list rather
                than sitting under it, so leaving is "back", not "close". The X is
                hidden there and this takes its place; both clear the selection. -->
@@ -396,122 +412,43 @@ watch(() => props.id, () => void loadCircular())
             <i class="pi pi-arrow-left" />
             <span>Results</span>
           </button>
-          <div class="detail-badges">
-            <span v-if="circular.reference" class="detail-eyebrow">{{ circular.reference }}</span>
-            <span
-              v-if="circular.status"
-              class="status-chip"
-              :class="`status-${circularStanding(circular.status)}`"
-            >
-              <span class="status-dot" />{{ standingLabel(circular.status) }}
-            </span>
-            <span v-for="item in circular.tags" :key="item" class="intelligence-pill tag-pill header-tag-pill">{{ item }}</span>
-          </div>
-          <Button icon="pi pi-times" text rounded class="detail-close" aria-label="Close circular" title="Close" @click="emit('close')" />
+          <Button class="doc-ask" label="Ask" icon="pi pi-comments" title="Ask about this circular" @click="handoffToChat" />
+          <Button
+            :label="isPinned ? 'Pinned' : 'Pin'"
+            :icon="isPinned ? 'pi pi-bookmark-fill' : 'pi pi-bookmark'"
+            outlined
+            severity="secondary"
+            :loading="pinPending"
+            :aria-pressed="isPinned"
+            :title="isPinned ? 'Unpin circular' : 'Pin circular'"
+            @click="emit('toggle-pin')"
+          />
+          <Button v-if="isPdf" label="PDF" icon="pi pi-file-pdf" outlined severity="secondary" title="Preview PDF" @click="pdfDialogVisible = true" />
+          <Button
+            class="doc-details-toggle"
+            label="Details"
+            outlined
+            severity="secondary"
+            :aria-pressed="detailsOpen"
+            :title="detailsOpen ? 'Hide the details panel' : 'Show the details panel'"
+            @click="toggleDetails"
+          />
+          <Button
+            icon="pi pi-ellipsis-h"
+            outlined
+            severity="secondary"
+            class="doc-more"
+            :loading="refreshingSource || exportingChecklist"
+            aria-label="More actions"
+            title="More actions"
+            aria-haspopup="menu"
+            :aria-expanded="moreMenuOpen"
+            @click="toggleMore"
+          />
+          <Menu ref="moreMenu" :model="moreItems" popup @show="moreMenuOpen = true" @hide="moreMenuOpen = false" />
+          <Button icon="pi pi-times" text severity="secondary" class="detail-close" aria-label="Close circular" title="Close" @click="emit('close')" />
         </div>
-        <h1>{{ displayTitle(circular.title) }}</h1>
-        <div class="detail-meta-actions">
-          <div class="detail-inline-meta">
-            <!-- Phone only; see .detail-meta-status. -->
-            <span
-              v-if="circular.status"
-              class="status-chip detail-meta-status"
-              :class="`status-${circularStanding(circular.status)}`"
-            >
-              <span class="status-dot" />{{ standingLabel(circular.status) }}
-            </span>
-            <span v-if="circular.department"><i class="pi pi-building" /> {{ circular.department }}</span>
-            <span v-if="circular.date"><i class="pi pi-calendar" /> {{ formatDate(circular.date) }}</span>
-          </div>
-          <div class="detail-actions">
-            <span
-              class="admin-gate"
-              :title="isAdmin
-                ? (activeJob ? `Generating ${activeJob.feature}` : 'Generate AI analysis')
-                : adminOnlyHint('AI analysis')"
-            >
-              <Button
-                icon="pi pi-sparkles"
-                text
-                rounded
-                severity="help"
-                :loading="Boolean(activeJob)"
-                :disabled="!isAdmin"
-                :aria-label="isAdmin ? 'Generate AI analysis' : adminOnlyLabel('Generate AI analysis')"
-                @click="generationPopover?.toggle($event)"
-              />
-            </span>
-            <Button
-              :icon="isPinned ? 'pi pi-bookmark-fill' : 'pi pi-bookmark'"
-              text
-              rounded
-              severity="secondary"
-              :loading="pinPending"
-              :aria-label="isPinned ? 'Unpin circular' : 'Pin circular'"
-              :title="isPinned ? 'Unpin circular' : 'Pin circular'"
-              @click="emit('toggle-pin')"
-            />
-            <Button v-if="isPdf" icon="pi pi-file-pdf" text rounded severity="danger" aria-label="Preview PDF" title="Preview PDF" @click="pdfDialogVisible = true" />
-            <Button
-              v-if="circular.compliance_checklist"
-              icon="pi pi-file-excel"
-              text
-              rounded
-              severity="success"
-              :loading="exportingChecklist"
-              aria-label="Open checklist Excel file"
-              title="Open checklist Excel file"
-              @click="exportChecklist"
-            />
-            <Button
-              v-if="sourceWebsiteUrl"
-              as="a"
-              :href="sourceWebsiteUrl"
-              target="_blank"
-              rel="noopener noreferrer"
-              icon="pi pi-external-link"
-              text
-              rounded
-              severity="info"
-              aria-label="View on SBP website"
-              title="View on SBP website"
-            />
-            <span class="admin-gate" :title="isAdmin ? 'Refresh local copy from SBP' : adminOnlyHint('Refreshing from SBP')">
-              <Button
-                icon="pi pi-refresh"
-                text
-                rounded
-                severity="secondary"
-                :loading="refreshingSource"
-                :disabled="!isAdmin"
-                :aria-label="isAdmin ? 'Refresh from SBP' : adminOnlyLabel('Refresh from SBP')"
-                @click="refreshFromSbp"
-              />
-            </span>
-            <Button
-              v-if="hasRelationships"
-              icon="pi pi-sitemap"
-              text
-              rounded
-              severity="secondary"
-              aria-label="View relationship graph"
-              title="Related circulars"
-              @click="graphVisible = true"
-            />
-            <Button
-              v-if="hasConsolidationChain"
-              icon="pi pi-history"
-              text
-              rounded
-              severity="warn"
-              aria-label="View consolidated chain"
-              title="Consolidated view of the amendment and addendum chain"
-              @click="consolidatedVisible = true"
-            />
-            <span class="detail-actions-sep" aria-hidden="true" />
-            <Button icon="pi pi-comments" text rounded severity="contrast" aria-label="Open in chat" title="Open in chat" @click="handoffToChat" />
-          </div>
-        </div>
+
         <div v-if="activeJob" class="generation-progress" role="status">
           <i class="pi pi-sparkles" />
           Generating {{ activeJob.feature === 'all' ? 'all AI analysis' : activeJob.feature }} in the background
@@ -567,7 +504,7 @@ watch(() => props.id, () => void loadCircular())
           :class="{ active: detailTab === 'document' }"
           @click="detailTab = 'document'"
         >
-          <i class="pi pi-file" />Document
+          Letter
         </button>
         <button
           type="button"
@@ -576,15 +513,15 @@ watch(() => props.id, () => void loadCircular())
           :class="{ active: detailTab === 'details' }"
           @click="detailTab = 'details'"
         >
-          <i class="pi pi-sparkles" />Details
+          Details
         </button>
       </div>
 
-      <div class="detail-body" :data-tab="detailTab" :style="{ '--detail-rail-width': `${detailRail.size.value}px` }">
+      <div class="detail-body" :class="{ 'details-hidden': !detailsOpen }" :data-tab="detailTab" :style="{ '--detail-rail-width': `${detailRail.size.value}px` }">
         <div class="detail-main">
           <section
             v-if="sourceLoading || sourceError || (source?.type === 'html' && source.content) || isPdf"
-            class="detail-section source-section"
+            class="source-section"
             :class="{ 'is-loading': sourceLoading && Boolean(source) }"
           >
             <Message v-if="sourceError" severity="warn" :closable="false">{{ sourceError }}</Message>
@@ -596,7 +533,7 @@ watch(() => props.id, () => void loadCircular())
               <i class="pi pi-file-pdf" /><span><strong>PDF source</strong><small>Open the document preview</small></span><i class="pi pi-angle-right" />
             </button>
           </section>
-          <div v-else class="detail-section detail-source-empty">
+          <div v-else class="detail-source-empty">
             <i class="pi pi-file-o" />
             <span>No source content available for this circular.</span>
           </div>
@@ -606,30 +543,31 @@ watch(() => props.id, () => void loadCircular())
           class="pane-resizer detail-resizer"
           role="separator"
           aria-orientation="vertical"
-          aria-label="Resize intelligence panel"
+          aria-label="Resize details panel"
           :class="{ resizing: detailRail.resizing.value }"
           @pointerdown="detailRail.startDrag"
           @dblclick="detailRail.resetToDefault"
         />
 
-        <aside class="detail-rail" aria-label="Circular intelligence">
+        <aside class="detail-rail" aria-label="Circular details">
           <template v-if="hasIntelligence">
-          <SummarySection v-if="circular.summary" :summary="circular.summary" />
+          <KeyFigures
+            v-if="values.figures.length || values.dates.length"
+            :figures="values.figures"
+            :dates="values.dates"
+          />
 
-          <section
-            v-if="circular.relationships.outgoing.length || circular.relationships.incoming.length"
-            class="detail-section intelligence-section"
-          >
-            <div class="pill-group">
-              <h2><i class="pi pi-sitemap section-icon" />Relationships</h2>
-              <RelationshipGroups :groups="relationshipGroups" @select="openRelationship" />
-            </div>
+          <SummarySection v-if="circular.summary" :summary="circular.summary" label="In short" default-open />
+
+          <section v-if="hasRelationships" class="detail-section">
+            <h2>Related circulars</h2>
+            <LineageTimeline :circular="circular" @select="openRelationship" />
           </section>
 
           <!-- The reverse of a law's "cited by": circular first, regulation second, which
                is the direction people actually read. -->
-          <section v-if="circular.regulations.length" class="detail-section regulations-section">
-            <h2><i class="pi pi-book section-icon" />Regulations cited</h2>
+          <section v-if="circular.regulations.length" class="detail-section">
+            <h2>Regulations cited</h2>
             <ul class="regulation-list">
               <li v-for="link in circular.regulations" :key="link.document.id">
                 <button
@@ -653,23 +591,24 @@ watch(() => props.id, () => void loadCircular())
             </ul>
           </section>
 
-          <RegulatoryValueList :entities="circular.entities ?? []" />
+          <RegulatoryValueList :entities="values.rest" />
 
-          <section v-if="circular.attachments.length" class="detail-section documents-section">
-            <h2><i class="pi pi-paperclip section-icon" />Documents</h2>
-            <div class="document-pills">
-              <button
-                v-for="attachment in circular.attachments"
-                :key="attachment.id"
-                type="button"
-                class="document-pill"
-                @click="openAttachment(attachment)"
-              >
-                <i :class="attachment.file_type === 'pdf' ? 'pi pi-file-pdf' : 'pi pi-file'" />
-                <span>{{ attachment.filename }}</span>
-              </button>
-            </div>
+          <section v-if="circular.attachments.length" class="detail-section">
+            <h2>Documents</h2>
+            <ul class="document-list">
+              <li v-for="attachment in circular.attachments" :key="attachment.id">
+                <button type="button" @click="openAttachment(attachment)">
+                  <i :class="attachment.file_type === 'pdf' ? 'pi pi-file-pdf' : 'pi pi-file'" />
+                  <span>{{ attachment.filename }}</span>
+                </button>
+              </li>
+            </ul>
             <p v-for="line in scanNotes" :key="line" class="scan-note">{{ line }}</p>
+          </section>
+
+          <section v-if="circular.tags?.length" class="detail-section">
+            <h2>Tags</h2>
+            <p class="tag-line">{{ circular.tags.join(', ') }}</p>
           </section>
           </template>
 
@@ -736,73 +675,341 @@ watch(() => props.id, () => void loadCircular())
 </template>
 
 <style scoped>
-.scan-note {
-  margin: 0.6rem 0 0;
-  color: var(--sbp-muted);
-  font-size: var(--sbp-fs-sm);
-  line-height: 1.45;
+.circular-detail-pane {
+  background: var(--sbp-bg);
 }
 
+/* ---- Header ---- */
+.doc-header {
+  display: flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.75rem 1.5rem;
+  padding: 1.15rem 1.75rem 1.1rem;
+  border-bottom: 1px solid var(--sbp-border);
+  background: var(--sbp-surface);
+}
 
-.regulation-list {
-  list-style: none;
+.doc-heading {
+  display: grid;
+  flex: 1 1 22rem;
+  gap: 0.45rem;
+  min-width: 0;
+}
+
+.doc-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.25rem 0.7rem;
   margin: 0;
+  color: var(--sbp-muted);
+  font-size: var(--sbp-fs-meta);
+  font-variant-numeric: tabular-nums;
+}
+
+.doc-heading h1 {
+  margin: 0;
+  overflow-wrap: anywhere;
+  font-family: var(--sbp-font-serif);
+  font-size: 1.75rem;
+  font-weight: 600;
+  line-height: 1.2;
+  text-wrap: balance;
+}
+
+.doc-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+
+.doc-actions .p-button {
+  min-height: 2.35rem;
+}
+
+.doc-actions .p-button.p-button-outlined {
+  border-color: var(--sbp-border);
+  color: var(--sbp-text);
+}
+
+.doc-actions .p-button.p-button-outlined[aria-pressed='true'] {
+  background: color-mix(in srgb, var(--sbp-green) 10%, var(--sbp-surface));
+}
+
+.doc-actions .p-button.p-button-icon-only {
+  width: 2.35rem !important;
+  height: 2.35rem !important;
+  border-radius: var(--sbp-radius);
+}
+
+.generation-progress {
+  flex: 1 1 100%;
+}
+
+/* ---- Letter / Details tabs, for a pane too narrow for both ---- */
+.detail-tabbar {
+  gap: 0;
   padding: 0;
 }
 
-.regulation-list li + li {
-  border-top: 1px solid var(--sbp-border);
+.detail-tabbar button {
+  min-height: 2.75rem;
+  border: 0;
+  border-bottom: 3px solid transparent;
+  border-radius: 0;
+  background: none;
+  font: inherit;
+  font-size: var(--sbp-fs-body);
+  font-weight: 600;
 }
 
-.regulation-item {
+.detail-tabbar button.active {
+  border-bottom-color: var(--sbp-green-text);
+  background: none;
+  color: var(--sbp-text);
+}
+
+/* ---- Letter ---- */
+.source-section {
+  padding: 1.5rem 1.75rem;
+  background: none;
+}
+
+.source-section .source-frame {
+  max-width: 46rem;
+  margin-inline: auto;
+  border: 0;
+  border-radius: 0.75rem;
+  background: var(--sbp-surface);
+  box-shadow: var(--sbp-shadow-paper);
+}
+
+.source-section .sbp-source-content {
+  max-width: none;
+  padding: 2.5rem clamp(1.25rem, 6cqw, 3rem) 2rem;
+  line-height: 1.62;
+}
+
+.pdf-source-compact {
+  max-width: 46rem;
+  margin-inline: auto;
+  padding: 1rem 1.1rem;
+  border: 0;
+  border-radius: 0.75rem;
+  background: var(--sbp-surface);
+  box-shadow: var(--sbp-shadow-paper);
+  font: inherit;
+}
+
+/* ---- Details ---- */
+.detail-body.details-hidden {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.detail-body.details-hidden .detail-rail,
+.detail-body.details-hidden .detail-resizer {
+  display: none;
+}
+
+.detail-resizer:not(:hover, .resizing) {
+  background: none;
+}
+
+.detail-rail {
+  gap: 1.5rem;
+  padding: 1.5rem 1.5rem 2rem 1rem;
+  border: 0;
+  font-size: var(--sbp-fs-sm);
+}
+
+.detail-rail > :deep(*) {
+  flex: 0 0 auto;
+}
+
+.detail-rail > .detail-rail-empty {
+  flex: 1 1 auto;
+}
+
+.detail-rail :deep(.detail-section) {
+  gap: 0.6rem;
+  padding: 0;
+  border: 0;
+}
+
+.detail-rail :deep(.detail-section h2) {
+  color: var(--sbp-text);
+  font-size: var(--sbp-fs-body);
+  font-weight: 600;
+  letter-spacing: 0;
+  text-transform: none;
+}
+
+.detail-rail :deep(.section-icon) {
+  display: none;
+}
+
+.detail-rail :deep(.detail-copy) {
+  font-size: var(--sbp-fs-sm);
+  line-height: 1.5;
+}
+
+.scan-note,
+.tag-line {
+  color: var(--sbp-muted);
+  font-size: var(--sbp-fs-meta);
+  line-height: 1.5;
+}
+
+.regulation-list,
+.document-list {
+  display: grid;
+  gap: 0.1rem;
+  margin: 0 -0.5rem;
+  padding: 0;
+  list-style: none;
+}
+
+.regulation-item,
+.document-list button {
   display: block;
   width: 100%;
-  padding: 0.35rem 0.3rem;
+  padding: 0.4rem 0.5rem;
   border: 0;
-  border-radius: var(--sbp-radius-sm);
-  background: transparent;
+  border-radius: var(--sbp-radius);
   color: inherit;
+  background: none;
   font: inherit;
+  line-height: 1.4;
   text-align: left;
+  overflow-wrap: anywhere;
   cursor: pointer;
 }
 
-.regulation-item:hover {
-  background: color-mix(in srgb, var(--sbp-green) 8%, transparent);
+.document-list button {
+  display: flex;
+  gap: 0.55rem;
+  align-items: baseline;
 }
 
-.regulation-item:hover .regulation-title {
-  color: var(--sbp-green-text);
+.document-list i {
+  color: var(--sbp-muted);
+  font-size: var(--sbp-fs-sm);
 }
 
-.regulation-crumb {
-  display: block;
-  font-size: var(--sbp-fs-eyebrow);
-  line-height: 1.3;
-  color: var(--sbp-green-text);
+.regulation-item:hover,
+.document-list button:hover {
+  background: color-mix(in srgb, var(--sbp-green) 9%, var(--sbp-bg));
 }
 
 .regulation-title {
   display: block;
+}
+
+.regulation-crumb,
+.regulation-type {
+  display: block;
+  color: var(--sbp-muted);
   font-size: var(--sbp-fs-meta);
-  line-height: 1.35;
-  font-weight: 600;
-  overflow-wrap: anywhere;
+}
+
+.regulation-type::first-letter {
+  text-transform: uppercase;
 }
 
 .regulation-part {
-  font-weight: 500;
   color: var(--sbp-muted);
   font-variant-numeric: tabular-nums;
 }
 
-.regulation-type {
-  display: block;
-  margin-top: 0.1rem;
-  font-size: var(--sbp-fs-eyebrow);
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  color: var(--sbp-muted);
+@container detail-pane (max-width: 860px) {
+  .doc-header {
+    padding: 0.9rem 1.15rem;
+  }
+
+  .doc-heading h1 {
+    font-size: 1.5rem;
+  }
+
+  .doc-details-toggle {
+    display: none;
+  }
+
+  .source-section {
+    padding: 1rem;
+  }
+
+  .source-section .sbp-source-content {
+    padding-block: 1.5rem;
+  }
+
+  /* The toggle is out of reach here and the tabs take over, so a panel hidden on a wide
+     screen must still open from its tab. */
+  .detail-body.details-hidden[data-tab='details'] .detail-rail {
+    display: flex;
+  }
+
+  .detail-rail {
+    padding: 1rem;
+  }
 }
 
+@media (max-width: 768px) and (min-height: 480px) {
+  .circular-detail-pane {
+    position: relative;
+  }
+
+  .doc-header {
+    flex-direction: column-reverse;
+    flex-wrap: nowrap;
+    gap: 0.2rem;
+    padding: 0.2rem 1rem 0.75rem;
+  }
+
+  .doc-heading {
+    flex: 0 0 auto;
+  }
+
+  .doc-heading h1 {
+    font-size: 1.375rem;
+  }
+
+  .doc-actions {
+    flex-wrap: nowrap;
+    align-items: center;
+    width: 100%;
+  }
+
+  .doc-actions .detail-back {
+    margin-right: auto;
+  }
+
+  .doc-actions .detail-close {
+    display: none;
+  }
+
+  .doc-actions .p-button.p-button-outlined {
+    min-height: 2.75rem;
+    border-color: transparent;
+  }
+
+  /* The one action worth a thumb: always in reach, whichever tab is open. */
+  .doc-actions .doc-ask {
+    position: absolute;
+    right: 1rem;
+    bottom: 1rem;
+    z-index: 2;
+    min-height: 3rem;
+    padding-inline: 1.15rem;
+    border-radius: var(--sbp-radius-pill);
+    box-shadow: var(--sbp-shadow-md);
+  }
+
+  .detail-main,
+  .detail-rail {
+    padding-bottom: 5rem;
+  }
+}
 </style>

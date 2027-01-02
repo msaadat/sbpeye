@@ -2,16 +2,16 @@
 /**
  * The collapsible summary block in a detail rail.
  *
- * Collapsed by default: a rail is scanned for relationships and values, and an expanded
- * five-sentence paragraph pushes those below the fold on first open.
+ * Collapsed unless the parent says otherwise: the laws rail is scanned for relationships and
+ * values, which an expanded paragraph pushes below the fold. The circular reader opens it.
  */
 import { computed, ref } from 'vue'
 import { marked } from 'marked'
 import DOMPurify from 'dompurify'
 
-const props = defineProps<{ summary: string; label?: string }>()
+const props = defineProps<{ summary: string; label?: string; defaultOpen?: boolean }>()
 
-const expanded = ref(false)
+const expanded = ref(props.defaultOpen)
 
 // Called from the template this re-parsed on every re-render of the parent rail rather
 // than when the summary changed, and `v-show` meant it ran for a block that is collapsed

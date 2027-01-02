@@ -14,6 +14,9 @@ const props = defineProps<{
   stops?: number[]
 }>()
 
+/** Enter on the value the arrow keys reached, for a chart that can be chosen from. */
+const emit = defineEmits<{ pick: [index: number, extend: boolean] }>()
+
 const frame = ref<HTMLDivElement | null>(null)
 const canvas = ref<HTMLCanvasElement | null>(null)
 const failed = ref(false)
@@ -45,6 +48,11 @@ function point(index: number | undefined): void {
   chart.setActiveElements(active)
   chart.tooltip?.setActiveElements(active, { x: 0, y: 0 })
   chart.update('none')
+}
+
+function pick(extend: boolean): void {
+  const index = chart?.getActiveElements()[0]?.index
+  if (index !== undefined) emit('pick', index, extend)
 }
 
 function step(by: number): void {
@@ -82,6 +90,7 @@ onBeforeUnmount(() => {
       @blur="point(undefined)"
       @keydown.left.prevent="step(-1)"
       @keydown.right.prevent="step(1)"
+      @keydown.enter="pick($event.shiftKey)"
     />
   </div>
 </template>

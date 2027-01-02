@@ -1,17 +1,22 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import Button from 'primevue/button'
 import ConfirmDialog from 'primevue/confirmdialog'
+import Menu from 'primevue/menu'
+import type { MenuItem } from 'primevue/menuitem'
 import Message from 'primevue/message'
 import Toast from 'primevue/toast'
 import { useToast } from 'primevue/usetoast'
-import SbpNewsPanel from '@/components/SbpNewsPanel.vue'
 import { getAppStatus, logout, startCircularSync, type ApiError, type AppStatus, type CircularSyncStatus } from '@/lib/api'
 import { adminOnlyHint, adminOnlyLabel } from '@/lib/adminOnly'
 import { useCurrentUser } from '@/lib/useCurrentUser'
 import { useLlmDebugState } from '@/lib/useLlmDebugState'
 import { useLlmStatus } from '@/lib/useLlmStatus'
+
+// Keep PrimeVue Drawer + ScrollPanel out of the initial entry bundle until the user
+// actually opens the news.
+const SbpNewsDrawer = defineAsyncComponent(() => import('@/components/SbpNewsDrawer.vue'))
 
 const route = useRoute()
 const router = useRouter()
@@ -385,6 +390,37 @@ function onLlmStatusClick() {
   void loadLlmStatus(true)
 }
 
+// An unset or failing provider is the one thing in the account menu worth seeing without
+// opening it.
+const accountNeedsAttention = computed(() => ['is-warn', 'is-error'].includes(llmStatusTone.value))
+
+const accountMenu = ref<InstanceType<typeof Menu> | null>(null)
+const accountMenuOpen = ref(false)
+const newsVisible = ref(false)
+const newsOpened = ref(false)
+
+const accountItems = computed<MenuItem[]>(() => [
+  { label: llmStatusLabel.value, icon: `pi ${llmStatusIcon.value}`, command: onLlmStatusClick },
+  {
+    label: 'SBP news',
+    icon: 'pi pi-megaphone',
+    command: () => {
+      newsOpened.value = true
+      newsVisible.value = true
+    },
+  },
+  {
+    label: darkMode.value ? 'Use light theme' : 'Use dark theme',
+    icon: darkMode.value ? 'pi pi-sun' : 'pi pi-moon',
+    command: toggleTheme,
+  },
+  { label: 'About SBPEye', icon: 'pi pi-info-circle', url: '/about.html', target: '_blank' },
+  ...(userEmail.value ? [
+    { separator: true },
+    { label: 'Sign out', icon: 'pi pi-sign-out', command: () => void signOut() },
+  ] : []),
+])
+
 function syncThemeClass() {
   document.documentElement.classList.toggle('sbpeye-dark', darkMode.value)
 }
@@ -502,49 +538,34 @@ onBeforeUnmount(() => {
           />
         </span>
 
-        <button
-          type="button"
-          class="sidebar-status llm-status"
-          :class="llmStatusTone"
-          :title="llmStatusDetail ? `${llmStatusLabel}\n${llmStatusDetail}` : llmStatusLabel"
-          :aria-label="llmStatusLabel"
-          @click="onLlmStatusClick"
-        >
-          <i class="pi" :class="llmStatusIcon" />
-        </button>
-
-        <SbpNewsPanel />
-
-        <a
-          class="sidebar-status"
-          href="/about.html"
-          target="_blank"
-          rel="noopener"
-          title="About SBPEye"
-          aria-label="About SBPEye"
-        >
-          <i class="pi pi-info-circle" />
-        </a>
-
         <Button
           text
           rounded
-          :icon="darkMode ? 'pi pi-sun' : 'pi pi-moon'"
-          :aria-label="darkMode ? 'Use light theme' : 'Use dark theme'"
-          :title="darkMode ? 'Use light theme' : 'Use dark theme'"
-          @click="toggleTheme"
+          icon="pi pi-user"
+          class="account-button"
+          :class="{ 'needs-attention': accountNeedsAttention }"
+          :aria-label="accountNeedsAttention ? `Account and more. ${llmStatusLabel}` : 'Account and more'"
+          :title="accountNeedsAttention ? llmStatusLabel : 'Account and more'"
+          aria-haspopup="menu"
+          :aria-expanded="accountMenuOpen"
+          @click="accountMenu?.toggle($event)"
         />
-
-        <Button
-          v-if="userEmail"
-          text
-          rounded
-          icon="pi pi-sign-out"
-          class="sign-out-button"
-          :aria-label="`Sign out of ${userEmail}`"
-          :title="`Signed in as ${userEmail} — sign out`"
-          @click="signOut"
-        />
+        <Menu
+          ref="accountMenu"
+          :model="accountItems"
+          popup
+          class="account-menu"
+          @show="accountMenuOpen = true"
+          @hide="accountMenuOpen = false"
+        >
+          <template #start>
+            <div v-if="userEmail || llmStatusDetail" class="account-menu-head">
+              <strong v-if="userEmail">{{ userEmail }}</strong>
+              <span v-if="llmStatusDetail">{{ llmStatusDetail }}</span>
+            </div>
+          </template>
+        </Menu>
+        <SbpNewsDrawer v-if="newsOpened" v-model:visible="newsVisible" />
       </div>
     </nav>
 

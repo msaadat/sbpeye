@@ -64,6 +64,21 @@ def _content_root(soup: BeautifulSoup):
     return (soup.find("body") or soup), False
 
 
+_LIST_PAGER = re.compile(r"/circulars/P\d+/?$")
+
+
+def is_circular_list(soup: BeautifulSoup) -> bool:
+    """Whether this is SBP's list of circulars rather than one of them.
+
+    SBP answers a circular address it does not know with the list, and a 200. The list is
+    told by the links to its other pages; a page that has a letter is never one.
+    """
+    _, has_letter = _content_root(soup)
+    return not has_letter and any(
+        _LIST_PAGER.search(anchor["href"]) for anchor in soup.find_all("a", href=True)
+    )
+
+
 def _normalize_text(value: str) -> str:
     return re.sub(r"\s+", " ", value.replace("\xa0", " ")).strip().lower()
 
@@ -102,8 +117,13 @@ def _is_navigation_link_group(tag: Tag) -> bool:
 
 
 def extract_sbp_text(html_content: bytes) -> str:
-    """Extract readable text while preserving structural block boundaries."""
+    """Extract readable text while preserving structural block boundaries.
+
+    Empty for SBP's list of circulars: its menus and rows are no circular's text.
+    """
     soup = BeautifulSoup(html_content, "html.parser")
+    if is_circular_list(soup):
+        return ""
     for tag in soup.find_all(["head", "script", "style", "noscript", "template"]):
         tag.decompose()
 

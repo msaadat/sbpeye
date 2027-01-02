@@ -2,9 +2,10 @@
 
 import logging
 import re
+from collections.abc import Collection
 from datetime import datetime
 
-from sqlalchemy import case, column, or_, select, table, text
+from sqlalchemy import case, column, extract, func, or_, select, table, text
 from sqlalchemy.orm import Session, defer, joinedload, load_only, selectinload
 
 from .circular_status import AMENDING_RELATIONSHIPS, REPLACING_RELATIONSHIPS, can_change
@@ -207,50 +208,30 @@ class SearchEngine(SemanticRetriever):
     # Chunks either side of an attachment hit fetched with it, for the chat arms. See
     # `_expand_attachment_evidence`.
     EVIDENCE_NEIGHBOURS = 1
+    FACET_REFERENCES = 40          # reference matches counted: what a page of 20 admits
 
     @staticmethod
-    def _has_circular_filters(
-        *,
-        start_year: int | None = None,
-        end_year: int | None = None,
-        department: str | None = None,
-        tag: str | None = None,
-    ) -> bool:
-        return bool(
-            start_year
-            or end_year
-            or (department and department.strip())
-            or (tag and tag.strip())
+    def _has_circular_filters(**scope) -> bool:
+        return any(
+            value.strip() if isinstance(value, str) else value
+            for name, value in scope.items()
+            if name != "exact_department"
         )
 
     def _eligible_circular_ids(
         self,
         db: Session,
-        *,
-        start_year: int | None = None,
-        end_year: int | None = None,
-        department: str | None = None,
-        tag: str | None = None,
+        **scope,
     ) -> set[str]:
         """IDs of circulars matching the user-supplied scope predicates."""
-        q_obj = self._apply_circular_filters(
-            db.query(Circular.id),
-            start_year=start_year,
-            end_year=end_year,
-            department=department,
-            tag=tag,
-        )
+        q_obj = self._apply_circular_filters(db.query(Circular.id), **scope)
         return {row[0] for row in q_obj.all()}
 
     def _fts_ranks(
         self,
         db: Session,
         expanded_tokens: list[str],
-        *,
-        start_year: int | None = None,
-        end_year: int | None = None,
-        department: str | None = None,
-        tag: str | None = None,
+        **scope,
     ) -> dict[str, int]:
         """Rank circulars via the persistent FTS5 index for the expanded query.
 
@@ -274,25 +255,14 @@ class SearchEngine(SemanticRetriever):
         match_query = " OR ".join('"%s"' % t.replace('"', '""') for t in terms)
         order_by = _bm25_order_by("circulars_fts", FTS_WEIGHTS)
         try:
-            if self._has_circular_filters(
-                start_year=start_year,
-                end_year=end_year,
-                department=department,
-                tag=tag,
-            ):
+            if self._has_circular_filters(**scope):
                 fts_tbl = table("circulars_fts", column("circular_id"))
                 q_obj = (
                     db.query(fts_tbl.c.circular_id)
                     .join(Circular, Circular.id == fts_tbl.c.circular_id)
                     .filter(text("circulars_fts MATCH :mq").bindparams(mq=match_query))
                 )
-                q_obj = self._apply_circular_filters(
-                    q_obj,
-                    start_year=start_year,
-                    end_year=end_year,
-                    department=department,
-                    tag=tag,
-                )
+                q_obj = self._apply_circular_filters(q_obj, **scope)
                 rows = (
                     q_obj.order_by(text(order_by), Circular.id.asc())
                     .limit(self.CANDIDATE_COUNT)
@@ -326,10 +296,15 @@ class SearchEngine(SemanticRetriever):
         end_year: int | None = None,
         department: str | None = None,
         tag: str | None = None,
+        statuses: Collection[str] | None = None,
+        exact_department: bool = False,
     ):
-        """Apply the circular-corpus filters to a query. Shared by every search path."""
-        from sqlalchemy import extract
+        """Apply the circular-corpus filters to a query. Shared by every search path.
 
+        `exact_department` is for a department picked from a list, where "FD" must not also
+        mean "SHSFD". A model or a person types one from memory, so the default stays loose:
+        "BSD" finds BSD1 and BSD2.
+        """
         if start_year:
             if 1 <= start_year <= 9998:
                 q_obj = q_obj.filter(Circular.date >= datetime(start_year, 1, 1))
@@ -343,7 +318,9 @@ class SearchEngine(SemanticRetriever):
         if department and department.strip():
             dept = department.strip()
             q_obj = q_obj.filter(
-                or_(
+                Circular.department == dept
+                if exact_department
+                else or_(
                     Circular.department == dept,
                     Circular.department.ilike(f"%{dept}%"),
                 )
@@ -355,6 +332,8 @@ class SearchEngine(SemanticRetriever):
                     Circular.tags.like(f'%{tag}%'),
                 )
             )
+        if statuses:
+            q_obj = q_obj.filter(func.coalesce(Circular.status, "active").in_(statuses))
         return q_obj
 
     def _law_fts_ranks(
@@ -689,11 +668,7 @@ class SearchEngine(SemanticRetriever):
         query: str,
         db: Session,
         limit: int,
-        *,
-        start_year: int | None = None,
-        end_year: int | None = None,
-        department: str | None = None,
-        tag: str | None = None,
+        **scope,
     ) -> list[Circular]:
         """Return circulars whose reference field matches a reference pattern."""
         match = REFERENCE_PATTERN.search(query)
@@ -717,8 +692,6 @@ class SearchEngine(SemanticRetriever):
         is_letter  = bool(re.search(r"let", doc_type))
         is_plain   = bool(doc_type) and not is_letter   # explicitly said "circular" but not "letter"
 
-
-        from sqlalchemy import extract
 
         # Search broadly in SQL, then parse candidate references in Python.
         # A raw LIKE for "04" also matches "14" and "24".
@@ -758,13 +731,7 @@ class SearchEngine(SemanticRetriever):
 
         # Apply user scope constraints before the candidate limit so out-of-scope
         # references cannot crowd out in-scope matches.
-        q_obj = SearchEngine._apply_circular_filters(
-            q_obj,
-            start_year=start_year,
-            end_year=end_year,
-            department=department,
-            tag=tag,
-        )
+        q_obj = SearchEngine._apply_circular_filters(q_obj, **scope)
 
         candidates = (
             q_obj.options(load_only(Circular.reference, Circular.title, Circular.date))
@@ -1097,6 +1064,64 @@ class SearchEngine(SemanticRetriever):
     # ------------------------------------------------------------------
     # Main search (fused — search UI, browse, laws)
     # ------------------------------------------------------------------
+    def _circular_candidates(
+        self, query: str, db: Session, expanded_tokens: list[str], ref_limit: int, scope: dict,
+    ) -> tuple[set[str], dict[str, int], dict[str, int], dict[str, list[MatchEvidence]]]:
+        """What each arm finds inside `scope`: reference matches, lexical ranks, vector ranks
+        and the vector arm's evidence. Every arm is scoped before its limit, so a match in
+        scope is never displaced by a stronger one outside it.
+        """
+        eligible_ids: set[str] | None = None
+        if self._has_circular_filters(**scope):
+            eligible_ids = self._eligible_circular_ids(db, **scope)
+            if not eligible_ids:
+                return set(), {}, {}, {}
+
+        # 1. Reference-pattern search (exact match)
+        ref_ids = {c.id for c in self._search_by_reference(query, db, ref_limit, **scope)}
+        # 2. FTS5 lexical arm with synonym-expanded query
+        bm25_ranks = self._fts_ranks(db, expanded_tokens, **scope)
+        # 3. Vector search (original query — embeddings handle semantics)
+        vector_ranks, evidence = self._vector_ranks(query, eligible_ids=eligible_ids)
+        if eligible_ids is not None:
+            ref_ids &= eligible_ids
+            bm25_ranks = {cid: rank for cid, rank in bm25_ranks.items() if cid in eligible_ids}
+            vector_ranks = {cid: rank for cid, rank in vector_ranks.items() if cid in eligible_ids}
+        return ref_ids, bm25_ranks, vector_ranks, evidence
+
+    def facets(self, query: str, db: Session, **scope) -> dict[str, dict]:
+        """Circulars per year, department and status: ``{"years": {2024: 3}, …}``.
+
+        Each is counted without its own filter, so choosing a year does not empty the other
+        years. Without a query the counts are exact. With one they cover what `search` would
+        rank, which is the best matches and not every circular containing the words; a filter
+        applied afterwards looks deeper, and can find more than was counted here.
+        """
+        expanded_tokens = expand_query_tokens(tokenize(query))
+        dimensions = {
+            "years": (extract("year", Circular.date), ("start_year", "end_year")),
+            "departments": (Circular.department, ("department",)),
+            "statuses": (func.coalesce(Circular.status, "active"), ("statuses",)),
+        }
+        candidates: dict[tuple, set[str]] = {}
+        counts = {}
+        for name, (value, own) in dimensions.items():
+            rest = {key: held for key, held in scope.items() if held and key not in own}
+            rows = db.query(value, func.count(Circular.id))
+            if expanded_tokens:
+                # Most searches filter on nothing here, and then all three share one pass.
+                key = tuple(sorted((k, str(v)) for k, v in rest.items() if k != "exact_department"))
+                if key not in candidates:
+                    refs, lexical, semantic, _ = self._circular_candidates(
+                        query, db, expanded_tokens, self.FACET_REFERENCES, rest
+                    )
+                    candidates[key] = refs | set(lexical) | set(semantic)
+                rows = rows.filter(Circular.id.in_(candidates[key]))
+            else:
+                rows = self._apply_circular_filters(rows, **rest)
+            counts[name] = {held: count for held, count in rows.group_by(value).all() if held}
+        return counts
+
     def search(
         self, query: str, db: Session, limit: int = 20,
         offset: int = 0,
@@ -1107,6 +1132,8 @@ class SearchEngine(SemanticRetriever):
         tag: str | None = None,
         source: str = "circulars",
         doc_type: str | None = None,
+        statuses: Collection[str] | None = None,
+        exact_department: bool = False,
     ) -> tuple[list[dict], int]:
         """Hybrid search returning ``([{dict}, …], total_count)``.
 
@@ -1125,23 +1152,21 @@ class SearchEngine(SemanticRetriever):
         if not include_circulars and not include_laws:
             raise ValueError(f"Unknown search source: {source!r}")
 
-        def apply_filters(q_obj):
-            return self._apply_circular_filters(
-                q_obj,
-                start_year=start_year,
-                end_year=end_year,
-                department=department,
-                tag=tag,
-            )
-
+        scope = {
+            "start_year": start_year,
+            "end_year": end_year,
+            "department": department,
+            "tag": tag,
+            "statuses": statuses,
+            "exact_department": exact_department,
+        }
         query_tokens = tokenize(query)
 
         # Empty query → return the latest of whichever corpus was asked for
         if not query.strip() or not query_tokens:
             if not include_circulars:
                 return self._latest_laws(db, limit, offset, doc_type)
-            q_obj = db.query(Circular)
-            q_obj = apply_filters(q_obj)
+            q_obj = self._apply_circular_filters(db.query(Circular), **scope)
             total = q_obj.count()
             circulars = (
                 q_obj.options(
@@ -1178,62 +1203,11 @@ class SearchEngine(SemanticRetriever):
                 total,
             )
 
-        has_filters = self._has_circular_filters(
-            start_year=start_year,
-            end_year=end_year,
-            department=department,
-            tag=tag,
+        ref_ids, bm25_ranks, vector_ranks, vector_evidence = self._circular_candidates(
+            query, db, expanded_tokens, limit * 2, scope
         )
-        eligible_ids: set[str] | None = None
-        if has_filters:
-            eligible_ids = self._eligible_circular_ids(
-                db,
-                start_year=start_year,
-                end_year=end_year,
-                department=department,
-                tag=tag,
-            )
-
-        if eligible_ids is not None and not eligible_ids:
-            ref_results: list[Circular] = []
-            ref_ids: set[str] = set()
-            bm25_ranks: dict[str, int] = {}
-            vector_ranks: dict[str, int] = {}
-            vector_evidence: dict[str, list[MatchEvidence]] = {}
-        else:
-            # 1. Reference-pattern search (exact match), scoped before limit
-            ref_results = self._search_by_reference(
-                query,
-                db,
-                limit * 2,
-                start_year=start_year,
-                end_year=end_year,
-                department=department,
-                tag=tag,
-            )
-            ref_ids = {c.id for c in ref_results}
-
-            # 2. FTS5 lexical arm with synonym-expanded query, scoped before limit
-            bm25_ranks = self._fts_ranks(
-                db,
-                expanded_tokens,
-                start_year=start_year,
-                end_year=end_year,
-                department=department,
-                tag=tag,
-            )
-
-            # 3. Vector search (original query — embeddings handle semantics), scoped before limit
-            vector_ranks, vector_evidence = self._vector_ranks(
-                query, eligible_ids=eligible_ids
-            )
-
         # 4. Reciprocal Rank Fusion + bonuses
-        all_candidate_ids = (
-            set(bm25_ranks.keys()) | set(vector_ranks.keys()) | ref_ids
-        )
-        if eligible_ids is not None:
-            all_candidate_ids &= eligible_ids
+        all_candidate_ids = set(bm25_ranks) | set(vector_ranks) | ref_ids
 
         # Rank using lightweight metadata columns only; full rows and attachments are
         # batch-loaded below strictly for the selected page.

@@ -16,6 +16,12 @@ const MONTH_FORMATTER = new Intl.DateTimeFormat(undefined, {
   month: 'short',
 })
 
+const LONG_DATE_FORMATTER = new Intl.DateTimeFormat(undefined, {
+  year: 'numeric',
+  month: 'long',
+  day: 'numeric',
+})
+
 const TIME_FORMATTER = new Intl.DateTimeFormat(undefined, {
   hour: 'numeric',
   minute: '2-digit',
@@ -25,6 +31,12 @@ export function formatDate(value?: string | null, fallback = ''): string {
   if (!value) return fallback
   const date = new Date(value)
   return Number.isNaN(date.getTime()) ? fallback : DATE_FORMATTER.format(date)
+}
+
+export function formatLongDate(value?: string | null, fallback = ''): string {
+  if (!value) return fallback
+  const date = new Date(value)
+  return Number.isNaN(date.getTime()) ? fallback : LONG_DATE_FORMATTER.format(date)
 }
 
 export function formatMonth(value?: string | null, fallback = ''): string {

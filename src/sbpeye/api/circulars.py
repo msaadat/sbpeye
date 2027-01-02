@@ -31,6 +31,14 @@ from .values import _entity_dict
 
 router = APIRouter()
 
+STATUSES = ("active", "amended", "superseded", "cancelled")
+
+
+def _parse_statuses(value: str | None) -> list[str] | None:
+    """``"active,amended"`` as a list. All of them, or none that is known, filters nothing."""
+    chosen = [status for status in STATUSES if status in (value or "").lower().split(",")]
+    return chosen if 0 < len(chosen) < len(STATUSES) else None
+
 
 @router.get("/api/circulars/tags")
 def get_tags(db: Session = Depends(get_db)):
@@ -51,6 +59,7 @@ def search_circulars(
     department: str | None = None,
     sort_by: str = "relevance",
     tag: str | None = None,
+    status: str | None = None,
     source: str = "circulars",
     doc_type: str | None = None,
     page: int = 1,
@@ -61,7 +70,8 @@ def search_circulars(
 
     The default keeps this endpoint circular-only, because law results carry a different
     shape and the SPA has no way to render them yet; a caller that opts in gets mixed
-    items discriminated by `result_kind`.
+    items discriminated by `result_kind`. `status` is a comma-separated list, and
+    `department` is one the page listed, so it is matched whole.
     """
     page = max(page, 1)
     per_page = min(max(per_page, 1), 100)
@@ -78,6 +88,8 @@ def search_circulars(
             tag=tag,
             source=source,
             doc_type=doc_type,
+            statuses=_parse_statuses(status),
+            exact_department=True,
         )
     except ValueError as exc:
         return JSONResponse({"error": str(exc)}, status_code=400)
@@ -101,6 +113,44 @@ def search_circulars(
         "page": page,
         "per_page": per_page,
         "total_pages": total_pages,
+    }
+
+
+@router.get("/api/circulars/facets")
+def get_search_facets(
+    q: str = "",
+    start_year: str | None = None,
+    end_year: str | None = None,
+    department: str | None = None,
+    tag: str | None = None,
+    status: str | None = None,
+    db: Session = Depends(get_db),
+):
+    """How many of a search's results fall in each year, department and status.
+
+    Apart from the search, so the results never wait for it. See `SearchEngine.facets` for
+    what is counted when there is a query.
+    """
+    counts = search_engine.facets(
+        q, db,
+        start_year=_parse_year(start_year),
+        end_year=_parse_year(end_year),
+        department=department,
+        tag=tag,
+        statuses=_parse_statuses(status),
+        exact_department=True,
+    )
+    return {
+        "years": [
+            {"year": int(year), "count": count} for year, count in sorted(counts["years"].items())
+        ],
+        "departments": [
+            {"department": name, "count": count}
+            for name, count in sorted(
+                counts["departments"].items(), key=lambda item: (-item[1], item[0])
+            )
+        ],
+        "statuses": {status: counts["statuses"].get(status, 0) for status in STATUSES},
     }
 
 
@@ -191,6 +241,7 @@ def export_search_csv(
     department: str | None = None,
     sort_by: str = "relevance",
     tag: str | None = None,
+    status: str | None = None,
     db: Session = Depends(get_db)
 ):
     results, _ = search_engine.search(
@@ -200,6 +251,8 @@ def export_search_csv(
         department=department,
         sort_by=sort_by,
         tag=tag,
+        statuses=_parse_statuses(status),
+        exact_department=True,
     )
 
     output = io.StringIO()

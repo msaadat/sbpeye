@@ -774,6 +774,8 @@ export interface SearchFilters {
   department?: string | null
   sort_by?: string
   tag?: string | null
+  /** Comma-separated stored statuses; absent means all. */
+  status?: string | null
   page?: number
   per_page?: number
 }
@@ -1313,6 +1315,21 @@ export async function getSbpNews(): Promise<SbpNewsResponse> {
   return requestJson<SbpNewsResponse>('/sbp_news')
 }
 
+export interface CircularFacets {
+  years: { year: number; count: number }[]
+  departments: { department: string; count: number }[]
+  statuses: Record<string, number>
+}
+
+/** How many of a search's results fall in each year, department and status. */
+export function getCircularFacets(filters: SearchFilters, signal?: AbortSignal): Promise<CircularFacets> {
+  const { q = '', start_year, end_year, department, tag, status } = filters
+  return requestJson<CircularFacets>(
+    `/circulars/facets${toQueryString({ q, start_year, end_year, department, tag, status })}`,
+    { signal },
+  )
+}
+
 export async function getCircularSearch(
   filters: SearchFilters = {},
   signal?: AbortSignal,
@@ -1324,12 +1341,13 @@ export async function getCircularSearch(
     department,
     sort_by = 'relevance',
     tag,
+    status,
     page = 1,
     per_page = 20,
   } = filters
 
   return requestJson<PaginatedResponse<CircularSummary>>(
-    `/circulars/search${toQueryString({ q, start_year, end_year, department, sort_by, tag, page, per_page })}`,
+    `/circulars/search${toQueryString({ q, start_year, end_year, department, sort_by, tag, status, page, per_page })}`,
     { signal },
   )
 }
@@ -1973,9 +1991,10 @@ export function buildCsvExportUrl(filters: SearchFilters = {}): string {
     department,
     sort_by = 'relevance',
     tag,
+    status,
   } = filters
 
-  return `${API_BASE}/circulars/export_csv${toQueryString({ q, start_year, end_year, department, sort_by, tag })}`
+  return `${API_BASE}/circulars/export_csv${toQueryString({ q, start_year, end_year, department, sort_by, tag, status })}`
 }
 
 export function navigateToCsvExport(filters: SearchFilters = {}): void {

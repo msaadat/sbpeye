@@ -38,11 +38,6 @@ h1, h2, h3, h4, h5, h6 {
   -webkit-backdrop-filter: none;
 }
 
-/* Keep the filter rail subtly distinct so the eye separates the three panes. */
-.circular-workspace .circular-filters.glass-panel {
-  background: color-mix(in srgb, var(--sbp-subtle) 60%, var(--sbp-surface));
-}
-
 /* ---- Buttons ------------------------------------------------------------- */
 .p-button {
   border-radius: var(--sbp-radius);
@@ -123,15 +118,6 @@ h1, h2, h3, h4, h5, h6 {
     border-color 0.18s var(--sbp-ease);
 }
 
-/* ---- Workspace tabs ------------------------------------------------------ */
-.workspace-tab {
-  transition:
-    color 0.18s var(--sbp-ease),
-    background-color 0.18s var(--sbp-ease),
-    border-color 0.18s var(--sbp-ease),
-    box-shadow 0.18s var(--sbp-ease);
-}
-
 /* ---- Circulars page: reduce visual clutter ------------------------------- */
 
 /* Lighten the toolbars so they read as quiet dividers, not banded strips. */
@@ -149,51 +135,6 @@ h1, h2, h3, h4, h5, h6 {
   background: var(--sbp-subtle);
 }
 
-/* Pinned section: drop the heavy gold wash for a quiet surface with a thin
-   gold accent. The star + accent bar carry the "pinned" signal. */
-.pinned-results-section {
-  background: var(--sbp-bg);
-  border-bottom: 1px solid var(--sbp-border);
-  box-shadow: none;
-}
-
-.pinned-results-heading {
-  background: color-mix(in srgb, var(--sbp-bg) 94%, var(--sbp-gold) 6%);
-}
-
-/* The rows are rounded now, so an inset left bar would render as a curved
-   sliver. The gold tint plus the filled bookmark icon carry "pinned". */
-.pinned-result-item {
-  background: color-mix(in srgb, var(--sbp-gold) 12%, var(--sbp-bg));
-  box-shadow: none;
-}
-
-.pinned-result-item:hover {
-  background: color-mix(in srgb, var(--sbp-gold) 20%, var(--sbp-bg));
-}
-
-.pinned-result-item.active {
-  background: color-mix(in srgb, var(--sbp-green) 11%, var(--sbp-surface));
-}
-
-/* Detail header action row was a rainbow of severities (purple/red/green/blue/
-   grey/black). Neutralise to one muted ink; let colour appear only on hover so
-   the document title stays the focal point. */
-.detail-actions .p-button.p-button-icon-only {
-  color: var(--sbp-muted);
-}
-
-.detail-actions .p-button.p-button-icon-only:not(:disabled):hover {
-  color: var(--sbp-green-strong);
-  background: color-mix(in srgb, var(--sbp-green) 10%, transparent);
-}
-
-/* Keep the AI action subtly special — a quiet gold tint, not full purple. */
-.detail-actions .p-button.p-button-icon-only:first-child:not(:disabled):hover {
-  color: var(--sbp-gold);
-  background: color-mix(in srgb, var(--sbp-gold) 12%, transparent);
-}
-
 /* ---- Chat: messages, citations, empty state ------------------------------ */
 .chat-message {
   animation: sbp-rise-in 0.22s var(--sbp-ease) both;
@@ -202,10 +143,6 @@ h1, h2, h3, h4, h5, h6 {
 .user-message {
   background: color-mix(in srgb, var(--sbp-green) 9%, var(--sbp-surface));
   border-color: color-mix(in srgb, var(--sbp-green) 26%, var(--sbp-border));
-}
-
-.document-pill {
-  transition: background-color 0.18s var(--sbp-ease), border-color 0.18s var(--sbp-ease);
 }
 
 .chat-empty-state {
@@ -288,8 +225,7 @@ h1, h2, h3, h4, h5, h6 {
 }
 
 /* ---- Detail pane sections: gentle stagger on open ------------------------ */
-.detail-pane-scroll > .detail-section,
-.detail-pane-scroll > .detail-document-header {
+.detail-pane-scroll > .detail-section{
   animation: sbp-fade-in 0.26s var(--sbp-ease) both;
 }
 
@@ -313,8 +249,7 @@ h1, h2, h3, h4, h5, h6 {
 @media (prefers-reduced-motion: reduce) {
   .chat-message,
   .chat-empty-state,
-  .detail-pane-scroll > .detail-section,
-  .detail-pane-scroll > .detail-document-header {
+  .detail-pane-scroll > .detail-section{
     animation: none;
   }
 

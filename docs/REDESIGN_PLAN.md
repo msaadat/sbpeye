@@ -24,7 +24,9 @@ standing is always in view, and every claim carries a receipt.
 Each phase is independently shippable. Within a phase, items land in table order unless noted.
 
 **Status:** Foundations FN1–FN8 landed (2026-10-03); every screen passes the contrast sweep in
-both themes and at 375px. SH5 and RD5 done (2026-12-25). Everything else open.
+both themes and at 375px. SH5 and RD5 done (2026-12-25). The circular reader
+landed 2027-01-02 (SH2, SR1, RD2, RD3, LN1, LN2); SH1 and SH4 dropped, because the narrow rail stays.
+Everything else open.
 
 ---
 
@@ -43,22 +45,22 @@ IDs are two-letter phase codes, because `F1`–`F7` already belong to `LAWS_FRON
 | **FN6** | References and counts in mono | `styles.css` | XS | ☑ landed |
 | **FN7** | Serif on document surfaces (titles, letter body, page headings) | `styles.css` | S | ☑ landed |
 | **FN8** | Show all-caps SBP titles in title case | `lib/displayTitle.ts` | S | ☑ landed |
-| **SH1** | Labelled sidebar with counts and a workspace section | `App.vue` | M | ☐ |
-| **SH2** | Account menu: sync, AI key, news, about, theme, sign out | `App.vue` | S | ☐ |
+| **SH1** | Labelled sidebar with counts and a workspace section | `App.vue` | M | ✗ dropped |
+| **SH2** | Account menu: sync, AI key, news, about, theme, sign out | `App.vue` | S | ☑ landed |
 | **SH3** | One search box: circulars, laws, or ask (`/` to focus) | `App.vue`, router | M | ☐ |
-| **SH4** | Reading mode: sidebar collapses to an icon rail | `App.vue`, `CircularsView.vue`, `LawsView.vue` | S | ☐ |
+| **SH4** | Reading mode: sidebar collapses to an icon rail | `App.vue`, `CircularsView.vue`, `LawsView.vue` | S | ✗ dropped |
 | **SH5** | One page-header pattern for Values, Settings, EcoData, Admin | `PageHeader.vue`, views | S | ☑ done |
-| **SR1** | Facet rail: standing, department, issued (with per-year bars) | `CircularsView.vue` | M | ☐ |
+| **SR1** | Facet rail: standing, department, issued (with per-year bars) | `CircularsView.vue` | M | ☑ landed |
 | **SR2** | Preview pane: standing, changed-by, changes, actions | `CircularsView.vue` | M | ☐ |
 | **SR3** | Superseded hidden by default, one row to show them | `CircularsView.vue`, search API | S | ☐ |
 | **SR4** | Corpus tabs: Circulars · Laws · Ask about the query | `CircularsView.vue` | S | ☐ |
 | **RD1** | Standing banner with "Read consolidated version" | `CircularDetailPane.vue` | S | ☐ |
-| **RD2** | Document header and reading column | `CircularDetailPane.vue` | S | ☐ |
-| **RD3** | Labelled action bar (Pin, Ask about this, Original PDF, More) | `CircularDetailPane.vue` | S | ☐ |
+| **RD2** | Document header and reading column | `CircularDetailPane.vue` | S | ☑ landed |
+| **RD3** | Labelled action bar (Pin, Ask about this, Original PDF, More) | `CircularDetailPane.vue` | S | ☑ landed |
 | **RD4** | Margin change notes from consolidation requirements | `CircularDetailPane.vue`, `ConsolidatedView.vue` | L | ☐ |
 | **RD5** | Inline references as text links, not pills (letters and chat) | `styles.css`, `ChatView.vue` | XS | ☑ done |
-| **LN1** | Lineage tab: vertical timeline, oldest first | new `LineageTimeline.vue` | M | ☐ |
-| **LN2** | Graph becomes "View as graph" from the timeline | `CircularDetailPane.vue` | XS | ☐ |
+| **LN1** | Lineage tab: vertical timeline, oldest first | new `LineageTimeline.vue` | M | ☑ landed |
+| **LN2** | Graph becomes "View as graph" from the timeline | `CircularDetailPane.vue` | XS | ☑ landed |
 | **AK1** | Sources panel: quoted passage, standing, "open at passage" | `ChatView.vue` | M | ☐ |
 | **AK2** | Numbered citation chips in the answer | `ChatView.vue`, answer renderer | M | ☐ |
 | **AK3** | Key-figure tiles when an answer is a set of values | answer renderer | M | ☐ |
@@ -261,6 +263,11 @@ top search field across both corpora; Enter searches circulars, a tab switches t
 72px icon rail. **SH5**: Values, Settings, EcoData and Admin get the same page header (eyebrow,
 serif title, one-line description) and drop the centred card layout.
 
+**As built (2027-01-02).** SH1 and SH4 are dropped: the narrow rail stays at every width, because it
+leaves more room for the page, and turns solid green. SH2 is an account button opening a menu (AI
+provider, news, theme, about, sign out) with a dot when the provider needs attention. The sync
+button stays on the rail, because its colour is how you see the corpus is out of date.
+
 Done when: the six icons are gone from the rail; every view has the same shell; at 375px the
 bottom tab bar is unchanged.
 
@@ -272,6 +279,15 @@ standing, "changed by", "it changes", summary or a "Draft summary" empty state, 
 **SR3** hides superseded results by default and says so in one row ("Superseded matches are
 hidden by the Standing filter · Show them"). **SR4** puts Circulars · Laws · Ask about "…" tabs
 above the results.
+
+**As built (2027-01-02).** SR1 is the full list with no circular open. A green band holds the corpus
+total, the workspace menu, the search box and one bar per year (`YearChart.vue`: click, drag, or
+arrow keys with Enter). Below it the results are one sheet, and the filters (`CircularFacets.vue`:
+department, standing, issued, tag) are in a column on the right, not the left, so the titles start
+beside the rail. At 960px and below the column becomes the Filters popover, and phones have no
+year bars. Counts come from `/api/circulars/facets`. Tag chips are gone from the rows; a tag is a filter
+and is listed in the reader. The Standing filter covers part of SR3: superseded circulars can
+be hidden, but are shown by default. SR2 and SR4 are not built.
 
 ## 5. Reader (RD) and Lineage (LN)
 
@@ -293,6 +309,15 @@ paragraph (MB1).
 **LN1** replaces the relationship chips with a vertical timeline in the right panel: date,
 verb, reference, one line of what changed, and a "You are reading" marker. **LN2** keeps the
 graph behind "View as graph".
+
+**As built (2027-01-02).** With a circular open, the two bars above the list go, and the list carries
+its own search, a Filters popover and a menu for workspaces, selecting and CSV. A row is a title
+and one line: reference, date, and the standing in words unless it is in force. RD3's buttons are
+Ask · Pin · PDF · Details · More. The details panel leads with the circular's values when it has
+three or fewer (`lib/keyFigures.ts`), then the summary, the timeline, regulations, documents and
+tags. LN1 is newest first, and shows the verb and title: nothing stored says in one line what
+changed. It lists direct links only, and folds after six. LN2 is in the More menu. RD1's banner and
+RD4's margin notes are not built.
 
 ## 6. Ask (AK)
 

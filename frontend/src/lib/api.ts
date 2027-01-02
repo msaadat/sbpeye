@@ -797,6 +797,8 @@ export interface SearchFilters {
   tag?: string | null
   /** Comma-separated stored statuses; absent means all. */
   status?: string | null
+  /** Leave superseded circulars out, unless `q` names one by its reference. */
+  hide_superseded?: boolean
   page?: number
   per_page?: number
 }
@@ -1340,13 +1342,15 @@ export interface CircularFacets {
   years: { year: number; count: number }[]
   departments: { department: string; count: number }[]
   statuses: Record<string, number>
+  /** How many `hide_superseded` left out. */
+  superseded_hidden: number
 }
 
 /** How many of a search's results fall in each year, department and status. */
 export function getCircularFacets(filters: SearchFilters, signal?: AbortSignal): Promise<CircularFacets> {
-  const { q = '', start_year, end_year, department, tag, status } = filters
+  const { q = '', start_year, end_year, department, tag, status, hide_superseded } = filters
   return requestJson<CircularFacets>(
-    `/circulars/facets${toQueryString({ q, start_year, end_year, department, tag, status })}`,
+    `/circulars/facets${toQueryString({ q, start_year, end_year, department, tag, status, hide_superseded })}`,
     { signal },
   )
 }
@@ -1363,12 +1367,13 @@ export async function getCircularSearch(
     sort_by = 'relevance',
     tag,
     status,
+    hide_superseded,
     page = 1,
     per_page = 20,
   } = filters
 
   return requestJson<PaginatedResponse<CircularSummary>>(
-    `/circulars/search${toQueryString({ q, start_year, end_year, department, sort_by, tag, status, page, per_page })}`,
+    `/circulars/search${toQueryString({ q, start_year, end_year, department, sort_by, tag, status, hide_superseded, page, per_page })}`,
     { signal },
   )
 }
@@ -2024,9 +2029,10 @@ export function buildCsvExportUrl(filters: SearchFilters = {}): string {
     sort_by = 'relevance',
     tag,
     status,
+    hide_superseded,
   } = filters
 
-  return `${API_BASE}/circulars/export_csv${toQueryString({ q, start_year, end_year, department, sort_by, tag, status })}`
+  return `${API_BASE}/circulars/export_csv${toQueryString({ q, start_year, end_year, department, sort_by, tag, status, hide_superseded })}`
 }
 
 export function navigateToCsvExport(filters: SearchFilters = {}): void {

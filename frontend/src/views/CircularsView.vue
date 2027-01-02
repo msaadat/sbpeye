@@ -17,6 +17,7 @@ import CircularFilters from '@/components/CircularFilters.vue'
 import CircularResultContent from '@/components/CircularResultContent.vue'
 import CircularSearchField from '@/components/CircularSearchField.vue'
 import YearChart from '@/components/YearChart.vue'
+import { STATUSES } from '@/lib/circularStatus'
 import { isHeadingTo } from '@/lib/navigation'
 import { useKeepScroll } from '@/lib/useKeepScroll'
 import { useResizablePane } from '@/lib/useResizablePane'
@@ -84,8 +85,12 @@ const department = ref<string | null>(null)
 const tag = ref<string | null>(null)
 const startYear = ref<number | null>(null)
 const endYear = ref<number | null>(null)
-// The stored statuses to show; none chosen means all.
-const statuses = ref<string[]>([])
+// The stored statuses to show; none chosen means all. A search starts without the superseded.
+const USUAL_STATUSES = STATUSES.filter((status) => status !== 'superseded')
+const statuses = ref<string[]>(USUAL_STATUSES)
+const supersededHidden = computed(() => statuses.value.join() === USUAL_STATUSES.join())
+// As the address and a saved workspace hold it, where nothing at all means the usual.
+const statusParam = computed(() => (supersededHidden.value ? '' : statuses.value.join(',') || 'all'))
 const sortBy = ref('relevance')
 let searchController: AbortController | undefined
 const facets = ref<Facets | null>(null)
@@ -99,9 +104,9 @@ const selectedCircularId = computed(() =>
 const resultsPane = useResizablePane('sbp:resultsPaneWidth', 352, 224, 640)
 const totalPages = computed(() => Math.max(1, Math.ceil(totalRecords.value / perPage.value)))
 // Shown on the Filters button, so a narrowed search is never silently hidden. The search box
-// stays in view, so the query itself is not counted.
+// stays in view, so the query itself is not counted, and the superseded have a line of their own.
 const activeFilterCount = computed(() =>
-  [department.value, tag.value, startYear.value, endYear.value, statuses.value.length].filter(Boolean).length)
+  [department.value, tag.value, startYear.value, endYear.value, statuses.value.length && !supersededHidden.value].filter(Boolean).length)
 const filterPopover = ref<InstanceType<typeof Popover> | null>(null)
 const filterPopoverOpen = ref(false)
 const workspaceMenu = ref<InstanceType<typeof Menu> | null>(null)
@@ -134,6 +139,9 @@ const resultsLabel = computed(() => {
   if (!searchedFor.value && !activeFilterCount.value) return 'Latest circulars'
   return `${totalRecords.value.toLocaleString()} circular${totalRecords.value === 1 ? '' : 's'}`
 })
+const supersededCount = computed(() => (
+  supersededHidden.value ? facets.value?.superseded_hidden
+    : statuses.value.length ? 0 : facets.value?.statuses.superseded) ?? 0)
 const workspaceLabel = computed(() => {
   const workspace = activeWorkspace.value
   if (!workspace) return 'Workspace'
@@ -146,7 +154,8 @@ const tagOptions = computed<SelectOption[]>(() => [
 const filters = computed<SearchFilters>(() => ({
   q: query.value.trim(), start_year: startYear.value, end_year: endYear.value,
   department: department.value || null, sort_by: sortBy.value, tag: tag.value || null,
-  status: statuses.value.join(',') || null,
+  status: supersededHidden.value ? null : statuses.value.join(',') || null,
+  hide_superseded: supersededHidden.value,
   page: page.value, per_page: perPage.value,
 }))
 
@@ -155,7 +164,9 @@ function queryString(value: unknown): string {
 }
 
 function parseStatuses(value: unknown): string[] {
-  return typeof value === 'string' && value ? value.split(',') : []
+  if (typeof value !== 'string' || !value) return USUAL_STATUSES
+  const chosen = STATUSES.filter((status) => value.split(',').includes(status))
+  return chosen.length === STATUSES.length ? [] : chosen
 }
 
 function readRouteFilters() {
@@ -188,7 +199,8 @@ function applySearchState(state: SearchFilters = {}) {
   query.value = typeof state.q === 'string' ? state.q : ''
   department.value = typeof state.department === 'string' && state.department ? state.department : null
   tag.value = typeof state.tag === 'string' && state.tag ? state.tag : null
-  statuses.value = parseStatuses(state.status)
+  // A workspace saved before this was a choice has no `hide_superseded`, and gets the usual.
+  statuses.value = parseStatuses(state.status || (state.hide_superseded === false ? 'all' : ''))
   startYear.value = Number(state.start_year) || null
   endYear.value = Number(state.end_year) || null
   sortBy.value = typeof state.sort_by === 'string' && state.sort_by ? state.sort_by : 'relevance'
@@ -202,7 +214,7 @@ function routeQuery(): Record<string, string> {
   if (query.value.trim()) result.q = query.value.trim()
   if (department.value) result.department = department.value
   if (tag.value) result.tag = tag.value
-  if (statuses.value.length) result.status = statuses.value.join(',')
+  if (statusParam.value) result.status = statusParam.value
   if (startYear.value) result.start_year = String(startYear.value)
   if (endYear.value) result.end_year = String(endYear.value)
   if (sortBy.value !== 'relevance') result.sort_by = sortBy.value
@@ -351,13 +363,19 @@ async function loadOptions() {
   } finally { optionsLoading.value = false }
 }
 
+/** Show the superseded with the rest, or leave them out again. */
+function toggleSuperseded() {
+  statuses.value = supersededHidden.value ? [] : USUAL_STATUSES
+  void loadCirculars(true, true)
+}
+
 /**
  * The counts beside the full list. Asked for apart from the results, which never wait for
- * them, and not at all while a circular is open, when nothing shows them. A failure leaves the
- * last counts: they help choose a filter, and every filter works without them.
+ * them. While a circular is open only a narrowed list needs them, to say what it left out.
+ * A failure leaves the last counts: they help choose a filter, and every filter works without them.
  */
 async function loadFacets() {
-  if (selectedCircularId.value) return
+  if (selectedCircularId.value && !filters.value.q && !activeFilterCount.value) return
   const { page: _page, per_page: _perPage, sort_by: _sortBy, ...scope } = filters.value
   const key = JSON.stringify(scope)
   if (key === facetsKey) return
@@ -559,7 +577,7 @@ function clearFilters() {
   tag.value = null
   startYear.value = null
   endYear.value = null
-  statuses.value = []
+  statuses.value = USUAL_STATUSES
   sortBy.value = 'relevance'
   void loadCirculars(true, true)
 }
@@ -701,7 +719,7 @@ onActivated(() => {
     const nextDept = queryString(route.query.department) || null
     const nextTag = queryString(route.query.tag) || null
     const nextStatus = queryString(route.query.status)
-    if (nextQ !== query.value || nextDept !== department.value || nextTag !== tag.value || nextStatus !== statuses.value.join(',')) {
+    if (nextQ !== query.value || nextDept !== department.value || nextTag !== tag.value || nextStatus !== statusParam.value) {
       readRouteFilters()
       void loadCirculars()
     }
@@ -790,6 +808,10 @@ onBeforeUnmount(() => {
               <template v-else>Searching…</template>
             </span>
             <button v-if="activeFilterCount" type="button" class="results-clear" @click="clearFilters">Clear filters</button>
+            <span v-if="resultsLoaded && supersededCount" class="results-superseded">
+              {{ supersededCount.toLocaleString() }} superseded {{ supersededHidden ? 'hidden' : 'included' }}
+              <button type="button" class="results-clear" @click="toggleSuperseded">{{ supersededHidden ? 'Show' : 'Hide' }}</button>
+            </span>
             <!-- Without search words there is nothing to be relevant to, and it is always by date. -->
             <Select
               v-if="query.trim()"
@@ -838,6 +860,10 @@ onBeforeUnmount(() => {
               >
                 <span>{{ activeWorkspace?.name || 'Workspace' }}</span><i class="pi pi-angle-down" />
               </button>
+            </div>
+            <div v-if="resultsLoaded && (searchedFor || activeFilterCount) && supersededCount" class="results-superseded">
+              {{ supersededCount.toLocaleString() }} superseded {{ supersededHidden ? 'hidden' : 'included' }}
+              <button type="button" class="results-clear" @click="toggleSuperseded">{{ supersededHidden ? 'Show' : 'Hide' }}</button>
             </div>
           </template>
           <Message v-if="errorMessage" severity="error" :closable="false">{{ errorMessage }}</Message>
@@ -897,7 +923,7 @@ onBeforeUnmount(() => {
               :max-tags="0"
             />
           </button>
-          <div v-if="!loading && resultsLoaded && !rows.length && !errorMessage" class="empty-table-state"><i class="pi pi-search" /><strong>No circulars found</strong><span>Adjust the filters and try again.</span></div>
+          <div v-if="!loading && resultsLoaded && !rows.length && !errorMessage" class="empty-table-state"><i class="pi pi-search" /><strong>No circulars found</strong><span>{{ supersededHidden && supersededCount ? 'Only superseded circulars match.' : 'Adjust the filters and try again.' }}</span></div>
         </div>
 
         <div class="results-toolbar">

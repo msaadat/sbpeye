@@ -400,8 +400,8 @@ sbpeye dry-run --dept bprd --year 2025  # Preview what would be scraped
 ### API Routes
 | Method | Path | Description |
 |--------|------|-------------|
-| GET | `/api/circulars/search` | Hybrid search. Query: `q`, `tag`, `department`, `start_year`, `end_year`, `sort_by`, `status` (comma list of active/amended/superseded/cancelled), `source` (circulars/laws/all, default circulars), `doc_type`. A department is matched by its whole name here, in the facets and in the CSV |
-| GET | `/api/circulars/facets` | Counts for the results page's filters: per year, department and status. Same filters as search; each count leaves its own filter out. With words it counts only the closest matches, which is what search ranks. Pinned by `tests/test_search_facets.py` |
+| GET | `/api/circulars/search` | Hybrid search. Query: `q`, `tag`, `department`, `start_year`, `end_year`, `sort_by`, `status` (comma list of active/amended/superseded/cancelled), `source` (circulars/laws/all, default circulars), `doc_type`, `hide_superseded` (off by default; the results page sends it, and a superseded circular named by its reference is returned anyway). A department is matched by its whole name here, in the facets and in the CSV |
+| GET | `/api/circulars/facets` | Counts for the results page's filters: per year, department and status. Same filters as search; each count leaves its own filter out. `superseded_hidden` is how many `hide_superseded` left out. With words it counts only the closest matches, which is what search ranks. Pinned by `tests/test_search_facets.py` |
 | GET | `/api/laws` | List or search laws & regulations. Query: `q`, `doc_type`, `parent_id`, `top_level`, `include_delisted` |
 | GET | `/api/laws/types` | Document-type facets with counts |
 | GET | `/api/laws/most_cited` | Top-level documents ranked by distinct citing circulars (parts roll up to their container; a circular-backed row's own circular is excluded). Query: `limit` (default 12). Feeds the laws landing page |

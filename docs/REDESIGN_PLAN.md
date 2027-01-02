@@ -52,7 +52,7 @@ IDs are two-letter phase codes, because `F1`–`F7` already belong to `LAWS_FRON
 | **SH5** | One page-header pattern for Values, Settings, EcoData, Admin | `PageHeader.vue`, views | S | ☑ done |
 | **SR1** | Facet rail: standing, department, issued (with per-year bars) | `CircularsView.vue` | M | ☑ landed |
 | **SR2** | Preview pane: standing, changed-by, changes, actions | `CircularsView.vue` | M | ☐ |
-| **SR3** | Superseded hidden by default, one row to show them | `CircularsView.vue`, search API | S | ☐ |
+| **SR3** | Superseded hidden by default, one line to show them | `CircularsView.vue`, `search.py` | S | ☑ landed |
 | **SR4** | Corpus tabs: Circulars · Laws · Ask about the query | `CircularsView.vue` | S | ☐ |
 | **RD1** | Standing banner with "Read consolidated version" | `CircularDetailPane.vue` | S | ☐ |
 | **RD2** | Document header and reading column | `CircularDetailPane.vue` | S | ☑ landed |
@@ -288,8 +288,13 @@ arrow keys with Enter). Below it the results are one sheet, and the filters (`Ci
 department, standing, issued, tag) are in a column on the right, not the left, so the titles start
 beside the rail. At 960px and below the column becomes the Filters popover, and phones have no
 year bars. Counts come from `/api/circulars/facets`. Tag chips are gone from the rows; a tag is a filter
-and is listed in the reader. The Standing filter covers part of SR3: superseded circulars can
-be hidden, but are shown by default. SR2 and SR4 are not built.
+and is listed in the reader. SR2 and SR4 are not built.
+
+**SR3 as built (2027-01-02).** The line above the results says "11 superseded hidden · Show", and
+"included · Hide" once they are shown. It is not counted as a filter. One named by its reference is
+found anyway: hidden, it would read as a circular we do not hold. Cancelled ones still show. The page
+asks for this (`hide_superseded`), so the API and the chat's search are as they were. In the address,
+no `status` means hidden and `status=all` means everything, so an old link now opens without them.
 
 ## 5. Reader (RD) and Lineage (LN)
 

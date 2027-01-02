@@ -19,6 +19,9 @@ export function circularStanding(status?: string | null): Standing {
   return 'unknown'
 }
 
+/** Every stored status, in the order a filter lists them. */
+export const STATUSES = ['active', 'amended', 'superseded', 'cancelled']
+
 const LABELS: Record<Exclude<Standing, 'unknown'>, string> = {
   'in-force': 'In force',
   amended: 'Amended',

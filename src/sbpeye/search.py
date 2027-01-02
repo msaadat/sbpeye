@@ -215,7 +215,7 @@ class SearchEngine(SemanticRetriever):
         return any(
             value.strip() if isinstance(value, str) else value
             for name, value in scope.items()
-            if name != "exact_department"
+            if name not in ("exact_department", "named_ids")
         )
 
     def _eligible_circular_ids(
@@ -298,8 +298,13 @@ class SearchEngine(SemanticRetriever):
         tag: str | None = None,
         statuses: Collection[str] | None = None,
         exact_department: bool = False,
+        hide_superseded: bool = False,
+        named_ids: Collection[str] = (),
     ):
         """Apply the circular-corpus filters to a query. Shared by every search path.
+
+        `hide_superseded` leaves out superseded circulars except those in `named_ids`, which
+        the query asked for by reference: one that is named and missing reads as not held.
 
         `exact_department` is for a department picked from a list, where "FD" must not also
         mean "SHSFD". A model or a person types one from memory, so the default stays loose:
@@ -334,6 +339,11 @@ class SearchEngine(SemanticRetriever):
             )
         if statuses:
             q_obj = q_obj.filter(func.coalesce(Circular.status, "active").in_(statuses))
+        if hide_superseded:
+            q_obj = q_obj.filter(or_(
+                func.coalesce(Circular.status, "active") != "superseded",
+                Circular.id.in_(named_ids),
+            ))
         return q_obj
 
     def _law_fts_ranks(
@@ -1089,8 +1099,14 @@ class SearchEngine(SemanticRetriever):
             vector_ranks = {cid: rank for cid, rank in vector_ranks.items() if cid in eligible_ids}
         return ref_ids, bm25_ranks, vector_ranks, evidence
 
-    def facets(self, query: str, db: Session, **scope) -> dict[str, dict]:
-        """Circulars per year, department and status: ``{"years": {2024: 3}, …}``.
+    def _named_superseded(self, query: str, db: Session, scope: dict) -> set[str]:
+        """Superseded circulars the query gives the reference of, within the other filters."""
+        scope = {**scope, "statuses": ["superseded"], "hide_superseded": False}
+        return {c.id for c in self._search_by_reference(query, db, self.FACET_REFERENCES, **scope)}
+
+    def facets(self, query: str, db: Session, **scope) -> dict:
+        """Circulars per year, department and status: ``{"years": {2024: 3}, …}``, and how
+        many superseded ones `hide_superseded` leaves out.
 
         Each is counted without its own filter, so choosing a year does not empty the other
         years. Without a query the counts are exact. With one they cover what `search` would
@@ -1098,10 +1114,12 @@ class SearchEngine(SemanticRetriever):
         applied afterwards looks deeper, and can find more than was counted here.
         """
         expanded_tokens = expand_query_tokens(tokenize(query))
+        named = self._named_superseded(query, db, scope) if scope.get("hide_superseded") else set()
+        scope["named_ids"] = named
         dimensions = {
             "years": (extract("year", Circular.date), ("start_year", "end_year")),
             "departments": (Circular.department, ("department",)),
-            "statuses": (func.coalesce(Circular.status, "active"), ("statuses",)),
+            "statuses": (func.coalesce(Circular.status, "active"), ("statuses", "hide_superseded", "named_ids")),
         }
         candidates: dict[tuple, set[str]] = {}
         counts = {}
@@ -1120,6 +1138,10 @@ class SearchEngine(SemanticRetriever):
             else:
                 rows = self._apply_circular_filters(rows, **rest)
             counts[name] = {held: count for held, count in rows.group_by(value).all() if held}
+        counts["superseded_hidden"] = (
+            max(0, counts["statuses"].get("superseded", 0) - len(named))
+            if scope.get("hide_superseded") else 0
+        )
         return counts
 
     def search(
@@ -1134,6 +1156,7 @@ class SearchEngine(SemanticRetriever):
         doc_type: str | None = None,
         statuses: Collection[str] | None = None,
         exact_department: bool = False,
+        hide_superseded: bool = False,
     ) -> tuple[list[dict], int]:
         """Hybrid search returning ``([{dict}, …], total_count)``.
 
@@ -1159,7 +1182,10 @@ class SearchEngine(SemanticRetriever):
             "tag": tag,
             "statuses": statuses,
             "exact_department": exact_department,
+            "hide_superseded": hide_superseded,
         }
+        if hide_superseded and include_circulars:
+            scope["named_ids"] = self._named_superseded(query, db, scope)
         query_tokens = tokenize(query)
 
         # Empty query → return the latest of whichever corpus was asked for

@@ -1,14 +1,12 @@
 <script setup lang="ts">
-/** Which standings to show. An empty model means all of them, which is how a search starts. */
+/** Which standings to show. An empty model means all of them. */
 import { computed } from 'vue'
 import Checkbox from 'primevue/checkbox'
-import { standingLabel } from '@/lib/circularStatus'
+import { STATUSES, standingLabel } from '@/lib/circularStatus'
 
 defineProps<{ counts?: Record<string, number> }>()
 const chosen = defineModel<string[]>({ required: true })
 const emit = defineEmits<{ search: [] }>()
-
-const STATUSES = ['active', 'amended', 'superseded', 'cancelled']
 
 const ticked = computed({
   get: () => (chosen.value.length ? chosen.value : STATUSES),

@@ -86,6 +86,26 @@ def test_status_filter(corpus, q):
     assert _found(corpus, q=q, status="nonsense") == ["a", "b", "c", "d"]
 
 
+@pytest.mark.parametrize("q", ["", "saving deposits"])
+def test_superseded_can_be_left_out_and_counted(corpus, q):
+    assert _found(corpus, q=q, hide_superseded=True) == ["a", "b", "d"]
+    params = {"q": q, "hide_superseded": True}
+    body = corpus.get("/api/circulars/facets", params=params).json()
+    assert body["superseded_hidden"] == 1
+    assert body["statuses"]["superseded"] == 1
+    assert {row["year"]: row["count"] for row in body["years"]} == {2023: 1, 2024: 2}
+    assert corpus.get("/api/circulars/facets", params={"q": q}).json()["superseded_hidden"] == 0
+
+
+def test_a_superseded_circular_named_by_its_reference_is_never_left_out(corpus):
+    q = "SHSFD Circular No. 1 of 2023"
+    assert "c" in _found(corpus, q=q, hide_superseded=True)
+    params = {"q": q, "hide_superseded": True}
+    assert corpus.get("/api/circulars/facets", params=params).json()["superseded_hidden"] == 0
+    # The other filters still hold.
+    assert "c" not in _found(corpus, q=q, hide_superseded=True, department="FD")
+
+
 def test_csv_holds_what_the_page_shows(corpus):
     text = corpus.get("/api/circulars/export_csv", params={"department": "FD", "status": "active"}).text
     assert len(text.strip().splitlines()) == 2

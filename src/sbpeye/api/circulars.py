@@ -60,6 +60,7 @@ def search_circulars(
     sort_by: str = "relevance",
     tag: str | None = None,
     status: str | None = None,
+    hide_superseded: bool = False,
     source: str = "circulars",
     doc_type: str | None = None,
     page: int = 1,
@@ -71,7 +72,8 @@ def search_circulars(
     The default keeps this endpoint circular-only, because law results carry a different
     shape and the SPA has no way to render them yet; a caller that opts in gets mixed
     items discriminated by `result_kind`. `status` is a comma-separated list, and
-    `department` is one the page listed, so it is matched whole.
+    `department` is one the page listed, so it is matched whole. `hide_superseded` is how the
+    page starts: it leaves those out unless `q` names one by its reference.
     """
     page = max(page, 1)
     per_page = min(max(per_page, 1), 100)
@@ -89,6 +91,7 @@ def search_circulars(
             source=source,
             doc_type=doc_type,
             statuses=_parse_statuses(status),
+            hide_superseded=hide_superseded,
             exact_department=True,
         )
     except ValueError as exc:
@@ -124,6 +127,7 @@ def get_search_facets(
     department: str | None = None,
     tag: str | None = None,
     status: str | None = None,
+    hide_superseded: bool = False,
     db: Session = Depends(get_db),
 ):
     """How many of a search's results fall in each year, department and status.
@@ -138,6 +142,7 @@ def get_search_facets(
         department=department,
         tag=tag,
         statuses=_parse_statuses(status),
+        hide_superseded=hide_superseded,
         exact_department=True,
     )
     return {
@@ -151,6 +156,7 @@ def get_search_facets(
             )
         ],
         "statuses": {status: counts["statuses"].get(status, 0) for status in STATUSES},
+        "superseded_hidden": counts["superseded_hidden"],
     }
 
 
@@ -242,6 +248,7 @@ def export_search_csv(
     sort_by: str = "relevance",
     tag: str | None = None,
     status: str | None = None,
+    hide_superseded: bool = False,
     db: Session = Depends(get_db)
 ):
     results, _ = search_engine.search(
@@ -252,6 +259,7 @@ def export_search_csv(
         sort_by=sort_by,
         tag=tag,
         statuses=_parse_statuses(status),
+        hide_superseded=hide_superseded,
         exact_department=True,
     )
 

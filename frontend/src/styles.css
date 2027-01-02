@@ -1444,6 +1444,12 @@ body.sbp-pane-resizing iframe {
   cursor: pointer;
 }
 
+.is-reading .results-superseded {
+  padding: 0 0.85rem 0.4rem 1.65rem;
+  color: var(--sbp-muted);
+  font-size: var(--sbp-fs-meta);
+}
+
 .results-sort {
   margin-left: auto;
 }

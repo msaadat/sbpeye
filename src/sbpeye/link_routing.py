@@ -17,6 +17,7 @@ from .circular_identity import (
 DOCUMENT_EXTENSIONS = {".pdf", ".doc", ".docx", ".xls", ".xlsx"}
 
 from .sbp_urls import is_allowed_sbp_url, normalize_sbp_url
+from .scraper.clean_html import _content_root
 
 
 def attachment_info(url: str) -> dict:
@@ -222,10 +223,16 @@ def harvest_reference_links(html: str | bytes, db: Session, current: Circular) -
     The redesigned site pre-renders in-text references as real ``<a>`` links to other
     circular slugs. Resolving those anchors against stored circulars gives deterministic
     relationship targets (no LLM needed), which callers merge with the model's output.
+
+    Only links inside the letter count. A page with no letter has none: SBP answers some
+    circular addresses with its list of circulars, and every row of that is a link.
     """
     soup = BeautifulSoup(html, "html.parser")
+    letter, found = _content_root(soup)
+    if not found:
+        return []
     targets: dict[str, Circular] = {}
-    for anchor in soup.find_all("a", href=True):
+    for anchor in letter.find_all("a", href=True):
         try:
             url = normalize_sbp_url(anchor.get("href", ""))
         except ValueError:

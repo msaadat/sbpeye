@@ -11,9 +11,9 @@ Measured over the traced turns, across 1,399 result entries handed to chat:
   inlined*, the most expensive item in the payload.
 * **36.1%** were `amended`, which is a different thing entirely and must not be dropped:
   the circular is still the rule, something later modified part of it, and the base text
-  is where the bulk of the requirements live. `_recompute_statuses` derives `amended`
-  from `adds_to` (1,423 edges) and `clarifies` (435) as well as `amends` (838), so most
-  of that third had nothing changed at all.
+  is where the bulk of the requirements live. `circular_status` derives `amended`
+  from `adds_to` (1,423 edges) as well as `amends` (838), so much of that third had only
+  been added to. (`clarifies`, 435 edges, counted too when this was measured.)
 * Of the amended entries that resolve to the corpus, **64.8% arrived with no amender
   anywhere in the result set** — the model read a figure still printed in a circular
   still in force, with the document that changed it absent.
@@ -210,8 +210,8 @@ def test_an_ordinary_question_does_not(query):
 
 
 def test_an_amended_circular_is_still_the_rule_and_stays(db, no_vectors):
-    """The bucket includes every `adds_to` and `clarifies` target — 1,858 of 3,172
-    relationships — where nothing was changed. Dropping it discards the base text."""
+    """The bucket includes every `adds_to` target, where nothing already there was
+    changed. Dropping it discards the base text."""
     _add(db, "amend-1", status="amended")
     _add(db, "live-1", status="active")
 
@@ -222,7 +222,7 @@ def test_an_amended_circular_is_still_the_rule_and_stays(db, no_vectors):
 
 
 def test_an_amended_circular_is_not_demoted_either(db, no_vectors):
-    """Ranking a circular lower because someone once clarified it is noise, not signal."""
+    """Ranking a circular lower because someone once added to it is noise, not signal."""
     strong = _add(db, "amend-1", status="amended",
                   title="Enhanced Due Diligence for high risk customers")
     _add(db, "live-1", status="active", title="Unrelated matters")

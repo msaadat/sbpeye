@@ -19,7 +19,8 @@ from datetime import datetime
 
 from sqlalchemy.orm import Session
 
-from .circular_ai import _recompute_statuses, _resolve_reference
+from .circular_ai import _resolve_reference
+from .circular_status import recompute_statuses
 from .link_routing import normalize_reference
 from .models import Circular, CircularEntity, CircularRelationship
 
@@ -157,7 +158,7 @@ def apply_llm_snapshot(db: Session, snapshot: dict) -> dict:
             relationships_created += 1
 
     db.flush()
-    _recompute_statuses(db)
+    recompute_statuses(db)
     db.commit()
 
     return {

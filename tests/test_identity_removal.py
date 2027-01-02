@@ -137,6 +137,27 @@ def test_remove_api_backs_up_only_selected_records_and_preserves_research(client
         assert db.execute("SELECT count(*) FROM attachments").fetchone()[0] == 1
 
 
+@pytest.mark.parametrize("kind, year, status", [
+    ("amends", 2021, "amended"),
+    ("clarifies", 2021, "active"),  # changes nothing
+    ("amends", 2011, "active"),  # older than what it is said to amend
+])
+def test_what_is_left_after_a_removal_sets_the_status(removal_data, kind, year, status):
+    """The same rule as `circular_status`, through this module's raw connection."""
+    manager, factory, *_ = removal_data
+    with factory() as db:
+        db.get(Circular, "kept").date = datetime(2018, 1, 1)
+        db.add(Circular(id="other", title="Other", date=datetime(year, 1, 1)))
+        db.flush()
+        db.add(CircularRelationship(source_id="other", target_id="kept", type=kind))
+        db.commit()
+    state = prepare(manager)
+    manager.remove(state["removal_hash"])
+    assert finish(manager)["status"] == "complete"
+    with factory() as db:
+        assert db.get(Circular, "kept").status == status
+
+
 @pytest.mark.parametrize("phase", ["corpus_committed", "indexes_verified"])
 def test_removal_resumes_from_journal_without_second_backup(removal_data, phase):
     manager, _, old, _, _, _ = removal_data

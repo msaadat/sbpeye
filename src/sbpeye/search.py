@@ -7,6 +7,7 @@ from datetime import datetime
 from sqlalchemy import case, column, or_, select, table, text
 from sqlalchemy.orm import Session, defer, joinedload, load_only, selectinload
 
+from .circular_status import AMENDING_RELATIONSHIPS, REPLACING_RELATIONSHIPS, can_change
 from .database import collection, embedding_backend
 from .models import (
     Circular,
@@ -69,12 +70,9 @@ logger = logging.getLogger(__name__)
 # read the column: 13.2% of every result set handed to chat was withdrawn text, 11.9% of
 # it in the top three positions. See `docs/CHAT_CONTEXT_PLAN.md` C11.
 WITHDRAWN_STATUSES = frozenset({"superseded", "cancelled"})
-# The edges that leave a circular *amended* — still the rule, with something later
-# modifying part of it. `_recompute_statuses` derives the status from exactly these, and
-# `adds_to` and `clarifies` outnumber `amends` almost two to one, which is why an amended
-# circular must never be dropped or demoted: most of them had nothing changed at all.
-AMENDING_RELATIONSHIPS = frozenset({"amends", "adds_to", "clarifies"})
-REPLACING_RELATIONSHIPS = frozenset({"supersedes", "cancels"})
+# An amended circular must never be dropped or demoted. `circular_status` derives the status
+# from AMENDING_RELATIONSHIPS, where `adds_to` outnumbers `amends`: in many amended circulars
+# nothing that was already there changed.
 # Amenders named on a result row, most recent first. Fan-out is a median of 1 and a p90
 # of 3, but `BSD Circular No.18 of 2001` has 266 — uncapped, annotating that one row
 # would cost ~16,000 characters, which is a fifth of a whole search response spent on a
@@ -97,7 +95,11 @@ def _relationship_annotation(circular: Circular) -> dict | None:
     always follow it but that the omission becomes checkable afterwards: an answer citing
     an amended circular without mentioning the amendment is one join away from a flag.
     """
-    edges = [edge for edge in (circular.amended_by or []) if edge.source is not None]
+    edges = [
+        edge for edge in (circular.amended_by or [])
+        if edge.source is not None
+        and can_change(edge.source.id, edge.source.date, circular.id, circular.date)
+    ]
     replacing = [edge for edge in edges if edge.type in REPLACING_RELATIONSHIPS]
     amending = [edge for edge in edges if edge.type in AMENDING_RELATIONSHIPS]
     # Replacement wins when both exist: a circular that was amended and later superseded

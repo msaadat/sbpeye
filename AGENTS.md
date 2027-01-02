@@ -52,6 +52,7 @@ SBPEye/
 │   ├── document_structure.py       # Headings, clause numbers and tables from a PDF or plain text
 │   ├── chat_charts.py              # Charts in answers: checking what the model asked for, and their text form
 │   ├── chat_runs.py                # Answers being written, kept apart from the page that asked for them
+│   ├── circular_status.py          # Which relationships change a circular, and the status they give it
 │   ├── citation_pages.py           # Which page a citation means, so its link opens there
 │   ├── chat_memory.py              # What a follow-up is told about the reading behind earlier answers
 │   ├── corpus_tools.py             # Provider-free corpus reads for MCP: CorpusSession, analysis, relationships, files
@@ -337,7 +338,8 @@ sbpeye circulars checklist          # Generate compliance checklists
 sbpeye circulars relationships      # Extract circular relationships
 sbpeye circulars consolidate        # Consolidate amendment chains (merged requirement views)
 sbpeye circulars ocr --limit 10 -v  # Read scanned annexure pages (--force to try another model)
-sbpeye circulars status             # Recompute status from relationships
+sbpeye circulars status             # Recompute status from relationships (no AI)
+                                    # --recheck-links first deletes page links that are not in the letter
 
 # Run full pipeline
 sbpeye circulars all --dept bprd --year 2025
@@ -509,6 +511,11 @@ cd frontend && npm run typecheck  # TypeScript type checking
 - Dependencies managed with uv (`pyproject.toml`, `uv.lock`)
 - DB sessions are managed via FastAPI dependency injection (`get_db` generator)
 - Database migrations are handled automatically via `_ensure_columns()` in database.py (no Alembic); it also creates the `circulars_fts` virtual table
+- A circular's status comes from its relationships through `circular_status.recompute_statuses`, and
+  from nowhere else. `clarifies` changes nothing, so it leaves a circular Active. An edge counts only if `can_change` allows it: not from itself, and not from a
+  circular of an earlier **year**. It compares years because stored dates are often wrong within
+  one. Links are harvested only from inside the letter, because SBP answers some circular
+  addresses with its list of circulars. Pinned by `tests/test_circular_status.py`
 - The FTS5 keyword index (`circulars_fts`) is maintained at the application layer, not via SQL triggers — any code path that changes a circular's or attachment's text must call `index_circular_fts(db, circular)` (search.py) alongside the existing ChromaDB write, or the circular won't surface in keyword search
 - `document_structure.py` puts the heading path and clause numbers on every checklist unit. An
   annexure's title sits above all of its sections, because the title can carry the rule: under

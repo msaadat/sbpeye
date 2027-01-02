@@ -7,7 +7,8 @@ from sqlalchemy.orm import Session
 
 from .ai import get_ai_client
 from .database import SessionLocal
-from .link_routing import resolve_reference_in_context
+from .circular_status import LINK_ONLY_CONFIDENCE, recompute_statuses
+from .link_routing import harvest_reference_links, resolve_reference_in_context
 from .models import AIGenerationJob, Circular, CircularConsolidation, CircularEntity, CircularRelationship
 from .llm_debug import emit_event, trace_operation
 
@@ -50,7 +51,6 @@ def _resolve_reference(
 
 def _harvest_anchor_targets(db: Session, circular: Circular) -> list[Circular]:
     """Deterministic relationship targets from the circular's pre-linked page anchors."""
-    from .link_routing import harvest_reference_links
     from .scraper.circulars import cached_circular_html
 
     html = cached_circular_html(circular)
@@ -62,22 +62,36 @@ def _harvest_anchor_targets(db: Session, circular: Circular) -> list[Circular]:
         return []
 
 
-def _recompute_statuses(db: Session) -> None:
-    status_map: dict[str, str] = {}
-    priority = {"cancelled": 3, "superseded": 2, "amended": 1, "active": 0}
-    for relationship in db.query(CircularRelationship).filter(
-        CircularRelationship.target_id.isnot(None)
-    ):
-        target_status = {
-            "supersedes": "superseded",
-            "cancels": "cancelled",
-        }.get(relationship.type, "amended")
-        current = status_map.get(relationship.target_id, "active")
-        if priority[target_status] > priority[current]:
-            status_map[relationship.target_id] = target_status
+def remove_stale_link_edges(db: Session) -> list[CircularRelationship]:
+    """Delete link-only edges that the source's saved page does not support.
 
-    for circular in db.query(Circular):
-        circular.status = status_map.get(circular.id, "active")
+    Pages were once harvested whole, so a saved page that was really SBP's circulars list
+    linked its circular to the thirty newest ones. An edge whose page is not saved is kept,
+    because there is nothing to check it against. Returns what was deleted.
+    """
+    from .scraper.circulars import cached_circular_html
+
+    edges: dict[str, list[CircularRelationship]] = {}
+    for edge in db.query(CircularRelationship).filter(
+        CircularRelationship.type == "clarifies",
+        CircularRelationship.confidence == LINK_ONLY_CONFIDENCE,
+        CircularRelationship.target_id.isnot(None),
+    ):
+        edges.setdefault(edge.source_id, []).append(edge)
+
+    removed = []
+    for source_id, source_edges in edges.items():
+        circular = db.get(Circular, source_id)
+        html = cached_circular_html(circular) if circular is not None else None
+        if not html:
+            continue
+        linked = {target.id for target in harvest_reference_links(html, db, circular)}
+        for edge in source_edges:
+            if edge.target_id not in linked:
+                db.delete(edge)
+                removed.append(edge)
+    db.flush()
+    return removed
 
 
 def _compute_outputs(
@@ -153,7 +167,7 @@ def _persist_outputs(db: Session, circular: Circular, outputs: dict, client=None
                 target_id=target.id,
                 target_reference=target.reference or target.title,
                 type="clarifies",
-                confidence=0.4,
+                confidence=LINK_ONLY_CONFIDENCE,
             ))
         if client is not None:
             from .supersession import apply_blanket_supersession
@@ -162,7 +176,7 @@ def _persist_outputs(db: Session, circular: Circular, outputs: dict, client=None
         apply_annexure_supersession(db, circular, relationships)
         circular.relationships_generated_at = generated_at
         db.flush()
-        _recompute_statuses(db)
+        recompute_statuses(db)
         # The amendment chain may have gained or lost a member; stored
         # consolidations touching any affected circular need regeneration.
         from .consolidation import mark_stale

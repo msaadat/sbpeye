@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 
+from .circular_status import status_from
 from .identity_migration import (
     _backup, _dependencies, _tables, _where, _write_connection, fingerprint,
     known_dependency, open_readonly, plan_migration, quote_identifier,
@@ -55,6 +56,11 @@ def plan_removal(corpus_path, app_path=None):
     return report
 
 
+def _date(value):
+    """A date as SQLite holds it: text, because this connection is not the ORM's."""
+    return datetime.fromisoformat(value) if value else None
+
+
 def _delete_source(db, mapping, migration_id):
     old, new = mapping["old_id"], mapping["new_id"]
     tables = _tables(db)
@@ -67,8 +73,12 @@ def _delete_source(db, mapping, migration_id):
         db.execute("UPDATE circular_relationships SET target_id=NULL WHERE target_id=?", (old,))
         if "status" in columns:
             for target in targets:
-                kinds = {row[0] for row in db.execute("SELECT type FROM circular_relationships WHERE target_id=?", (target,))}
-                status = "cancelled" if "cancels" in kinds else "superseded" if "supersedes" in kinds else "amended" if kinds else "active"
+                found = db.execute("SELECT date FROM circulars WHERE id=?", (target,)).fetchone()
+                if found is None:
+                    continue
+                edges = db.execute("""SELECT r.type, r.source_id, c.date FROM circular_relationships r
+                                      LEFT JOIN circulars c ON c.id=r.source_id WHERE r.target_id=?""", (target,))
+                status = status_from(target, _date(found[0]), [(kind, source, _date(date)) for kind, source, date in edges])
                 db.execute("UPDATE circulars SET status=? WHERE id=?", (status, target))
     if "circular_consolidations" in tables:
         # Discard the entire derived chain if any provenance points at the removed

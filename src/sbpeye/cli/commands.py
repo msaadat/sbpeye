@@ -811,8 +811,8 @@ def graph(circular_id, depth, limit, refresh, verbose, delay):
                     if nid and nid not in visited:
                         queue.append((nid, current_depth + 1))
 
-        from sbpeye.circular_ai import _recompute_statuses
-        _recompute_statuses(db)
+        from sbpeye.circular_status import recompute_statuses
+        recompute_statuses(db)
         db.commit()
 
         if circular_id:
@@ -828,34 +828,29 @@ def graph(circular_id, depth, limit, refresh, verbose, delay):
 
 
 @circulars.command()
+@click.option("--recheck-links", is_flag=True,
+              help="First delete relationships taken from page links that are not in the saved letter")
 @click.option("--verbose", "-v", is_flag=True, help="Print extra details")
-def status(verbose):
+def status(recheck_links, verbose):
     """Recompute circular status from relationships (active/amended/superseded/cancelled)."""
+    from sbpeye.circular_ai import remove_stale_link_edges
+    from sbpeye.circular_status import recompute_statuses
+
     db = SessionLocal()
     try:
-        rels = db.query(CircularRelationship).all()
-        status_map = {}
+        if recheck_links:
+            removed = remove_stale_link_edges(db)
+            if verbose:
+                for edge in removed:
+                    print(f"  removed link: {edge.source_id} -> {edge.target_reference}")
+            print(f"Removed {len(removed)} relationships that were not links in the letter.")
 
-        for rel in rels:
-            if rel.target_id:
-                target_status = "superseded" if rel.type == "supersedes" else "amended" if rel.type == "amends" else "cancelled" if rel.type == "cancels" else "amended"
-                current = status_map.get(rel.target_id, "active")
-                priority = {"cancelled": 3, "superseded": 2, "amended": 1, "active": 0}
-                if priority.get(target_status, 0) > priority.get(current, 0):
-                    status_map[rel.target_id] = target_status
-
-        updated = 0
-        all_circulars = db.query(Circular).all()
-        for c in all_circulars:
-            new_status = status_map.get(c.id, "active")
-            if c.status != new_status:
-                c.status = new_status
-                updated += 1
-                if verbose:
-                    print(f"  {c.reference or c.id}: {c.status} -> {new_status}")
-
+        changed = recompute_statuses(db)
+        if verbose:
+            for circular, old, new in changed:
+                print(f"  {circular.reference or circular.id}: {old} -> {new}")
         db.commit()
-        print(f"Updated {updated} circular statuses. Total: {len(status_map)} circulars affected.")
+        print(f"Updated {len(changed)} circular statuses.")
     finally:
         db.close()
 
@@ -927,7 +922,7 @@ def run_all(dept, year, limit, skip_llm, no_attachment_vectorize, full_listing, 
 
     print(f"\n[8/8] Computing statuses...")
     ctx = click.Context(status)
-    ctx.params = {"verbose": verbose}
+    ctx.params = {"recheck_links": False, "verbose": verbose}
     with ctx:
         status.invoke(ctx)
 

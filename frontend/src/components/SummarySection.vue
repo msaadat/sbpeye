@@ -1,17 +1,12 @@
 <script setup lang="ts">
-/**
- * The collapsible summary block in a detail rail.
- *
- * Collapsed unless the parent says otherwise: the laws rail is scanned for relationships and
- * values, which an expanded paragraph pushes below the fold. The circular reader opens it.
- */
+/** The summary at the top of a reader's details, which can be folded away. */
 import { computed, ref } from 'vue'
 import { marked } from 'marked'
 import DOMPurify from 'dompurify'
 
-const props = defineProps<{ summary: string; label?: string; defaultOpen?: boolean }>()
+const props = defineProps<{ summary: string }>()
 
-const expanded = ref(props.defaultOpen)
+const expanded = ref(true)
 
 // Called from the template this re-parsed on every re-render of the parent rail rather
 // than when the summary changed, and `v-show` meant it ran for a block that is collapsed
@@ -31,7 +26,7 @@ const rendered = computed(() => DOMPurify.sanitize(marked.parse(props.summary) a
         @click="expanded = !expanded"
       >
         <span class="section-label">
-          <i class="pi pi-align-left section-icon" />{{ props.label || 'Summary' }}
+          <i class="pi pi-align-left section-icon" />In short
         </span>
         <i :class="expanded ? 'pi pi-chevron-up' : 'pi pi-chevron-down'" />
       </button>

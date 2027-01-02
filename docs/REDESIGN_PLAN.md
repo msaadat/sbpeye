@@ -61,13 +61,13 @@ IDs are two-letter phase codes, because `F1`–`F7` already belong to `LAWS_FRON
 | **RD5** | Inline references as text links, not pills (letters and chat) | `styles.css`, `ChatView.vue` | XS | ☑ done |
 | **LN1** | Lineage tab: vertical timeline, oldest first | new `LineageTimeline.vue` | M | ☑ landed |
 | **LN2** | Graph becomes "View as graph" from the timeline | `CircularDetailPane.vue` | XS | ☑ landed |
-| **AK1** | Sources panel: quoted passage, standing, "open at passage" | `ChatView.vue` | M | ☐ |
+| **AK1** | Sources: quoted passage, standing, opens at the page | `answer_sources.py`, `ChatSources.vue` | M | ☑ landed |
 | **AK2** | Numbered citation chips in the answer | `ChatView.vue`, answer renderer | M | ☐ |
-| **AK3** | Key-figure tiles when an answer is a set of values | answer renderer | M | ☐ |
-| **AK4** | Composer scope chip (circulars and laws / attached) | `ChatView.vue` | S | ☐ |
-| **LW1** | Text view first, PDF as a toggle | `LawsView.vue` | M | ☐ |
-| **LW2** | Amendment footnotes as inline provenance markers | `LawsView.vue`, law text parser | L | ☐ |
-| **LW3** | Editions panel and contents outline | `LawsView.vue` | M | ☐ |
+| **AK3** | Key-figure tiles when an answer is a set of values | `answer_figures.py`, `AnswerFigures.vue` | M | ☑ landed, not yet run with a real model |
+| **AK4** | Composer scope control (everything / attached) | `ChatScope.vue` | S | ☑ landed |
+| **LW1** | Text view first, PDF as a toggle | `LawDetailPane.vue`, `LawText.vue` | M | ☑ landed |
+| **LW2** | Amendment footnotes as inline provenance markers | `LawText.vue`, `lib/lawText.ts` | L | ☑ landed |
+| **LW3** | Editions panel and contents outline | `LawDetailPane.vue` | M | ◐ editions landed, outline not built |
 | **TD1** | `/today` home: follows, latest, standing, releases | new `TodayView.vue`, router | M | ☐ |
 | **TD2** | "Changes to what you follow" from workspace pins | API + `TodayView.vue` | M | ☐ |
 | **MB1** | Phone reader: inline change notes, segmented Letter · Lineage · Requires | `CircularDetailPane.vue` | S | ☐ |
@@ -331,6 +331,21 @@ tiles. **AK4**: the composer carries its scope as a chip.
 The passage ledger already records which chunks each turn sent, so AK1 is a rendering problem;
 AK3 needs a structured-output contract with the model.
 
+**As built (2027-01-02).** The sources are cards under the answer, not a panel beside it, so the
+thread keeps its width. They are not read from the passage ledger, which lasts one turn: they are
+worked out from the saved answer and the corpus each time, so every old answer has them too. A
+quotation is the sentence that shares most words with the one citing it, and a card has none where
+no sentence clearly does. Nothing is asked of a model.
+
+- No header on a wide screen. Attaching moved into the question box, and exporting into the
+  conversation's menu. Under 960px a slim bar carries the title, export and new chat.
+- Workspaces sit below the conversations, outside their scroll.
+- Citations in the text are still links with the document's name. AK2 is not built.
+- The tiles (AK3) are asked for at the end of the answer and drawn at the top. Written last, they
+  repeat an answer that exists instead of steering one that does not, and nothing waits for them.
+  Answers saved before this have none. How often a real model offers them, and how often the check
+  refuses them, has not been measured.
+
 ## 7. Laws (LW)
 
 The Laws artboard. **LW1** shows the extracted text first, with the PDF one toggle away.
@@ -339,6 +354,19 @@ into inline markers on the clause they annotate — a parser over `content_text`
 SBP Act before generalising. **LW3** adds the editions panel ("1 edition held · captured 11 Aug
 2026 · no change detected since") and a contents outline built from the Act's own table of
 contents.
+
+**As built (2027-01-02).** `LawsView.vue` keeps the library and the overview; the open law is
+`LawDetailPane.vue`, which shares `documentPane.css` with the circular reader. The library is one
+list of rows at different depths, for browsing and for search results.
+
+- `parseLawText` joins the PDF's lines into paragraphs and lifts footnote numbers out of the words
+  they stuck to. It changes no words: what it drops is page numbers and repeated page headings.
+  Checked over the 105 editions in force that have text.
+- 88 of the 105 open as text. Another 16 open as the PDF: tables and code lists, scans, and Acts
+  where a section number cannot be told from a footnote's. `readable` decides, and the reader can switch.
+  The last is a web page with no file to show, so it opens as text regardless.
+- The National Accountability Ordinance prints its notes as endnotes, so its numbers stay as printed.
+- The switch keeps the page. Choosing the PDF is remembered for the next law; opening one page in it is not.
 
 ## 8. Today (TD)
 

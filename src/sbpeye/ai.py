@@ -13,6 +13,7 @@ from openai import APIError, OpenAI
 from sqlalchemy.orm import Session
 
 from .answer_checks import LISTING_TOOLS, check_answer
+from .answer_figures import resolve_figures
 from .chat_charts import resolve_charts
 from .chat_memory import MAX_NOTE_CHARS, research_note
 from .chat_retrieval import attached_laws, law_with_parts
@@ -55,6 +56,7 @@ from .intelligence.generation import (
 from .intelligence.prompts import (
     _ANSWER_CONTRACT,
     _CHART_RULES,
+    _FIGURE_RULES,
     _CITATION_RULES,
     OCR_PROMPT,
     TOOL_LABELS as TOOL_LABELS,
@@ -988,7 +990,7 @@ class AIClient(GenerationMixin, CorpusTools):
             "You are an expert assistant for SBP circulars and regulations. "
             "No tools are available in this step. Answer using only the selected "
             "context and source material below.\n\n"
-            f"{_CITATION_RULES}\n\n{_CHART_RULES}\n\n{_ANSWER_CONTRACT}"
+            f"{_CITATION_RULES}\n\n{_CHART_RULES}\n\n{_FIGURE_RULES}\n\n{_ANSWER_CONTRACT}"
         )
         warning = (
             "\n\nSome extracts below were too long to include whole and are marked "
@@ -1107,14 +1109,14 @@ class AIClient(GenerationMixin, CorpusTools):
         return self._turn_handles.pages.complete(answer) if self._turn_handles else answer
 
     def draw_charts(self, answer: str, db: Session) -> str:
-        """The finished answer with its charts checked against what this turn was given.
+        """The finished answer with its charts and key figures checked against what this turn was given.
 
         A message that made tool calls is the model's own words, so a figure in one proves
         nothing. An earlier answer does count: "chart those" is a fair follow-up.
         """
         given = [str(message.get("content") or "") for message in self._turn_messages
                  if not message.get("tool_calls")]
-        return resolve_charts(answer, db, given)
+        return resolve_figures(resolve_charts(answer, db, given), given)
 
     def verify_answer(
         self, answer: str, db: Session, selected_circular_ids: list[str] | None = None,

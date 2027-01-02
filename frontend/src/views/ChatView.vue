@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { displayTitle } from '@/lib/displayTitle'
 import { formatDate, formatTime } from '@/lib/formatDate'
-import { lawName, lawTypeLabel } from '@/lib/lawName'
+import { lawName } from '@/lib/lawName'
 import { computed, defineAsyncComponent, markRaw, nextTick, onActivated, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useConfirm } from 'primevue/useconfirm'
@@ -13,7 +13,7 @@ import Menu from 'primevue/menu'
 import ProgressSpinner from 'primevue/progressspinner'
 import ChatComposer from '@/components/ChatComposer.vue'
 import ChatMessageItem, { type LocalMessage, type TurnStep } from '@/components/ChatMessageItem.vue'
-import CircularResultContent from '@/components/CircularResultContent.vue'
+import ChatScope from '@/components/ChatScope.vue'
 import {
   buildDocumentContentUrl,
   deleteChatSession,
@@ -21,9 +21,7 @@ import {
   getChatSession,
   getChatSessions,
   getCircularDetail,
-  getCircularSearch,
   getLawDetail,
-  getLaws,
   pageFromQuery,
   renameChatSession,
   resolveDocument,
@@ -59,10 +57,7 @@ const sessions = ref<ChatSession[]>([])
 const messages = ref<LocalMessage[]>([])
 const selectedCirculars = ref<CircularSummary[]>([])
 const selectedLaws = ref<LawSummary[]>([])
-const searchResults = ref<CircularSummary[]>([])
-const lawResults = ref<LawSummary[]>([])
 const currentSessionId = ref<string | null>(null)
-const contextQuery = ref('')
 const sessionFilter = ref('')
 /** What a search of every conversation found; null until it has answered. */
 const foundSessions = ref<ChatSession[] | null>(null)
@@ -72,7 +67,6 @@ const sessionLimit = ref(SESSION_PAGE)
 const openedSession = ref<ChatSession | null>(null)
 const sessionsLoading = ref(false)
 const sessionLoading = ref(false)
-const searchLoading = ref(false)
 const editingMessageId = ref<string | null>(null)
 const renamingSessionId = ref<string | null>(null)
 const renameDraft = ref('')
@@ -128,18 +122,11 @@ const now = ref(Date.now())
 let elapsedTimer: number | undefined
 let sessionsTimer: number | undefined
 
-let searchTimer: number | undefined
-let contextSearchController: AbortController | null = null
 let sessionSearchTimer: number | undefined
 let sessionSearchController: AbortController | null = null
 let sessionLoadEpoch = 0
 let loadingSessionId: string | null = null
-/** Laws first, as there are few of them, unless a circular's number is being typed. */
-const resultKinds = computed(() => (
-  /\bcircular|\bno\b|\d\s+of\s+\d{2}/i.test(contextQuery.value) ? ['circulars', 'laws'] : ['laws', 'circulars']
-))
-
-/** What the chips show: every attached document, of either kind. */
+/** Every attached document, of either kind. */
 const attachments = computed(() => [
   ...selectedCirculars.value.map((circular) => ({
     id: circular.id,
@@ -159,15 +146,6 @@ const activeSession = computed(() =>
   sessions.value.find((session) => session.id === currentSessionId.value)
   || (openedSession.value?.id === currentSessionId.value ? openedSession.value : null))
 const activeSessionIsWorkspace = computed(() => activeSession.value?.session_type === 'workspace')
-const contextModeLabel = computed(() => {
-  if (activeSessionIsWorkspace.value) return `${selectedCirculars.value.length} workspace pins`
-  return hasContext.value ? `${attachments.value.length} attached` : 'Whole corpus'
-})
-const contextModeHint = computed(() =>
-  hasContext.value
-    ? 'Answers are restricted to the attached documents first, then the wider index.'
-    : 'Answers search every circular and the laws & regulations. Attach documents to narrow the scope.',
-)
 const elapsedLabel = computed(() => {
   const total = Math.max(0, Math.floor((now.value - (shownTurn.value?.startedAt ?? now.value)) / 1000))
   if (total < 60) return `${total}s`
@@ -194,11 +172,6 @@ function isWorkspaceSession(session: ChatSession | null | undefined): boolean {
   return session?.session_type === 'workspace'
 }
 
-function sessionIconClass(session: ChatSession): string {
-  if (!isWorkspaceSession(session)) return 'pi-comments'
-  return session.is_default_workspace ? 'pi-home' : 'pi-folder'
-}
-
 function chatGroupLabel(session: ChatSession): string {
   const stamp = sessionTimestamp(session).getTime()
   const startOfToday = new Date()
@@ -210,31 +183,40 @@ function chatGroupLabel(session: ChatSession): string {
   return 'Older'
 }
 
-/** Workspaces first, then chats bucketed by recency — the rail was one flat list
-    where a workspace and a week-old thread looked identical. */
-const sessionGroups = computed(() => {
+interface SessionGroup { label: string; sessions: ChatSession[] }
+
+/** The conversations by how recent they are, then the workspaces, which have a place of their
+    own below the list so that a long one cannot push them out of reach. */
+const sessionLists = computed(() => {
   const needle = sessionFilter.value.trim().toLowerCase()
-  const visible = needle
+  const matching = needle
     ? foundSessions.value
       ?? sessions.value.filter((session) => (session.title || 'New chat').toLowerCase().includes(needle))
     : sessions.value
+  const chats = matching.filter((session) => !isWorkspaceSession(session))
+  const opened = activeSession.value
+  // One older than the list reaches is still on screen, and its menu is in its row.
+  if (opened && !needle && !isWorkspaceSession(opened) && !chats.some((session) => session.id === opened.id)) {
+    chats.push(opened)
+    chats.sort((a, b) => sessionTimestamp(b).getTime() - sessionTimestamp(a).getTime())
+  }
 
-  const groups: { label: string; sessions: ChatSession[] }[] = []
-  const push = (label: string, session: ChatSession) => {
-    const existing = groups.find((group) => group.label === label)
-    if (existing) existing.sessions.push(session)
+  const groups: SessionGroup[] = []
+  for (const session of chats) {
+    const label = chatGroupLabel(session)
+    const last = groups[groups.length - 1]
+    if (last?.label === label) last.sessions.push(session)
     else groups.push({ label, sessions: [session] })
   }
-
-  for (const session of visible) {
-    push(isWorkspaceSession(session) ? 'Workspaces' : chatGroupLabel(session), session)
-  }
-  return groups
+  const workspaces = matching.filter(isWorkspaceSession)
+  return [
+    { key: 'chats', groups },
+    { key: 'workspaces', groups: workspaces.length ? [{ label: 'Workspaces', sessions: workspaces }] : [] },
+  ]
 })
 
-const visibleSessionCount = computed(() =>
-  sessionGroups.value.reduce((total, group) => total + group.sessions.length, 0),
-)
+const nothingFound = computed(() => Boolean(sessionFilter.value.trim())
+  && sessionLists.value.every((list) => !list.groups.length))
 
 /** A full page of conversations means there may be older ones. */
 const hasOlderSessions = computed(() => !sessionFilter.value.trim()
@@ -326,12 +308,6 @@ function removeContext(id: string) {
   }
   selectedCirculars.value = selectedCirculars.value.filter((item) => item.id !== id)
   selectedLaws.value = selectedLaws.value.filter((item) => item.id !== id)
-}
-
-function clearContextSearch() {
-  contextQuery.value = ''
-  searchResults.value = []
-  lawResults.value = []
 }
 
 function updatePinnedState() {
@@ -437,7 +413,6 @@ async function showTurn(turn: Turn) {
   stoppedNotice.value = false
   editingMessageId.value = null
   renamingSessionId.value = null
-  clearContextSearch()
   await scrollToBottom(true)
 }
 
@@ -491,7 +466,10 @@ async function loadSession(sessionId: string, options: { silent?: boolean } = {}
       editingMessageId.value = null
     }
     currentSessionId.value = data.id
-    openedSession.value = data
+    openedSession.value = {
+      ...data,
+      updated_at: data.messages[data.messages.length - 1]?.created_at,
+    }
     if (silent && messages.value.length) {
       // Preserve existing DOM keys so reconciliation patches the finished bubble in place
       // instead of unmounting the thread and replaying the entry animation on every row.
@@ -508,8 +486,7 @@ async function loadSession(sessionId: string, options: { silent?: boolean } = {}
     }
     selectedCirculars.value = data.circulars || []
     selectedLaws.value = data.laws || []
-    clearContextSearch()
-    renamingSessionId.value = null
+      renamingSessionId.value = null
     preloadCircularCitations(messages.value)
     if (data.running && !silent) answering = data
     loaded = true
@@ -735,32 +712,6 @@ async function deleteMessage(message: LocalMessage) {
       life: 6000,
     })
   }
-}
-
-async function searchDocuments() {
-  contextSearchController?.abort()
-  const query = contextQuery.value.trim()
-  if (activeSessionIsWorkspace.value || query.length < 2) {
-    searchResults.value = []
-    lawResults.value = []
-    searchLoading.value = false
-    return
-  }
-
-  const controller = new AbortController()
-  contextSearchController = controller
-  searchLoading.value = true
-
-  // Each on its own: one failing is no reason to hide what the other found.
-  const [circulars, laws] = await Promise.allSettled([
-    getCircularSearch({ q: query, page: 1, per_page: 8 }, controller.signal),
-    getLaws({ q: query, per_page: 3 }, controller.signal),
-  ])
-  if (controller !== contextSearchController) return
-  searchResults.value = circulars.status === 'fulfilled' ? circulars.value.items : []
-  // A listing row that is a circular is found as the circular.
-  lawResults.value = laws.status === 'fulfilled' ? laws.value.items.filter((law) => !law.circular_id) : []
-  searchLoading.value = false
 }
 
 /** Attach what a link asked for: `/chat?circular_ids=…` or `/chat?law_ids=…`. */
@@ -1160,15 +1111,6 @@ function showsTurnSteps(index: number): boolean {
     && index === messages.value.length - 1
 }
 
-watch(contextQuery, () => {
-  if (searchTimer) {
-    window.clearTimeout(searchTimer)
-  }
-  searchTimer = window.setTimeout(() => {
-    void searchDocuments()
-  }, 250)
-})
-
 // The list is read again after a rename, a delete or a new answer, which can each change
 // what a search should show.
 watch([sessionFilter, sessions], ([, now], [, before]) => {
@@ -1194,7 +1136,7 @@ watch(() => route.params.sessionId, (raw) => {
   void loadSession(decoded)
 })
 
-useKeepScroll(['.chat-rail', '.chat-messages'])
+useKeepScroll(['.session-list.is-chats', '.chat-messages'])
 
 let initialMountDone = false
 
@@ -1238,10 +1180,8 @@ onActivated(async () => {
 
 onBeforeUnmount(() => {
   window.clearInterval(elapsedTimer)
-  window.clearTimeout(searchTimer)
   window.clearTimeout(sessionsTimer)
   window.clearTimeout(sessionSearchTimer)
-  contextSearchController?.abort()
   sessionSearchController?.abort()
   runningTurns.value.forEach((turn) => {
     turn.discarded = true
@@ -1252,107 +1192,76 @@ onBeforeUnmount(() => {
 </script>
 <template>
   <div class="chat-view sbp-pane-view" :class="{ 'rail-open': railOpen }">
-    <aside class="chat-rail sbp-rail">
-      <header class="sbp-rail-head">
-        <span class="sbp-rail-title">Conversations</span>
-        <span class="sbp-rail-count">{{ visibleSessionCount || '—' }}</span>
-      </header>
-
-      <Button
-        label="New chat"
-        icon="pi pi-plus"
-        size="small"
-        fluid
-        outlined
-        @click="newSession"
-      />
-
-      <div v-if="sessions.length > 6 || sessionFilter" class="sbp-search-field rail-search-field">
-        <i class="pi pi-search" />
-        <input
-          v-model="sessionFilter"
-          type="search"
-          placeholder="Search conversations"
-          aria-label="Search conversations"
-        >
-        <button
-          v-if="sessionFilter"
-          type="button"
-          class="sbp-search-clear"
-          aria-label="Clear conversation search"
-          @click="sessionFilter = ''"
-        ><i class="pi pi-times" /></button>
+    <aside class="chat-rail sbp-rail" aria-label="Conversations" @keydown.escape="railOpen = false">
+      <div class="rail-head">
+        <div class="sbp-search-field">
+          <i class="pi pi-search" />
+          <input v-model="sessionFilter" type="search" placeholder="Search chats" aria-label="Search conversations">
+          <button v-if="sessionFilter" type="button" class="sbp-search-clear" aria-label="Clear conversation search" @click="sessionFilter = ''"><i class="pi pi-times" /></button>
+        </div>
+        <Button label="New" aria-label="New chat" title="Start a new chat" @click="newSession" />
       </div>
 
-      <p v-if="sessionsLoading && !sessions.length" class="sbp-note">Loading sessions…</p>
-      <p v-else-if="!sessions.length" class="sbp-note">No saved chat sessions.</p>
-      <p v-else-if="!visibleSessionCount" class="sbp-note">No conversations match “{{ sessionFilter }}”.</p>
-
-      <div v-else class="session-list">
-        <template v-for="group in sessionGroups" :key="group.label">
-          <p class="session-group-label">{{ group.label }}</p>
+      <div
+        v-for="list in sessionLists"
+        v-show="list.key === 'chats' || list.groups.length"
+        :key="list.key"
+        class="session-list"
+        :class="`is-${list.key}`"
+      >
+        <template v-if="list.key === 'chats'">
+          <p v-if="sessionsLoading && !sessions.length" class="session-note">Loading conversations…</p>
+          <p v-else-if="nothingFound" class="session-note">No conversations match “{{ sessionFilter }}”.</p>
+          <p v-else-if="!list.groups.length && !sessionFilter" class="session-note">Your conversations are kept here.</p>
+        </template>
+        <template v-for="group in list.groups" :key="group.label">
+          <h2>{{ group.label }}</h2>
           <div
             v-for="session in group.sessions"
             :key="session.id"
             class="session-item"
-            :class="{ 'is-selected': session.id === currentSessionId, workspace: isWorkspaceSession(session) }"
+            :class="{ 'is-selected': session.id === currentSessionId }"
           >
-            <form
-              v-if="renamingSessionId === session.id"
-              class="session-rename"
-              @submit.prevent="saveSessionTitle(session.id)"
-            >
+            <form v-if="renamingSessionId === session.id" class="session-rename" @submit.prevent="saveSessionTitle(session.id)">
               <InputText
                 v-model="renameDraft"
                 size="small"
                 autofocus
                 maxlength="120"
-                aria-label="Session title"
-                @keydown.escape="renamingSessionId = null"
+                aria-label="Conversation title"
+                @keydown.escape.stop="renamingSessionId = null"
               />
-              <Button icon="pi pi-check" type="submit" size="small" text rounded aria-label="Save session title" />
-              <Button icon="pi pi-times" type="button" size="small" text rounded severity="secondary" aria-label="Cancel rename" @click="renamingSessionId = null" />
+              <Button icon="pi pi-check" type="submit" size="small" text aria-label="Save title" />
+              <Button icon="pi pi-times" type="button" size="small" text severity="secondary" aria-label="Cancel rename" @click="renamingSessionId = null" />
             </form>
             <template v-else>
-              <button
-                type="button"
-                class="sbp-row session-open"
-                :aria-current="session.id === currentSessionId ? 'true' : undefined"
-                @click="openSession(session)"
-              >
-                <span class="sbp-row-title session-name">
-                  <i class="pi" :class="isAnswering(session) ? 'pi-spin pi-spinner' : sessionIconClass(session)" />
-                  <span>{{ session.title || 'New chat' }}</span>
-                </span>
-                <span class="sbp-row-sub">
-                  <template v-if="isAnswering(session)">Thinking…</template>
+              <button type="button" class="session-open" :aria-current="session.id === currentSessionId ? 'true' : undefined" @click="openSession(session)">
+                <span class="session-name">{{ session.title || 'New chat' }}</span>
+                <span class="session-sub">
+                  <template v-if="isAnswering(session)"><i class="pi pi-spin pi-spinner" /> Answering</template>
                   <template v-else-if="isWorkspaceSession(session)">
-                    {{ (session.pinned_count || 0).toLocaleString() }} pinned
+                    {{ session.pinned_count ? `${session.pinned_count.toLocaleString()} pinned circular${session.pinned_count === 1 ? '' : 's'}` : 'No pinned circulars' }}
                   </template>
-                  <template v-else>
-                    {{ sessionDate(session) }}
-                  </template>
+                  <template v-else>{{ sessionDate(session) }}</template>
                 </span>
-                <span v-if="session.snippet" class="sbp-row-sub session-snippet">{{ session.snippet }}</span>
+                <span v-if="session.snippet" class="session-sub session-snippet">{{ session.snippet }}</span>
               </button>
-              <div class="session-item-actions">
-                <Button
-                  icon="pi pi-ellipsis-h"
-                  text
-                  rounded
-                  size="small"
-                  severity="secondary"
-                  :aria-label="`Actions for ${session.title || 'this conversation'}`"
-                  aria-haspopup="true"
-                  aria-controls="session-actions-menu"
-                  @click="openSessionMenu($event, session)"
-                />
-              </div>
+              <Button
+                class="session-more"
+                icon="pi pi-ellipsis-h"
+                text
+                size="small"
+                severity="secondary"
+                :aria-label="`Actions for ${session.title || 'this conversation'}`"
+                aria-haspopup="true"
+                aria-controls="session-actions-menu"
+                @click="openSessionMenu($event, session)"
+              />
             </template>
           </div>
         </template>
         <button
-          v-if="hasOlderSessions"
+          v-if="list.key === 'chats' && hasOlderSessions"
           type="button"
           class="session-older"
           :disabled="sessionsLoading"
@@ -1362,274 +1271,127 @@ onBeforeUnmount(() => {
 
       <Menu id="session-actions-menu" ref="sessionMenu" :model="sessionMenuItems" popup />
     </aside>
+    <button v-if="railOpen" type="button" class="rail-backdrop" aria-label="Hide conversations" @click="railOpen = false" />
 
-    <section class="chat-pane">
-      <!-- Context strip: the same role the search-controls bar plays on Circulars. -->
-      <header class="chat-context-bar">
-        <div class="context-header">
-          <Button
-            class="rail-toggle"
-            :icon="railOpen ? 'pi pi-times' : 'pi pi-bars'"
-            text
-            rounded
-            size="small"
-            severity="secondary"
-            :aria-label="railOpen ? 'Hide conversations' : 'Show conversations'"
-            :aria-expanded="railOpen"
-            @click="railOpen = !railOpen"
-          />
-          <span class="sbp-badge" :class="{ 'is-accent': hasContext }" :title="contextModeHint">
-            {{ contextModeLabel }}
-          </span>
-
-          <div v-if="activeSessionIsWorkspace" class="workspace-context-note">
-            <i class="pi pi-thumbtack" />
-            <span>Pins follow the workspace</span>
-          </div>
-
-          <div v-else class="sbp-search-field context-search-field">
-            <i class="pi pi-search" />
-            <input
-              v-model="contextQuery"
-              type="search"
-              placeholder="Attach circulars or laws for a narrower answer"
-              aria-label="Search circulars and laws to attach as context"
-            >
-            <button
-              v-if="contextQuery"
-              type="button"
-              class="sbp-search-clear"
-              aria-label="Clear context search"
-              @click="clearContextSearch"
-            ><i class="pi pi-times" /></button>
-          </div>
-
-          <!-- Session-level twin of the per-message download; also reachable here when
-               the conversations rail is collapsed. -->
-          <Button
-            v-if="activeSession && messages.length"
-            class="context-export"
-            icon="pi pi-download"
-            text
-            rounded
-            size="small"
-            severity="secondary"
-            aria-label="Export conversation as markdown"
-            title="Export conversation as Markdown"
-            @click="downloadSession(activeSession)"
-          />
-        </div>
-
-        <div v-if="hasContext" class="context-chip-list">
-          <RouterLink
-            v-for="attached in attachments"
-            :key="attached.id"
-            class="context-chip"
-            :to="attached.to"
-            :title="attached.title"
-          >
-            <span>{{ attached.label }}</span>
-            <button
-              v-if="!activeSessionIsWorkspace"
-              type="button"
-              :aria-label="`Remove ${attached.title}`"
-              @click.prevent.stop="removeContext(attached.id)"
-            >
-              <i class="pi pi-times" />
-            </button>
-          </RouterLink>
-          <button
-            v-if="!activeSessionIsWorkspace && attachments.length > 1"
-            type="button"
-            class="context-clear-all"
-            @click="clearContext"
-          >Clear all</button>
-        </div>
-
-        <div v-if="searchLoading" class="context-search-state">
-          <i class="pi pi-spin pi-spinner" />
-          <span>Searching circulars and laws</span>
-        </div>
-
-        <div
-          v-else-if="!activeSessionIsWorkspace && (searchResults.length || lawResults.length)"
-          class="context-results"
-        >
-          <template v-for="kind in resultKinds" :key="kind">
-            <template v-if="kind === 'laws' && lawResults.length">
-              <p class="context-results-label">Laws &amp; regulations</p>
-              <button
-                v-for="law in lawResults"
-                :key="law.id"
-                type="button"
-                class="circular-result-item"
-                :class="{ 'is-attached': isSelected(law.id) }"
-                :disabled="isSelected(law.id)"
-                @click="addLaw(law)"
-              >
-                <span class="result-select result-action-icon">
-                  <i class="pi" :class="isSelected(law.id) ? 'pi-check' : 'pi-plus'" />
-                </span>
-                <span class="result-content">
-                  <strong>{{ lawName(law) }}</strong>
-                  <span class="result-topline">
-                    <span class="result-reference">
-                      {{ law.parent_title ? displayTitle(law.parent_title) : lawTypeLabel(law.doc_type) }}
-                    </span>
-                  </span>
-                </span>
-              </button>
-            </template>
-            <template v-else-if="kind === 'circulars' && searchResults.length">
-              <p class="context-results-label">Circulars</p>
-              <button
-                v-for="result in searchResults"
-                :key="result.id"
-                type="button"
-                class="circular-result-item"
-                :class="{ 'is-attached': isSelected(result.id) }"
-                :disabled="isSelected(result.id)"
-                @click="addContext(result)"
-              >
-                <span class="result-select result-action-icon">
-                  <i class="pi" :class="isSelected(result.id) ? 'pi-check' : 'pi-plus'" />
-                </span>
-                <CircularResultContent :circular="result" />
-              </button>
-            </template>
-          </template>
-        </div>
+    <section class="chat-pane" aria-label="Chat">
+      <!-- Where the conversations are out of sight, this says which one is open. -->
+      <header class="chat-topbar">
+        <Button icon="pi pi-bars" text severity="secondary" aria-label="Show conversations" :aria-expanded="railOpen" @click="railOpen = true" />
+        <strong>{{ activeSession?.title || 'New chat' }}</strong>
+        <Button
+          v-if="activeSession && messages.length"
+          icon="pi pi-download"
+          text
+          severity="secondary"
+          aria-label="Export conversation as Markdown"
+          title="Export conversation as Markdown"
+          @click="downloadSession(activeSession)"
+        />
+        <Button icon="pi pi-plus" text severity="secondary" aria-label="New chat" title="New chat" @click="newSession" />
       </header>
 
-      <div
-        ref="messagesEl"
-        class="chat-messages"
-        role="log"
-        aria-live="polite"
-        aria-label="Conversation"
-        @scroll.passive="updatePinnedState"
-      >
-        <div v-if="sessionLoading" class="preview-loading compact-loading">
-          <ProgressSpinner aria-label="Loading conversation" />
-          <span>Loading conversation</span>
-        </div>
-
-        <div v-else-if="!messages.length" class="chat-empty-state">
-          <span class="chat-empty-icon"><i class="pi pi-comments" /></span>
-          <h2>Ask SBPEye about SBP circulars and laws</h2>
-          <p>
-            {{ hasContext
-              ? 'Your attached documents are searched first. Ask a question, or try one of these:'
-              : 'Answers search every circular and the laws & regulations. Attach documents above to narrow the scope, or try one of these:' }}
-          </p>
-          <div class="chat-empty-prompts">
-            <button
-              v-for="prompt in examplePrompts"
-              :key="prompt"
-              type="button"
-              class="chat-empty-prompt"
-              :disabled="sending"
-              @click="useExamplePrompt(prompt)"
-            >
-              <i class="pi pi-arrow-right" />
-              <span>{{ prompt }}</span>
-            </button>
+      <div class="chat-thread">
+        <div
+          ref="messagesEl"
+          class="chat-messages"
+          role="log"
+          aria-live="polite"
+          aria-label="Conversation"
+          @scroll.passive="updatePinnedState"
+        >
+          <div v-if="sessionLoading" class="preview-loading compact-loading">
+            <ProgressSpinner aria-label="Loading conversation" />
+            <span>Loading conversation</span>
           </div>
-        </div>
 
-        <template v-else>
+          <div v-else-if="!messages.length" class="chat-start">
+            <h1>Ask about SBP circulars and laws</h1>
+            <p>
+              {{ hasContext
+                ? `The ${activeSessionIsWorkspace ? 'circulars pinned in this workspace' : 'attached documents'} are searched first.`
+                : 'Answers come from every circular, law and regulation here, and link to what they cite.' }}
+            </p>
+            <ul>
+              <li v-for="prompt in examplePrompts" :key="prompt">
+                <button type="button" :disabled="sending" @click="useExamplePrompt(prompt)">
+                  <span>{{ prompt }}</span>
+                  <i class="pi pi-arrow-right" />
+                </button>
+              </li>
+            </ul>
+          </div>
 
-          <ChatMessageItem
-            v-for="(message, index) in messages"
-            :key="message.renderKey || message.id"
-            :message="message"
-            :session-id="currentSessionId"
-            :sending="sending"
-            :editing="editingMessageId === message.id"
-            :unanswered="isUnansweredUser(index)"
-            :live-steps="message.pending || showsTurnSteps(index) ? shownTurn?.steps : undefined"
-            :activity="message.pending ? shownTurn?.activity || 'Working' : ''"
-            :elapsed="message.pending ? elapsedLabel : ''"
-            :render-markdown="renderMarkdown"
-            :normalize-citations="normalizeCitationTokens"
-            @copy="copyMessage(message)"
-            @download="downloadMessage(message)"
-            @edit="editingMessageId = message.id"
-            @cancel-edit="editingMessageId = null"
-            @save-edit="saveEditedMessage(message, $event)"
-            @regenerate="regenerateMessage(index)"
-            @delete="confirmDeleteMessage(message)"
-            @retry="retryMessage(message)"
-            @citation-click="handleCitationClick"
-          />
-
-          <!-- Failures belong next to the turn that failed, not pinned above the
-               whole thread where they outlive the problem. -->
-          <div v-if="errorMessage" class="turn-error" role="alert">
-            <i class="pi pi-exclamation-triangle" />
-            <div class="turn-error-body">
-              <p>{{ errorMessage }}</p>
-              <Button
-                v-if="lastUserMessage && !sending"
-                label="Retry"
-                icon="pi pi-refresh"
-                size="small"
-                text
-                @click="retryLastTurn"
-              />
-            </div>
-            <Button
-              icon="pi pi-times"
-              text
-              rounded
-              size="small"
-              severity="secondary"
-              aria-label="Dismiss error"
-              @click="errorMessage = ''"
+          <template v-else>
+            <ChatMessageItem
+              v-for="(message, index) in messages"
+              :key="message.renderKey || message.id"
+              :message="message"
+              :session-id="currentSessionId"
+              :sending="sending"
+              :editing="editingMessageId === message.id"
+              :unanswered="isUnansweredUser(index)"
+              :live-steps="message.pending || showsTurnSteps(index) ? shownTurn?.steps : undefined"
+              :activity="message.pending ? shownTurn?.activity || 'Working' : ''"
+              :elapsed="message.pending ? elapsedLabel : ''"
+              :render-markdown="renderMarkdown"
+              :normalize-citations="normalizeCitationTokens"
+              @copy="copyMessage(message)"
+              @download="downloadMessage(message)"
+              @edit="editingMessageId = message.id"
+              @cancel-edit="editingMessageId = null"
+              @save-edit="saveEditedMessage(message, $event)"
+              @regenerate="regenerateMessage(index)"
+              @delete="confirmDeleteMessage(message)"
+              @retry="retryMessage(message)"
+              @citation-click="handleCitationClick"
+              @grown="keepPinnedToBottom"
             />
-          </div>
 
-          <p v-else-if="stoppedNotice && !sending" class="turn-stopped">
-            Generation stopped. Anything already written was kept.
-          </p>
-        </template>
+            <!-- Failures belong next to the turn that failed, not pinned above the
+                 whole thread where they outlive the problem. -->
+            <div v-if="errorMessage" class="turn-error" role="alert">
+              <i class="pi pi-exclamation-triangle" />
+              <p>{{ errorMessage }}</p>
+              <Button v-if="lastUserMessage && !sending" label="Retry" size="small" text @click="retryLastTurn" />
+              <Button icon="pi pi-times" text size="small" severity="secondary" aria-label="Dismiss error" @click="errorMessage = ''" />
+            </div>
+
+            <p v-else-if="stoppedNotice && !sending" class="turn-stopped">
+              Stopped. Anything already written was kept.
+            </p>
+          </template>
+        </div>
+
+        <Transition name="jump-fade">
+          <button v-if="!pinnedToBottom && messages.length" type="button" class="jump-latest" @click="scrollToBottom(true, true)">
+            <i class="pi pi-arrow-down" />
+            <span>Jump to latest</span>
+          </button>
+        </Transition>
       </div>
 
-      <Transition name="jump-fade">
-        <button
-          v-if="!pinnedToBottom && messages.length"
-          type="button"
-          class="jump-latest"
-          @click="scrollToBottom(true, true)"
-        >
-          <i class="pi pi-arrow-down" />
-          <span>Jump to latest</span>
-        </button>
-      </Transition>
-
       <div v-if="needsProviderKey" class="chat-key-notice" role="status">
-        <i class="pi pi-key" aria-hidden="true" />
-        <div class="chat-key-notice-text">
-          <strong>Add your AI provider key to start chatting</strong>
-          <p>Every account on this deployment answers with its own credentials, so chat stays quiet until yours are saved.</p>
-        </div>
-        <Button
-          label="Open settings"
-          icon="pi pi-cog"
-          size="small"
-          outlined
-          @click="router.push('/settings')"
-        />
+        <p><strong>Add your AI provider key to start chatting.</strong> Each account answers with its own key.</p>
+        <Button label="Open settings" size="small" outlined @click="router.push('/settings')" />
       </div>
 
       <ChatComposer
         ref="composerRef"
         :sending="sending"
         :loading="sessionLoading"
-        :placeholder="hasContext ? 'Ask about the attached documents' : 'Ask about SBP circulars and regulations'"
+        :placeholder="messages.length ? 'Ask a follow-up' : 'Ask a question'"
         @send="generateMessage($event)"
         @stop="stopGeneration"
-      />
+      >
+        <ChatScope
+          :attached="attachments"
+          :is-workspace="activeSessionIsWorkspace"
+          @add-circular="addContext"
+          @add-law="addLaw"
+          @remove="removeContext"
+          @clear="clearContext"
+        />
+      </ChatComposer>
     </section>
   </div>
   <PdfPreviewDialog
@@ -1640,3 +1402,434 @@ onBeforeUnmount(() => {
     :page="attachmentPage"
   />
 </template>
+
+<style scoped>
+.chat-view {
+  --sbp-rail-width: 18.75rem;
+  /* Anchors the narrow-screen drawer. */
+  position: relative;
+  background: var(--sbp-bg);
+}
+
+/* ---- Conversations ---- */
+.chat-rail {
+  gap: 0;
+  padding: 0;
+  overflow: hidden;
+}
+
+.rail-head {
+  display: flex;
+  flex: 0 0 auto;
+  gap: 0.5rem;
+  padding: 0.85rem 0.85rem 0.5rem;
+}
+
+.rail-head .sbp-search-field {
+  flex: 1 1 auto;
+  min-height: 2.5rem;
+}
+
+.rail-head .p-button {
+  flex: 0 0 auto;
+}
+
+.session-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  padding: 0 0.85rem 0.85rem;
+  overflow: auto;
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--sbp-muted) 45%, transparent) transparent;
+}
+
+.session-list.is-workspaces {
+  flex: 0 0 auto;
+  max-height: 38%;
+  border-top: 1px solid var(--sbp-border);
+}
+
+.session-list h2,
+.session-note {
+  margin: 0;
+  padding: 0.75rem 0.8rem 0.2rem;
+  color: var(--sbp-muted);
+  font-size: var(--sbp-fs-meta);
+  font-weight: 400;
+  letter-spacing: 0;
+}
+
+.session-item {
+  position: relative;
+  border-radius: 0.6rem;
+}
+
+.session-item:hover {
+  background: color-mix(in srgb, var(--sbp-green) 9%, var(--sbp-bg));
+}
+
+.session-item.is-selected {
+  background: var(--sbp-surface);
+  box-shadow: var(--sbp-shadow-paper);
+}
+
+.session-open {
+  display: block;
+  width: 100%;
+  padding: 0.55rem 2.5rem 0.55rem 0.8rem;
+  border: 0;
+  border-radius: inherit;
+  color: var(--sbp-text);
+  background: none;
+  font: inherit;
+  line-height: 1.4;
+  text-align: left;
+  cursor: pointer;
+}
+
+.session-open:focus-visible {
+  outline: 2px solid var(--sbp-green-text);
+  outline-offset: -2px;
+}
+
+.session-name,
+.session-snippet {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow-wrap: anywhere;
+}
+
+.session-name {
+  font-size: var(--sbp-fs-sm);
+}
+
+.is-selected .session-name {
+  font-weight: 600;
+}
+
+.session-sub {
+  color: var(--sbp-muted);
+  font-size: var(--sbp-fs-meta);
+}
+
+.session-sub i {
+  font-size: 0.75rem;
+}
+
+.session-more {
+  position: absolute;
+  top: 0.4rem;
+  right: 0.3rem;
+}
+
+@media (hover: hover) {
+  .session-item:not(:hover, :focus-within, .is-selected) .session-more {
+    opacity: 0;
+  }
+}
+
+.session-rename {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  gap: 0.2rem;
+  align-items: center;
+  padding: 0.4rem;
+}
+
+.session-rename .p-inputtext {
+  min-width: 0;
+}
+
+.session-older {
+  width: 100%;
+  min-height: 2.5rem;
+  margin-top: 0.4rem;
+  border: 0;
+  border-radius: 0.6rem;
+  color: var(--sbp-green-text);
+  background: none;
+  font: inherit;
+  font-size: var(--sbp-fs-sm);
+  cursor: pointer;
+}
+
+.session-older:hover:enabled {
+  background: color-mix(in srgb, var(--sbp-green) 9%, var(--sbp-bg));
+}
+
+.rail-backdrop,
+.chat-topbar {
+  display: none;
+}
+
+/* ---- Conversation ---- */
+.chat-pane {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--sbp-bg);
+}
+
+.chat-thread {
+  position: relative;
+  display: flex;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.chat-messages {
+  display: grid;
+  flex: 1 1 auto;
+  grid-template-columns: minmax(0, 51rem);
+  align-content: start;
+  justify-content: center;
+  gap: 1rem;
+  min-width: 0;
+  min-height: 0;
+  padding: 1.5rem;
+  overflow: auto;
+  overscroll-behavior: contain;
+  /* Both edges, so the thread lines up with the question box under it. */
+  scrollbar-gutter: stable both-edges;
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--sbp-muted) 45%, transparent) transparent;
+  /* The composer grows with its text, and without this each keystroke re-measured the
+     whole thread. Flex sizes this box, so it needs nothing from its contents. */
+  contain: strict;
+}
+
+.chat-start {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.6rem;
+  width: 100%;
+  max-width: 40rem;
+  margin: min(12vh, 7rem) auto 0;
+}
+
+.chat-start h1 {
+  margin: 0;
+  font-family: var(--sbp-font-serif);
+  font-size: 1.75rem;
+  font-weight: 600;
+  line-height: 1.2;
+}
+
+.chat-start p {
+  margin: 0;
+  color: var(--sbp-muted);
+  line-height: 1.5;
+}
+
+.chat-start ul {
+  margin: 0.75rem 0 0;
+  padding: 0;
+  border-radius: 0.75rem;
+  background: var(--sbp-surface);
+  box-shadow: var(--sbp-shadow-paper);
+  overflow: hidden;
+  list-style: none;
+}
+
+.chat-start li + li {
+  border-top: 1px solid var(--sbp-border);
+}
+
+.chat-start li button {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 1rem;
+  width: 100%;
+  min-height: 3rem;
+  padding: 0.75rem 1.1rem;
+  border: 0;
+  color: inherit;
+  background: none;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.chat-start li button:hover:enabled {
+  background: var(--sbp-subtle);
+}
+
+.chat-start li button:focus-visible {
+  outline: 2px solid var(--sbp-green-text);
+  outline-offset: -2px;
+}
+
+.chat-start li i {
+  color: var(--sbp-green-text);
+  font-size: var(--sbp-fs-sm);
+}
+
+/* Autoscroll yields to a reader who has scrolled up; this is how they get back. */
+.jump-latest {
+  position: absolute;
+  bottom: 0.75rem;
+  left: 50%;
+  z-index: 3;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  min-height: 2.25rem;
+  padding: 0 0.9rem;
+  border: 1px solid var(--sbp-border);
+  border-radius: var(--sbp-radius-pill);
+  color: var(--sbp-text);
+  background: var(--sbp-surface);
+  box-shadow: var(--sbp-shadow-paper);
+  font: inherit;
+  font-size: var(--sbp-fs-sm);
+  transform: translateX(-50%);
+  cursor: pointer;
+}
+
+.jump-fade-enter-active,
+.jump-fade-leave-active {
+  transition: opacity 0.15s ease;
+}
+
+.jump-fade-enter-from,
+.jump-fade-leave-to {
+  opacity: 0;
+}
+
+.turn-error,
+.chat-key-notice {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  border-radius: 0.75rem;
+}
+
+.turn-error {
+  padding: 0.6rem 0.6rem 0.6rem 1rem;
+  background: color-mix(in srgb, var(--sbp-danger) 9%, var(--sbp-surface));
+}
+
+.turn-error > i {
+  color: var(--sbp-danger);
+}
+
+.turn-error p,
+.chat-key-notice p {
+  flex: 1 1 auto;
+  margin: 0;
+  line-height: 1.45;
+}
+
+.turn-error .p-button,
+.chat-key-notice .p-button {
+  flex: 0 0 auto;
+}
+
+.turn-stopped {
+  margin: 0;
+  color: var(--sbp-muted);
+  font-size: var(--sbp-fs-sm);
+}
+
+/* Above the question box rather than in the empty state: an account can lose its key in the
+   middle of a conversation. */
+.chat-key-notice {
+  width: min(51rem, 100% - 3rem);
+  margin: 0 auto 0.75rem;
+  padding: 0.65rem 0.75rem 0.65rem 1.1rem;
+  background: color-mix(in srgb, var(--sbp-warning) 12%, var(--sbp-surface));
+  font-size: var(--sbp-fs-sm);
+}
+
+/* ---- Narrow: the conversations become a drawer ----
+   Stacked above the conversation, as the other lists are, they would leave it a third of
+   the screen. */
+@media (max-width: 960px) {
+  .chat-view.sbp-pane-view {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr);
+  }
+
+  .chat-rail {
+    position: absolute;
+    inset: 0 auto 0 0;
+    z-index: 20;
+    width: min(20rem, 86vw);
+    border-right: 1px solid var(--sbp-border);
+    border-bottom: 0;
+    visibility: hidden;
+    transform: translateX(-102%);
+    transition: transform 0.2s ease, visibility 0s linear 0.2s;
+  }
+
+  .rail-open .chat-rail {
+    visibility: visible;
+    transform: none;
+    transition: transform 0.2s ease, visibility 0s;
+  }
+
+  .rail-backdrop {
+    position: absolute;
+    inset: 0;
+    z-index: 19;
+    display: block;
+    border: 0;
+    background: rgb(20 33 27 / 0.42);
+  }
+
+  .chat-topbar {
+    display: flex;
+    flex: 0 0 auto;
+    align-items: center;
+    gap: 0.25rem;
+    padding: 0.35rem 0.6rem;
+    border-bottom: 1px solid var(--sbp-border);
+    background: var(--sbp-surface);
+  }
+
+  .chat-topbar strong {
+    flex: 1 1 auto;
+    overflow: hidden;
+    font-weight: 600;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+}
+
+@media (max-width: 768px) and (min-height: 480px) {
+  .chat-messages {
+    padding: 1rem 0.75rem;
+  }
+
+  .chat-start {
+    margin-top: 1rem;
+    padding-inline: 0.25rem;
+  }
+
+  .chat-key-notice {
+    width: calc(100% - 1.5rem);
+  }
+
+  .jump-latest,
+  .session-older,
+  .chat-topbar .p-button,
+  .rail-head .p-button,
+  .session-more,
+  .turn-error .p-button,
+  .chat-key-notice .p-button {
+    min-width: 2.75rem;
+    min-height: 2.75rem;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chat-rail {
+    transition: none;
+  }
+}
+</style>

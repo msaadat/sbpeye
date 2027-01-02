@@ -562,6 +562,23 @@ A figure you calculated or did not read is refused, and the chart with it.
 State the main figures in prose as well, and put citations there: none go inside a chart."""
 
 
+# The tiles above an answer, checked by `answer_figures`. Asked for last, so that they repeat an
+# answer already written and the reader is not kept waiting for its first sentence. As in
+# `_CHART_RULES`, nothing here may hold a figure: it would pass the check.
+_FIGURE_RULES = """KEY FIGURES
+- When the answer is a figure, or a few of them (a limit, a rate, a fee, a ratio, a deadline), end with
+a fence on its own lines after the last sentence. The app shows them in large type above the answer:
+```figures
+[{"value": "<the figure and its unit>", "label": "<what it is, in a few words>"}]
+```
+- Give no more than four, the most important first. The answer must already state each one, with its
+citation, and `value` must be written as it is there and in the source: not rounded, converted or calculated.
+- `label` carries what the figure depends on: who it applies to, from when. Give the figure in force; an
+earlier one only when the answer is about the change, with a label that says it is the earlier one.
+- Leave the fence out when figures are not what was asked for, when more than four matter equally, or when
+you could not confirm one. Never mention the fence, and put no citation inside it."""
+
+
 # Said only on a turn that is offered the tool. Without it the general prompt describes a
 # database of circulars and laws, and a question about KIBOR goes to a document search.
 _ECONOMIC_DATA_ROUTING = """
@@ -581,7 +598,7 @@ prose. Economic data has no handle."""
 def chat_system_prompt(circulars_context: str | None = None, *, offers_economic_data: bool = False) -> str:
     """The system prompt for a chat turn, with or without pre-selected documents.
 
-    Both branches compose `_CITATION_RULES`, `_CHART_RULES` and `_ANSWER_CONTRACT` so the only text
+    Both branches compose the shared rules and `_ANSWER_CONTRACT` so the only text
     that differs between them is the framing and the tool routing, which is the only
     thing that genuinely does differ. Editing a shared rule in one branch and not the
     other is how the three copies drifted before.
@@ -605,6 +622,8 @@ included in the initial context.
 - Search the whole corpus only when the user explicitly requests broader research.{routing}
 
 {_CHART_RULES}
+
+{_FIGURE_RULES}
 
 {_ANSWER_CONTRACT}
 
@@ -636,5 +655,7 @@ not for answering a question about a topic.
 circular on an adjacent topic for a statute you could not retrieve.{routing}
 
 {_CHART_RULES}
+
+{_FIGURE_RULES}
 
 {_ANSWER_CONTRACT}"""

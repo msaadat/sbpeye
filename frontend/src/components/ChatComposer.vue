@@ -38,35 +38,86 @@ defineExpose({
     <div ref="shellEl" class="composer-shell">
       <Textarea
         v-model="draft"
-        rows="2"
+        rows="1"
         auto-resize
         :placeholder="placeholder"
-        aria-label="Message"
+        aria-label="Your question"
         @keydown.enter.exact.prevent="send"
       />
       <div class="composer-actions">
-        <span class="composer-hint">
-          <kbd>Enter</kbd> to send · <kbd>Shift</kbd>+<kbd>Enter</kbd> for a new line
-        </span>
-        <Button
-          v-if="sending"
-          icon="pi pi-stop"
-          label="Stop"
-          type="button"
-          size="small"
-          severity="danger"
-          outlined
-          @click="emit('stop')"
-        />
+        <slot />
+        <Button v-if="sending" icon="pi pi-stop" label="Stop" type="button" severity="secondary" outlined @click="emit('stop')" />
         <Button
           v-else
-          icon="pi pi-send"
+          icon="pi pi-arrow-right"
+          icon-pos="right"
           label="Send"
           type="submit"
-          size="small"
+          title="Enter sends. Shift and Enter starts a new line."
           :disabled="loading || !draft.trim()"
         />
       </div>
     </div>
   </form>
 </template>
+
+<style scoped>
+.composer {
+  flex: 0 0 auto;
+  padding: 0 1.5rem 1.25rem;
+}
+
+.composer-shell {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.25rem;
+  max-width: 51rem;
+  margin-inline: auto;
+  padding: 0.6rem 0.65rem 0.65rem;
+  border: 1px solid transparent;
+  border-radius: 0.75rem;
+  background: var(--sbp-surface);
+  box-shadow: var(--sbp-shadow-paper);
+}
+
+.composer-shell:has(textarea:focus) {
+  border-color: color-mix(in srgb, var(--sbp-green) 45%, var(--sbp-border));
+}
+
+.composer-shell .p-textarea {
+  width: 100%;
+  max-height: 40vh;
+  padding: 0.5rem 0.65rem;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  resize: none;
+}
+
+.composer-shell .p-textarea:enabled:focus {
+  border: 0;
+  box-shadow: none;
+}
+
+.composer-actions {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.composer-actions .p-button {
+  flex: 0 0 auto;
+}
+
+@media (max-width: 768px) and (min-height: 480px) {
+  .composer {
+    padding: 0 0.75rem 0.75rem;
+  }
+
+  .composer-actions .p-button {
+    min-height: 2.75rem;
+  }
+}
+</style>

@@ -54,6 +54,8 @@ SBPEye/
 │   ├── chat_runs.py                # Answers being written, kept apart from the page that asked for them
 │   ├── circular_status.py          # Which relationships change a circular, and the status they give it
 │   ├── citation_pages.py           # Which page a citation means, so its link opens there
+│   ├── answer_figures.py           # Key figures shown above an answer: checking what the model offered
+│   ├── answer_sources.py           # What a saved answer cites, with the sentence that bears it out
 │   ├── chat_memory.py              # What a follow-up is told about the reading behind earlier answers
 │   ├── corpus_tools.py             # Provider-free corpus reads for MCP: CorpusSession, analysis, relationships, files
 │   ├── mcp_server.py               # MCP server mounted at /mcp (read-only tools, audit, rate limits)
@@ -255,6 +257,13 @@ circulars are passed as arguments because a question adds circulars of its own t
 that is a circular is attached as the circular, and a workspace takes no laws, because its selection is its
 pins. Pinned by `tests/test_chat_attach_laws.py`.
 
+**Key figures** (`answer_figures.py`). An answer about a few figures ends with a ` ```figures ` fence, and
+the page sets them large at the top of the card (`AnswerFigures.vue`). `resolve_figures` runs with
+`resolve_charts` and is stricter: each number must have been given to the turn unrounded and at the same
+scale (million, billion), and the value must be in the answer's own sentences. One that fails drops them
+all, silently, since the text states every figure. Copies and exports leave the fence out. `_FIGURE_RULES`
+must contain no figures, for the reason `_CHART_RULES` must not. Pinned by `tests/test_answer_figures.py`.
+
 **Running answers** (`chat_runs.py`). A streamed answer is written on a thread of its own, and a
 page only *follows* it: closing or reloading the page, or losing the connection, no longer ends the
 answer. `chat_runs` holds one `ChatRun` per conversation with its events so far, so a page that comes
@@ -274,6 +283,11 @@ and adds nothing when that is unclear. A letter cited at a page of its one annex
 of the annexure. Circular letters have no pages. The prompt's rule must contain no figure, for the
 reason `_CHART_RULES` must not. The app opens the PDF with `pdfFrameUrl(url, page)`. Pinned by
 `tests/test_citation_pages.py`.
+
+**Sources** (`answer_sources.py`). The cards under an answer are worked out when it is opened, from the
+saved text and the corpus: no model, nothing stored. A quotation is always the document's own words,
+found by the words it shares with the sentence citing it, and is left out when too few are shared. It
+is never cut beside a number. Pinned by `tests/test_answer_sources.py`.
 
 **Answer checks (R6, warn-only).** After a turn, both chat routes run
 `AIClient.verify_answer` on the saved answer text (`answer_checks.py`): *grounding* flags a
@@ -426,6 +440,7 @@ sbpeye dry-run --dept bprd --year 2025  # Preview what would be scraped
 | DELETE | `/api/chat/sessions/{session_id}` | Delete a chat session |
 | POST | `/api/chat/stream` | Ask, with `circular_ids` and `law_ids` attached, and follow the answer as it is written. 409 if that session is still answering |
 | GET | `/api/chat/sessions/{id}/stream` | Follow the answer being written now, from its start. 204 if there is none |
+| GET | `/api/chat/sessions/{id}/messages/{mid}/sources` | Every document an answer cites, with a quotation, its standing and the page |
 | POST | `/api/chat/sessions/{id}/stop` | Stop it and keep what was written. Returns `{saved}` |
 | GET | `/api/settings` | Get current AI settings |
 | POST | `/api/settings` | Save AI settings |
@@ -557,6 +572,11 @@ cd frontend && npm run typecheck  # TypeScript type checking
   (`cp -n` it to `sbpeye.db` in a fresh clone). It has no vectors and no job history. Rebuild it
   when the schema changes. Pinned by `tests/test_sample_db.py`
 - Frontend is a Vue 3 SPA with Vue Router, Pinia stores, and PrimeVue components
+- The circular and law readers (`CircularDetailPane.vue`, `LawDetailPane.vue`) share
+  `components/documentPane.css`, so change both or neither. A law opens as text when
+  `lib/lawText.ts` can read it and as its PDF when it cannot. That parser may join lines and lift
+  footnote numbers but must never change or drop a word of the law, so a doubtful section number
+  makes the document `readable: false` instead of being guessed at
 - Dark mode is implemented via PrimeVue's built-in dark mode class switching
 - FastAPI serves the built SPA from `frontend/dist/` at the root route
 - PDF links automatically get preview buttons injected by the SPA

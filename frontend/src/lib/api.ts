@@ -6,6 +6,7 @@ const TEN_MINUTES = 10 * 60 * 1000
 const circularDetailCache = new TtlLruCache<CircularDetail>(40, FIVE_MINUTES)
 const circularSourceCache = new TtlLruCache<CircularSourceContent>(30, TEN_MINUTES)
 const lawDetailCache = new TtlLruCache<LawDetail>(40, FIVE_MINUTES)
+const lawTextCache = new TtlLruCache<string>(8, FIVE_MINUTES)
 const departmentsCache = new TtlLruCache<DepartmentCount[]>(1, FIVE_MINUTES)
 const tagsCache = new TtlLruCache<TagCount[]>(1, FIVE_MINUTES)
 const lawTypesCache = new TtlLruCache<LawTypeCount[]>(1, FIVE_MINUTES)
@@ -25,6 +26,7 @@ export function clearCorpusCaches(): void {
   circularDetailCache.clear()
   circularSourceCache.clear()
   lawDetailCache.clear()
+  lawTextCache.clear()
   departmentsCache.clear()
   tagsCache.clear()
   lawTypesCache.clear()
@@ -737,6 +739,21 @@ export interface ChatStep {
   omitted?: number
   incomplete?: boolean
   elapsed_ms?: number
+}
+
+/** One document an answer cites (`answer_sources.py`). */
+export interface AnswerSource {
+  kind: 'circular' | 'attachment' | 'law'
+  id: string
+  label: string
+  /** A circular's subject, or the circular an annexure belongs to. */
+  title: string | null
+  status: string | null
+  /** The document's own words, or null where no sentence clearly matches. */
+  quote: string | null
+  page: number | null
+  /** The quotation is from a scanned page a model read. */
+  machine_read: boolean
 }
 
 export interface ChatSessionDetail {
@@ -1800,6 +1817,17 @@ export async function getChatMessageStep(
   )
 }
 
+export async function getAnswerSources(
+  sessionId: string,
+  messageId: string,
+  signal?: AbortSignal,
+): Promise<AnswerSource[]> {
+  return requestJson<AnswerSource[]>(
+    `/chat/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(messageId)}/sources`,
+    { signal },
+  )
+}
+
 /** The whole conversation as markdown. The server renders it because it is the only
     side that can turn a citation id into a link to the document on sbp.org.pk. */
 export async function downloadChatSessionMarkdown(sessionId: string): Promise<void> {
@@ -2281,6 +2309,19 @@ export async function getLawDetail(
     id,
     () => requestJson<LawDetail>(`/laws/${encodeURIComponent(id)}`),
     opts,
+  )
+}
+
+/** The text taken from one edition's file; '' where it has none. */
+export async function getLawText(id: string, versionId: string, signal?: AbortSignal): Promise<string> {
+  return lawTextCache.getOrFetch(
+    versionId,
+    async () => {
+      const version = await requestJson<{ content_text?: string | null }>(
+        `/laws/${encodeURIComponent(id)}/versions/${encodeURIComponent(versionId)}`)
+      return version.content_text ?? ''
+    },
+    { signal },
   )
 }
 

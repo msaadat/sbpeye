@@ -15,6 +15,8 @@ from sqlalchemy import and_, func, or_
 from sqlalchemy.orm import Session
 
 from ..ai import friendly_chat_error, get_ai_client_for_user
+from ..answer_figures import FIGURES_BLOCK, without_figures
+from ..answer_sources import answer_sources
 from ..auth_routes import current_user
 from ..chat_charts import CHART_BLOCK, NOT_CHECKED
 from ..chat_export import plain_text, render_session_markdown, session_filename
@@ -507,7 +509,7 @@ def _log_failed_turn(exc: Exception, session_id: str, trace: TraceHandle | None)
 
 
 def _finish_answer(client, answer: str, db: Session) -> str:
-    """What is done to an answer before it is saved: its citations' pages, and its charts."""
+    """What is done to an answer before it is saved: its citations' pages, its charts and its figures."""
     try:
         place = getattr(client, "place_citations", None)
         answer = place(answer) if place else answer
@@ -517,14 +519,14 @@ def _finish_answer(client, answer: str, db: Session) -> str:
 
 
 def _draw_charts(client, answer: str, db: Session) -> str:
-    """Check the answer's charts before it is saved. None is ever saved unchecked."""
-    if not CHART_BLOCK.search(answer):
+    """Check the answer's charts and key figures before it is saved. None is ever saved unchecked."""
+    if not (CHART_BLOCK.search(answer) or FIGURES_BLOCK.search(answer)):
         return answer
     try:
         return client.draw_charts(answer, db)
     except Exception:
         logging.warning("Chart checking failed", exc_info=True)
-        return CHART_BLOCK.sub(NOT_CHECKED, answer)
+        return CHART_BLOCK.sub(NOT_CHECKED, without_figures(answer).rstrip())
 
 
 def _verify_turn(client, answer: str, db: Session, selected_ids: list[str]) -> list[dict]:
@@ -572,6 +574,28 @@ def chat_message_step(
     if step_index < 0 or step_index >= len(steps):
         return JSONResponse({"error": "Step not found"}, status_code=404)
     return {"index": step_index, "step_count": len(steps), "step": steps[step_index]}
+
+
+@router.get("/api/chat/sessions/{session_id}/messages/{message_id}/sources")
+def chat_message_sources(
+    session_id: str,
+    message_id: str,
+    db: Session = Depends(get_db),
+    app_db: Session = Depends(get_app_db),
+    user: User = Depends(current_user),
+):
+    """The documents an answer cites, each with the sentence that bears it out.
+
+    For every account, unlike the research steps: it says only what the corpus says.
+    """
+    if not _owned_chat_session(app_db, session_id, user):
+        return JSONResponse({"error": "Session not found"}, status_code=404)
+    message = app_db.query(ChatMessage).filter(
+        ChatMessage.id == message_id, ChatMessage.session_id == session_id
+    ).first()
+    if not message:
+        return JSONResponse({"error": "Message not found"}, status_code=404)
+    return answer_sources(db, message.content) if message.role == "assistant" else []
 
 
 def _build_chat_circulars_context(

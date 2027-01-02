@@ -1,0 +1,339 @@
+/* The document reader, shared by circulars and laws: a header with its actions, the document
+   on paper, and the details beside it. Each reader loads it scoped. */
+.document-pane {
+  background: var(--sbp-bg);
+}
+
+/* ---- Header ---- */
+.doc-header {
+  display: flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.75rem 1.5rem;
+  padding: 1.15rem 1.75rem 1.1rem;
+  border-bottom: 1px solid var(--sbp-border);
+  background: var(--sbp-surface);
+}
+
+.doc-heading {
+  display: grid;
+  flex: 1 1 22rem;
+  gap: 0.45rem;
+  min-width: 0;
+}
+
+.doc-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.25rem 0.7rem;
+  margin: 0;
+  color: var(--sbp-muted);
+  font-size: var(--sbp-fs-meta);
+  font-variant-numeric: tabular-nums;
+}
+
+.doc-heading h1 {
+  margin: 0;
+  overflow-wrap: anywhere;
+  font-family: var(--sbp-font-serif);
+  font-size: 1.75rem;
+  font-weight: 600;
+  line-height: 1.2;
+  text-wrap: balance;
+}
+
+.doc-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+
+.doc-actions .p-button {
+  min-height: 2.35rem;
+}
+
+.doc-actions .p-button.p-button-outlined {
+  border-color: var(--sbp-border);
+  color: var(--sbp-text);
+}
+
+.doc-actions .p-button.p-button-outlined[aria-pressed='true'] {
+  background: color-mix(in srgb, var(--sbp-green) 10%, var(--sbp-surface));
+}
+
+.doc-actions .p-button.p-button-icon-only {
+  width: 2.35rem !important;
+  height: 2.35rem !important;
+  border-radius: var(--sbp-radius);
+}
+
+.generation-progress {
+  flex: 1 1 100%;
+}
+
+/* ---- Letter / Details tabs, for a pane too narrow for both ---- */
+.detail-tabbar {
+  gap: 0;
+  padding: 0;
+}
+
+.detail-tabbar button {
+  min-height: 2.75rem;
+  border: 0;
+  border-bottom: 3px solid transparent;
+  border-radius: 0;
+  background: none;
+  font: inherit;
+  font-size: var(--sbp-fs-body);
+  font-weight: 600;
+}
+
+.detail-tabbar button.active {
+  border-bottom-color: var(--sbp-green-text);
+  background: none;
+  color: var(--sbp-text);
+}
+
+/* ---- Letter ---- */
+.source-section {
+  padding: 1.5rem 1.75rem;
+  background: none;
+}
+
+.source-section .source-frame {
+  max-width: 46rem;
+  margin-inline: auto;
+  border: 0;
+  border-radius: 0.75rem;
+  background: var(--sbp-surface);
+  box-shadow: var(--sbp-shadow-paper);
+}
+
+.source-section .sbp-source-content {
+  max-width: none;
+  padding: 2.5rem clamp(1.25rem, 6cqw, 3rem) 2rem;
+  line-height: 1.62;
+}
+
+.pdf-source-compact {
+  max-width: 46rem;
+  margin-inline: auto;
+  padding: 1rem 1.1rem;
+  border: 0;
+  border-radius: 0.75rem;
+  background: var(--sbp-surface);
+  box-shadow: var(--sbp-shadow-paper);
+  font: inherit;
+}
+
+/* ---- Details ---- */
+.detail-body.details-hidden {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.detail-body.details-hidden .detail-rail,
+.detail-body.details-hidden .detail-resizer {
+  display: none;
+}
+
+.detail-resizer:not(:hover, .resizing) {
+  background: none;
+}
+
+.detail-rail {
+  gap: 1.5rem;
+  padding: 1.5rem 1.5rem 2rem 1rem;
+  border: 0;
+  font-size: var(--sbp-fs-sm);
+}
+
+.detail-rail > :deep(*) {
+  flex: 0 0 auto;
+}
+
+.detail-rail > .detail-rail-empty {
+  flex: 1 1 auto;
+}
+
+.detail-rail :deep(.detail-section) {
+  gap: 0.6rem;
+  padding: 0;
+  border: 0;
+}
+
+.detail-rail :deep(.detail-section h2) {
+  color: var(--sbp-text);
+  font-size: var(--sbp-fs-body);
+  font-weight: 600;
+  letter-spacing: 0;
+  text-transform: none;
+}
+
+.detail-rail :deep(.section-icon) {
+  display: none;
+}
+
+.detail-rail :deep(.detail-copy) {
+  font-size: var(--sbp-fs-sm);
+  line-height: 1.5;
+}
+
+.scan-note,
+.tag-line {
+  color: var(--sbp-muted);
+  font-size: var(--sbp-fs-meta);
+  line-height: 1.5;
+}
+
+.regulation-list,
+.document-list {
+  display: grid;
+  gap: 0.1rem;
+  margin: 0 -0.5rem;
+  padding: 0;
+  list-style: none;
+}
+
+.regulation-item,
+.document-list button {
+  display: block;
+  width: 100%;
+  padding: 0.4rem 0.5rem;
+  border: 0;
+  border-radius: var(--sbp-radius);
+  color: inherit;
+  background: none;
+  font: inherit;
+  line-height: 1.4;
+  text-align: left;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.document-list button {
+  display: flex;
+  gap: 0.55rem;
+  align-items: baseline;
+}
+
+.document-list i {
+  color: var(--sbp-muted);
+  font-size: var(--sbp-fs-sm);
+}
+
+.regulation-item:hover,
+.document-list button:hover {
+  background: color-mix(in srgb, var(--sbp-green) 9%, var(--sbp-bg));
+}
+
+.regulation-title {
+  display: block;
+}
+
+.regulation-crumb,
+.regulation-type {
+  display: block;
+  color: var(--sbp-muted);
+  font-size: var(--sbp-fs-meta);
+}
+
+.regulation-type::first-letter {
+  text-transform: uppercase;
+}
+
+.regulation-part {
+  color: var(--sbp-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+@container detail-pane (max-width: 860px) {
+  .doc-header {
+    padding: 0.9rem 1.15rem;
+  }
+
+  .doc-heading h1 {
+    font-size: 1.5rem;
+  }
+
+  .doc-details-toggle {
+    display: none;
+  }
+
+  .source-section {
+    padding: 1rem;
+  }
+
+  .source-section .sbp-source-content {
+    padding-block: 1.5rem;
+  }
+
+  /* The toggle is out of reach here and the tabs take over, so a panel hidden on a wide
+     screen must still open from its tab. */
+  .detail-body.details-hidden[data-tab='details'] .detail-rail {
+    display: flex;
+  }
+
+  .detail-rail {
+    padding: 1rem;
+  }
+}
+
+@media (max-width: 768px) and (min-height: 480px) {
+  .document-pane {
+    position: relative;
+  }
+
+  .doc-header {
+    flex-direction: column-reverse;
+    flex-wrap: nowrap;
+    gap: 0.2rem;
+    padding: 0.2rem 1rem 0.75rem;
+  }
+
+  .doc-heading {
+    flex: 0 0 auto;
+  }
+
+  .doc-heading h1 {
+    font-size: 1.375rem;
+  }
+
+  .doc-actions {
+    flex-wrap: nowrap;
+    align-items: center;
+    width: 100%;
+  }
+
+  .doc-actions .detail-back {
+    margin-right: auto;
+  }
+
+  .doc-actions .detail-close {
+    display: none;
+  }
+
+  .doc-actions .p-button.p-button-outlined {
+    min-height: 2.75rem;
+    border-color: transparent;
+  }
+
+  /* The one action worth a thumb: always in reach, whichever tab is open. */
+  .doc-actions .doc-ask {
+    position: absolute;
+    right: 1rem;
+    bottom: 1rem;
+    z-index: 2;
+    min-height: 3rem;
+    padding-inline: 1.15rem;
+    border-radius: var(--sbp-radius-pill);
+    box-shadow: var(--sbp-shadow-md);
+  }
+
+  .detail-main,
+  .detail-rail {
+    padding-bottom: 5rem;
+  }
+}

@@ -20,6 +20,7 @@ from datetime import datetime
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
+from .answer_figures import without_figures
 from .chat_charts import charts_as_text
 from .citation_handles import TOKEN_PATTERN, UUID_PATTERN, strip_bare_uuids
 from .citation_pages import split_label
@@ -179,7 +180,7 @@ def linkify_citations(content: str | None, index: CitationIndex, *, is_assistant
 
 def plain_text(content: str | None) -> str:
     """A message as its reader sees it, on one line: citations as their names, no markup."""
-    text = charts_as_text(TOKEN_PATTERN.sub(lambda match: (match.group(3) or "").strip(), content or ""))
+    text = charts_as_text(TOKEN_PATTERN.sub(lambda match: (match.group(3) or "").strip(), without_figures(content)))
     return " ".join(re.sub(r"[*`#|>]+|(?<!\w)_+|_+(?!\w)|-{3,}", " ", text).split())
 
 
@@ -212,7 +213,7 @@ def render_session_markdown(
         is_assistant = message.role == "assistant"
         body = linkify_citations(message.content, index, is_assistant=is_assistant)
         if is_assistant:
-            body = charts_as_text(body)
+            body = charts_as_text(without_figures(body)).strip()
         if not body:
             continue
         rendered += 1

@@ -108,16 +108,6 @@ h1, h2, h3, h4, h5, h6 {
   transition: color 0.18s var(--sbp-ease), background-color 0.18s var(--sbp-ease);
 }
 
-/* ---- Calm hover for interactive rows (was a SaaS -4px lift) -------------- */
-.sbp-row,
-.sbp-filter-pill,
-.context-chip {
-  transition:
-    color 0.18s var(--sbp-ease),
-    background-color 0.18s var(--sbp-ease),
-    border-color 0.18s var(--sbp-ease);
-}
-
 /* ---- Circulars page: reduce visual clutter ------------------------------- */
 
 /* Lighten the toolbars so they read as quiet dividers, not banded strips. */
@@ -133,95 +123,6 @@ h1, h2, h3, h4, h5, h6 {
 
 .circular-result-item:hover {
   background: var(--sbp-subtle);
-}
-
-/* ---- Chat: messages, citations, empty state ------------------------------ */
-.chat-message {
-  animation: sbp-rise-in 0.22s var(--sbp-ease) both;
-}
-
-.user-message {
-  background: color-mix(in srgb, var(--sbp-green) 9%, var(--sbp-surface));
-  border-color: color-mix(in srgb, var(--sbp-green) 26%, var(--sbp-border));
-}
-
-.chat-empty-state {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  align-content: center;
-  justify-items: center;
-  gap: 0.5rem;
-  max-width: 34rem;
-  margin: auto;
-  padding: 2rem 1rem;
-  text-align: center;
-  animation: sbp-fade-in 0.3s var(--sbp-ease) both;
-}
-
-.chat-empty-icon {
-  display: grid;
-  place-items: center;
-  width: 3.25rem;
-  height: 3.25rem;
-  margin-bottom: 0.35rem;
-  border-radius: 999px;
-  color: var(--sbp-green-text);
-  background: color-mix(in srgb, var(--sbp-green) 10%, var(--sbp-surface));
-  font-size: 1.4rem;
-}
-
-.chat-empty-state h2 {
-  margin: 0;
-  color: var(--sbp-text);
-  font-size: var(--sbp-fs-title);
-}
-
-.chat-empty-state p {
-  margin: 0;
-  max-width: 28rem;
-  color: var(--sbp-muted);
-  font-size: var(--sbp-fs-body);
-  line-height: 1.5;
-}
-
-.chat-empty-prompts {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 0.45rem;
-  width: 100%;
-  margin-top: 0.6rem;
-}
-
-.chat-empty-prompt {
-  display: flex;
-  align-items: center;
-  gap: 0.55rem;
-  width: 100%;
-  padding: 0.6rem 0.8rem;
-  border: 1px solid var(--sbp-border);
-  border-radius: var(--sbp-radius);
-  color: var(--sbp-text);
-  font: inherit;
-  font-size: var(--sbp-fs-body);
-  text-align: left;
-  background: var(--sbp-surface);
-  cursor: pointer;
-  transition: background-color 0.18s var(--sbp-ease), border-color 0.18s var(--sbp-ease), transform 0.12s var(--sbp-ease);
-}
-
-.chat-empty-prompt i {
-  color: var(--sbp-green-text);
-  font-size: var(--sbp-fs-sm);
-}
-
-.chat-empty-prompt:hover {
-  border-color: color-mix(in srgb, var(--sbp-green) 38%, var(--sbp-border));
-  background: color-mix(in srgb, var(--sbp-green) 5%, var(--sbp-surface));
-}
-
-.chat-empty-prompt:disabled {
-  opacity: 0.55;
-  cursor: not-allowed;
 }
 
 /* ---- Detail pane sections: gentle stagger on open ------------------------ */
@@ -247,17 +148,12 @@ h1, h2, h3, h4, h5, h6 {
 
 /* ---- Respect reduced-motion preferences ---------------------------------- */
 @media (prefers-reduced-motion: reduce) {
-  .chat-message,
-  .chat-empty-state,
   .detail-pane-scroll > .detail-section{
     animation: none;
   }
 
   .p-button,
-  .sbp-row,
-  .sbp-filter-pill,
-  .circular-result-item,
-  .chat-empty-prompt {
+  .circular-result-item{
     transition: none;
   }
 }

@@ -22,9 +22,10 @@ Internal Audit". For a question phrased as a question, generation is not an enha
 to the recall backbone, it is the backbone, and its failure is reported accordingly.
 """
 
+from collections import Counter
 from dataclasses import dataclass, field
 
-from ..search import tokenize
+from ..retrieval.terms import SYNONYMS, tokenize
 from .llm import InventoryLLM, field_of_type
 
 TERM_PROMPT_VERSION = "terms-v2"
@@ -96,6 +97,81 @@ class TermSet:
         }
 
 
+# A generated standalone institution or publication type is not a subject.
+# Compare exactly the same normalized phrases as FTS (including stopword removal).
+_GENERIC = {
+    " ".join(tokenize(term)) for term in (
+        "SBP", "SBP circular", "SBP circulars", "circular", "circulars",
+        "banking", "banks", "scheduled bank", "scheduled banks", "commercial banks",
+        "financial institution", "financial institutions", "regulated entities",
+        "microfinance bank", "microfinance banks", "MFB", "MFBs",
+        "Islamic banking institution", "Islamic banking institutions", "IBI", "IBIs",
+        "BPRD", "BSD", "IBD", "Banking Policy and Regulations Department",
+        "Banking Supervision Department", "Islamic Banking Department",
+    )
+}
+
+
+_ALIAS_GROUPS = [
+    {" ".join(tokenize(t)) for t in [key, *synonyms]} - {""}
+    for key, synonyms in SYNONYMS.items()
+]
+
+
+def _topic_phrases(terms: TermSet) -> set[str]:
+    """Generated phrases explicitly named by the caller, plus their known aliases."""
+    inputs = [f" {' '.join(tokenize(t))} " for t in terms.verbatim + terms.caller]
+    phrases = {" ".join(tokenize(t)) for t in terms.generated}
+    protected = {p for p in phrases if any(f" {p} " in query for query in inputs)}
+    for group in _ALIAS_GROUPS:
+        if group & phrases and any(f" {p} " in query for p in group for query in inputs):
+            protected.update(group)
+    return protected
+
+
+def filter_vocabulary(terms: TermSet) -> None:
+    """Remove boilerplate and FTS-equivalent generated phrases before SQL."""
+    if not terms.generated:
+        return
+    generic = _GENERIC - _topic_phrases(terms)
+    seen = {" ".join(tokenize(t)) for t in terms.verbatim + terms.caller}
+    kept = []
+    for term in terms.generated:
+        phrase = " ".join(tokenize(term))
+        if phrase and phrase not in generic and phrase not in seen:
+            kept.append(term)
+            seen.add(phrase)
+    terms.generated = kept
+
+
+def filter_frequent_terms(
+    terms: TermSet, matches: dict[tuple[str, str], list[str]], scope_size: int,
+) -> None:
+    """Prune broad expansions, reusing the lexical arm's per-document matches.
+
+    Protect the user's own vocabulary and known aliases. A floor avoids pruning
+    specific terms merely because a department or date filter made the scope tiny.
+    """
+    limit = max(25, scope_size // 100)
+    if not terms.generated or len(matches) <= limit:
+        return
+    counts = Counter(t for hits in matches.values() for t in set(hits))
+    protected = _topic_phrases(terms)
+    rejected = {
+        t for t in terms.generated
+        if counts[t] > limit and " ".join(tokenize(t)) not in protected
+    }
+    if not rejected:
+        return
+    terms.generated = [t for t in terms.generated if t not in rejected]
+    for key in list(matches):
+        hits = [t for t in matches[key] if t not in rejected]
+        if hits:
+            matches[key] = hits
+        else:
+            del matches[key]
+
+
 def _acceptable(term: str) -> bool:
     """Reject terms that would match everything or nothing."""
     cleaned = (term or "").strip()
@@ -140,7 +216,8 @@ def build_term_set(
         return term_set, warnings
 
     try:
-        response = llm.complete_json(
+        complete = getattr(llm, "complete_terms", llm.complete_json)
+        response = complete(
             _SYSTEM_PROMPT,
             f'Topic: {query}\n\nReturn JSON of the form {{"terms": ["...", "..."]}}.',
             json_schema=_SCHEMA,

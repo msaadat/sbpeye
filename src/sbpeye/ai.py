@@ -284,6 +284,7 @@ class AIClient(GenerationMixin, CorpusTools):
         )
         # Set once a model has turned down the reasoning setting for scanned pages.
         self._ocr_reasoning_refused = False
+        self._reasoning_off_refused: set[str] = set()
         self._context_budget: int | None = None
         # Which text-bearing payload keys this turn has already sent, per document id.
         # Reset at the top of each chat loop; spent by `_withhold_repeated_text`. One
@@ -741,6 +742,7 @@ class AIClient(GenerationMixin, CorpusTools):
         user_prompt: str,
         model: str = "",
         json_schema: dict[str, Any] | None = None,
+        disable_reasoning: bool = False,
     ) -> str:
         with trace_operation(
             "implicit.completion", "implicit", provider=self.config.provider,
@@ -748,7 +750,7 @@ class AIClient(GenerationMixin, CorpusTools):
         ):
             return self._complete_impl(
                 system_prompt, user_prompt, model=model,
-                json_schema=json_schema,
+                json_schema=json_schema, disable_reasoning=disable_reasoning,
             )
 
     def _complete_impl(
@@ -757,6 +759,7 @@ class AIClient(GenerationMixin, CorpusTools):
         user_prompt: str,
         model: str = "",
         json_schema: dict[str, Any] | None = None,
+        disable_reasoning: bool = False,
     ) -> str:
         model = model or self.config.model
         empty_responses = 0
@@ -769,11 +772,22 @@ class AIClient(GenerationMixin, CorpusTools):
                 json_schema=json_schema,
                 mode=mode,
             )
+            if disable_reasoning and model not in self._reasoning_off_refused:
+                if self.config.provider == "openrouter":
+                    kwargs["extra_body"] = {"reasoning": {"enabled": False}}
+                elif self.config.provider == "openai":
+                    kwargs["reasoning_effort"] = "none"
             try:
                 content = self._read_stream(self._create_traced_completion(
                     stage="completion", structured_mode=mode, stream=True, **kwargs
                 ))
             except Exception as exc:
+                if (("reasoning_effort" in kwargs or "reasoning" in kwargs.get("extra_body", {}))
+                        and _status_code(exc) in {400, 422} and "reasoning" in str(exc).lower()):
+                    # Retry the same structured mode once without the unsupported option.
+                    self._reasoning_off_refused.add(model)
+                    emit_event("retry", {"reason": "reasoning_off_unsupported"}, stage="completion")
+                    continue
                 if json_schema and mode != "text" and _is_response_format_error(exc):
                     # Provider rejected this structured-output tier; drop down and
                     # cache so the rest of the run skips the dead mode.
@@ -814,13 +828,14 @@ class AIClient(GenerationMixin, CorpusTools):
         user_prompt: str,
         *,
         json_schema: dict[str, Any],
+        disable_reasoning: bool = False,
     ) -> str:
         with trace_operation(
             "implicit.completion", "implicit", provider=self.config.provider,
             model=self.config.model,
         ):
             return self._complete_json_impl(
-                system_prompt, user_prompt, json_schema=json_schema,
+                system_prompt, user_prompt, json_schema=json_schema, disable_reasoning=disable_reasoning,
             )
 
     def _complete_json_impl(
@@ -829,6 +844,7 @@ class AIClient(GenerationMixin, CorpusTools):
         user_prompt: str,
         *,
         json_schema: dict[str, Any],
+        disable_reasoning: bool = False,
     ) -> str:
         """Complete and return text that parses as a JSON object.
 
@@ -837,7 +853,7 @@ class AIClient(GenerationMixin, CorpusTools):
         on an unparseable result it downgrades the cached mode and retries once.
         """
         raw = self._complete(
-            system_prompt, user_prompt, json_schema=json_schema
+            system_prompt, user_prompt, json_schema=json_schema, disable_reasoning=disable_reasoning
         )
         try:
             self._parse_json_object(raw)
@@ -858,7 +874,7 @@ class AIClient(GenerationMixin, CorpusTools):
                 "reason": "invalid_json", "retry_tier": self._structured_mode,
             }, stage="structured_output")
             return self._complete(
-                system_prompt, user_prompt, json_schema=json_schema
+                system_prompt, user_prompt, json_schema=json_schema, disable_reasoning=disable_reasoning
             )
 
     def _complete_chat(self, messages: list[dict[str, str]], model: str = "") -> str:

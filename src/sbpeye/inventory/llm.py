@@ -1,8 +1,7 @@
 """The narrow LLM interface the inventory service depends on.
 
-Kept to one method so the service can be exercised with a stub, and so no adapter's
-client type leaks into search semantics. ``AIClientAdapter`` wraps the existing
-``AIClient``; nothing else in the package imports it.
+The optional complete_terms hook isolates vocabulary expansion from other calls.
+Only AIClientAdapter depends on the provider client.
 """
 
 import json
@@ -34,15 +33,21 @@ class AIClientAdapter:
     def model_name(self) -> str:
         return getattr(getattr(self._client, "config", None), "model", "") or ""
 
+    def complete_terms(self, system_prompt: str, user_prompt: str, *, json_schema: dict) -> dict:
+        return self.complete_json(
+            system_prompt, user_prompt, json_schema=json_schema, disable_reasoning=True,
+        )
+
     def complete_json(
         self,
         system_prompt: str,
         user_prompt: str,
         *,
         json_schema: dict[str, Any],
+        disable_reasoning: bool = False,
     ) -> dict[str, Any]:
         raw = self._client._complete_json(
-            system_prompt, user_prompt, json_schema=json_schema
+            system_prompt, user_prompt, json_schema=json_schema, disable_reasoning=disable_reasoning
         )
         parsed = self._client._parse_json_object(raw)
         if not isinstance(parsed, dict):

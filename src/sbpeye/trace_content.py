@@ -204,7 +204,7 @@ _KEPT: dict[str, tuple[str, ...]] = {
         "terms_ms", "lexical_ms", "hyde_ms", "embedding_ms",
         "snapshot_ms", "dense_ms", "merge_ms", "records_ms", "locate_ms",
         "passages_ms", "adjudication_ms", "results_ms", "response_ms",
-        "term_count", "term_warnings", "candidate_count", "returned_count", "success",
+        "term_count", "term_warnings", "filtered_terms", "candidate_count", "returned_count", "success",
     ),
     "inventory_output": ("assembly_ms", "serialization_ms", "returned_count", "omitted_count"),
     "tool_request": ("tool_call_id", "name", "round"),

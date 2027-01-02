@@ -43,7 +43,7 @@ from .schemas import (
     EmbeddingFingerprintMismatch,
     SemanticIndexIncomplete,
 )
-from .terms import TERM_PROMPT_VERSION, build_term_set
+from .terms import TERM_PROMPT_VERSION, build_term_set, filter_frequent_terms, filter_vocabulary
 
 logger = logging.getLogger(__name__)
 
@@ -234,9 +234,8 @@ class InventorySearchService:
             llm=self._llm,
             generate=request.generate_terms,
         )
-        metrics["term_count"] = len(term_set.all_terms)
-        metrics["term_warnings"] = len(term_warnings)
-        warnings.extend(term_warnings)
+        generated_count = len(term_set.generated)
+        filter_vocabulary(term_set)
 
         # ---- layer 1: retrieval ------------------------------------------
         advance("lexical")
@@ -247,6 +246,14 @@ class InventorySearchService:
             include_laws=request.include_laws,
             allowed_keys=allowed_keys,
         )
+
+        filter_frequent_terms(term_set, lexical, len(in_scope))
+        metrics["filtered_terms"] = generated_count - len(term_set.generated)
+        metrics["term_count"] = len(term_set.all_terms)
+        if generated_count and not term_set.generated:
+            term_warnings.append("No distinct, specific generated terms remained after filtering.")
+        metrics["term_warnings"] = len(term_warnings)
+        warnings.extend(term_warnings)
 
         advance("hyde")
         hyde_passage = ""

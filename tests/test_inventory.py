@@ -713,7 +713,8 @@ def test_chat_inventory_tool_never_calls_the_judge(indexed, monkeypatch):
     client = _offline_chat_client()
     asked: list[dict] = []
 
-    def fake_complete_json(system_prompt, user_prompt, *, json_schema):
+    def fake_complete_json(system_prompt, user_prompt, *, json_schema, disable_reasoning=False):
+        assert disable_reasoning
         asked.append(json_schema.get("properties", {}))
         return '{"terms": ["money laundering"]}'
 
@@ -1282,3 +1283,107 @@ def test_inventory_stage_measurements(indexed, monkeypatch):
     failed = events["inventory_timing"]
     assert failed["success"] is False
     assert "scope_ms" in failed and "terms_ms" not in failed
+
+
+def test_filter_only_generated_vocabulary_and_equivalent_fts_phrases():
+    vocabulary = terms.TermSet(
+        verbatim=["SBP"], caller=["Scheduled Banks"],
+        generated=["SBP circulars", "B.P.R.D.", "Microfinance Banks", "scheduled banks",
+                   "customer-service", "customer service", "call centre", "call center"],
+    )
+    terms.filter_vocabulary(vocabulary)
+    assert vocabulary.all_terms == [
+        "SBP", "Scheduled Banks", "customer-service", "call centre", "call center",
+    ]
+
+
+def test_frequency_guard_preserves_input_aliases_and_other_matches():
+    vocabulary = terms.TermSet(
+        verbatim=["AML"], caller=["audit"],
+        generated=["anti-money laundering", "vendor", "third party service provider"],
+    )
+    matches = {
+        ("circular", str(i)): ["AML", "audit", "anti-money laundering", "vendor"]
+        for i in range(30)
+    }
+    matches[("law", "1")] = ["vendor", "third party service provider"]
+    matches[("law", "2")] = ["vendor"]
+    terms.filter_frequent_terms(vocabulary, matches, scope_size=1000)
+    assert vocabulary.generated == ["anti-money laundering", "third party service provider"]
+    assert matches[("circular", "1")] == ["AML", "audit", "anti-money laundering"]
+    assert matches[("law", "1")] == ["third party service provider"]
+    assert ("law", "2") not in matches
+
+
+def test_frequency_guard_counts_documents_once_and_keeps_query_phrases():
+    vocabulary = terms.TermSet(verbatim=["responsibilities of internal audit"],
+                               generated=["internal audit", "committee"])
+    matches = {("circular", str(i)): ["internal audit"] for i in range(50)}
+    for i in range(25):
+        matches[("circular", str(i))].extend(["committee", "committee"])
+    terms.filter_frequent_terms(vocabulary, matches, scope_size=1000)
+    assert vocabulary.generated == ["internal audit", "committee"]
+
+
+@pytest.mark.parametrize("provider", ["openrouter", "openai", "mistral"])
+def test_reasoning_off_is_local_to_inventory_expansion(provider, monkeypatch):
+    from types import SimpleNamespace
+    from sbpeye.ai import AIClient, AIConfig
+    from sbpeye.inventory.llm import AIClientAdapter
+
+    client = AIClient(AIConfig(provider=provider))
+    calls = []
+
+    def create(**kwargs):
+        calls.append(kwargs)
+        delta = SimpleNamespace(content='{"terms":["customer identification"]}')
+        return [SimpleNamespace(choices=[SimpleNamespace(delta=delta)])]
+
+    monkeypatch.setattr(client, "_create_traced_completion", create)
+    adapter = AIClientAdapter(client)
+    vocabulary, warnings = terms.build_term_set("KYC", llm=adapter)
+    assert not warnings and vocabulary.generated == ["customer identification"]
+    adapter.complete_json("system", "other task", json_schema={"type": "object"})
+    first, second = calls
+    if provider == "openrouter":
+        assert first["extra_body"] == {"reasoning": {"enabled": False}}
+    elif provider == "openai":
+        assert first["reasoning_effort"] == "none"
+    else:
+        assert "extra_body" not in first and "reasoning_effort" not in first
+    assert "extra_body" not in second and "reasoning_effort" not in second
+
+
+def test_reasoning_rejection_retries_same_format_once(monkeypatch):
+    from types import SimpleNamespace
+    from sbpeye.ai import AIClient, AIConfig
+    from sbpeye.inventory.llm import AIClientAdapter
+
+    client = AIClient(AIConfig(provider="openrouter"))
+    calls = []
+
+    def create(**kwargs):
+        calls.append(kwargs)
+        if "extra_body" in kwargs:
+            error = ValueError("reasoning is mandatory")
+            error.status_code = 400
+            raise error
+        delta = SimpleNamespace(content='{"terms":["customer identification"]}')
+        return [SimpleNamespace(choices=[SimpleNamespace(delta=delta)])]
+
+    monkeypatch.setattr(client, "_create_traced_completion", create)
+    for _ in range(2):
+        _, warnings = terms.build_term_set("KYC", llm=AIClientAdapter(client))
+        assert not warnings
+    assert ["extra_body" in call for call in calls] == [True, False, False]
+    assert len({call["structured_mode"] for call in calls}) == 1
+
+
+def test_generated_institution_alias_is_kept_when_it_is_the_topic():
+    vocabulary = terms.TermSet(verbatim=["microfinance bank capital requirements"],
+                               generated=["MFB", "BPRD"])
+    terms.filter_vocabulary(vocabulary)
+    assert vocabulary.generated == ["MFB"]
+    matches = {("circular", str(i)): ["MFB"] for i in range(40)}
+    terms.filter_frequent_terms(vocabulary, matches, scope_size=1000)
+    assert len(matches) == 40

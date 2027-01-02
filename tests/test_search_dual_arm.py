@@ -267,3 +267,40 @@ def test_empty_query_returns_empty_arms(db, no_vectors, query):
         "reference_matches": [], "lexical_results": [], "semantic_results": [],
         "law_results": [], "withdrawn_matches": [],
     }
+
+
+def test_loads_only_existing_winners_per_arm_and_references(db, monkeypatch):
+    from sqlalchemy import event
+
+    for key in ("a", "b", "c", "d", "ref"):
+        _add(db, id=key, title="Credit limits", content_text="Credit policy",
+             reference="BPRD Circular No. 07 of 2019" if key == "ref" else key,
+             date=datetime(2019, 1, 1), attachment_text="Credit annexure")
+    db.expunge_all()
+    loaded = []
+
+    @event.listens_for(db, "loaded_as_persistent")
+    def record_attachment(session, obj):
+        if isinstance(obj, Attachment):
+            loaded.append(obj.circular_id)
+
+    # A missing index entry cannot consume a slot. A tie goes to the smaller ID.
+    monkeypatch.setattr(search_engine, "_fts_ranks", lambda *a, **kw: {"missing": 1, "c": 2, "a": 2})
+    monkeypatch.setattr(search_engine, "_vector_ranks", lambda *a, **kw: ({"b": 1, "d": 2}, {}))
+    arms = search_engine.dual_arm_search(
+        "BPRD Circular No. 07 of 2019", db, limit=1, include_laws=False,
+    )
+    assert sorted(loaded) == ["a", "b", "ref"]
+    assert arms["reference_matches"][0]["circular"].id == "ref"
+    assert arms["lexical_results"][0]["circular"].id == "a"
+    assert arms["semantic_results"][0]["circular"].id == "b"
+    assert arms["lexical_results"][0]["lexical_rank"] == 2
+
+
+def test_chat_omits_markup_but_search_page_keeps_it(db, no_vectors):
+    _add(db, id="c-only", title="Policy", content_text="Credit policy")
+    backfill_fts(db)
+    arms = search_engine.dual_arm_search("credit", db, include_laws=False)
+    results, _ = search_engine.search("credit", db)
+    assert arms["lexical_results"][0]["snippet"] == "Credit policy"
+    assert results[0]["snippet"] == "<mark>Credit</mark> policy"

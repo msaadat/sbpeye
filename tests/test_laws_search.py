@@ -711,3 +711,53 @@ def test_api_circular_regulations_group_parts_under_their_container(client):
     assert [r["document"]["id"] for r in payload["regulations"]] == [
         "fe-manual", "ch-1", "ch-9", "ch-11",
     ]
+
+
+def test_chat_fuses_law_ids_before_loading_winning_editions(monkeypatch):
+    from sqlalchemy import event
+
+    db, _ = make_session()
+    add_law(db, "a")
+    add_law(db, "b")
+    add_law(db, "c")
+    add_law(db, "gone", delisted_at=datetime(2026, 9, 1))
+    db.expunge_all()
+    loaded = []
+
+    @event.listens_for(db, "loaded_as_persistent")
+    def record_version(session, obj):
+        if isinstance(obj, RegDocumentVersion):
+            loaded.append(obj.document_id)
+
+    monkeypatch.setattr(search_engine, "_law_fts_ranks", lambda *a, **kw: {"gone": 1, "a": 2, "c": 3})
+    monkeypatch.setattr(search_engine, "_law_vector_ranks", lambda *a, **kw: ({"gone": 1, "b": 2, "c": 3}, {}))
+    monkeypatch.setattr(search_engine, "_vector_ranks", lambda *a, **kw: ({}, {}))
+    results = search_engine.dual_arm_search("financing", db, limit=1)["law_results"]
+    assert loaded == ["c"]
+    assert results[0]["law"].id == "c"
+    assert results[0]["semantic_rank"] == results[0]["lexical_rank"] == 3
+    assert "<mark>" not in results[0]["snippet"]
+
+
+@pytest.mark.parametrize("source,sort", [("laws", "relevance"), ("all", "relevance"), ("all", "date")])
+def test_only_page_laws_load_version_text(no_vectors, source, sort):
+    from sqlalchemy import event
+
+    db, _ = make_session()
+    for key in ("a", "b", "c"):
+        add_law(db, key)
+    db.expunge_all()
+    loaded = []
+
+    @event.listens_for(db, "loaded_as_persistent")
+    def record_version(session, obj):
+        if isinstance(obj, RegDocumentVersion) and "content_text" in vars(obj):
+            loaded.append(obj.document_id)
+
+    results, total = search_engine.search(
+        "financing", db, limit=1, offset=1, source=source, sort_by=sort,
+    )
+    assert total == 3
+    assert loaded == ["b"]
+    assert results[0]["law"].id == "b"
+    assert "<mark>" in results[0]["snippet"]

@@ -377,3 +377,33 @@ def test_law_result_falls_back_to_scanning_without_evidence(db, monkeypatch):
     # period when the term ends a sentence — hence the open-ended match.
     assert "<mark>quuxcapital" in results[0]["snippet"]
     assert results[0].get("source_page") is None
+
+
+def test_passage_order_and_selection_reuse_one_querys_scores(monkeypatch):
+    from sbpeye.retrieval.evidence import SnippetScorer, order_evidence
+
+    scorer = SnippetScorer({"sme"}, highlight=False)
+    calls = []
+    original = scorer._score
+
+    def counted(text, window):
+        calls.append(text)
+        return original(text, window)
+
+    monkeypatch.setattr(scorer, "_score", counted)
+    first = _evidence("credit limit", 2, 0.1, chunk_index=1)
+    second = _evidence("S.M.E. guidelines", 4, 0.2, chunk_index=8)
+    ordered = order_evidence([first, second], scorer)
+    assert choose_evidence(ordered, scorer) == (second, second.text)
+    assert sorted(calls) == sorted([first.text, second.text])
+    assert choose_evidence(ordered, SnippetScorer({"credit"}))[0] is first
+
+
+def test_scored_windows_keep_width_whitespace_and_first_tie():
+    from sbpeye.retrieval.evidence import SnippetScorer
+
+    scorer = SnippetScorer({"limit"})
+    text = "Limit   A B limit"
+    assert scorer.score(text, 2) == ("Limit A…", 1)
+    assert scorer.score(text, 4) == (text, 2)
+    assert scorer.score("  ") == ("", 0)

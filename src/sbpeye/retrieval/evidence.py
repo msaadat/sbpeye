@@ -60,61 +60,75 @@ def prepare_chunks(
 SNIPPET_WINDOW = 25
 
 
+_PUNCTUATION = re.compile(r"[^\w]")
+
+
+class SnippetScorer:
+    """One search's term matches and windows, shared across its result lists."""
+
+    def __init__(self, tokens: set[str], *, highlight: bool = True):
+        self.tokens = frozenset(tokens)
+        self.highlight = highlight
+        self._hits: dict[str, bool] = {}
+        self._windows: dict[tuple[str, int], tuple[str, int]] = {}
+
+    def _hit(self, word: str) -> bool:
+        if word not in self._hits:
+            clean = _PUNCTUATION.sub("", word).lower()
+            self._hits[word] = any(token in clean for token in self.tokens)
+        return self._hits[word]
+
+    def score(self, text: str, window: int = SNIPPET_WINDOW) -> tuple[str, int]:
+        """Keep the density computed while locating the earliest best window.
+
+        Only passages and bounded preview regions belong here. An ellipsis added
+        at either edge is punctuation, so it cannot change the winning density.
+        """
+        key = (text, window)
+        if key not in self._windows:
+            self._windows[key] = self._score(text, window)
+        return self._windows[key]
+
+    def _score(self, text: str, window: int) -> tuple[str, int]:
+        if not text or not self.tokens:
+            return "", 0
+        words = text.split()
+        if not words:
+            return "", 0
+        hits = [self._hit(word) for word in words]
+        if len(words) <= window:
+            return text, sum(hits)
+
+        score = best = sum(hits[:window])
+        start = 0
+        for i in range(window, len(words)):
+            score += hits[i] - hits[i - window]
+            if score > best:
+                best = score
+                start = i - window + 1
+
+        end = start + window
+        snippet = " ".join(words[start:end])
+        if start:
+            snippet = "…" + snippet
+        if end < len(words):
+            snippet += "…"
+        return snippet, best
+
+    def render(self, snippet: str) -> str:
+        return highlight_terms(snippet, self.tokens) if self.highlight else snippet
+
+
+def _scorer(tokens: set[str] | SnippetScorer) -> SnippetScorer:
+    return tokens if isinstance(tokens, SnippetScorer) else SnippetScorer(tokens)
+
+
 def best_window(text: str, query_tokens: set[str], window: int = SNIPPET_WINDOW) -> str:
-    """The densest `window`-word run of `text`, by count of query-matching words.
-
-    Only ever call this on a *passage* — one retrieved chunk, or a short circular
-    body (the corpus median is 164 words). Term density picks a readable line out
-    of a passage; run over a whole document it reliably prefers prose *about* a
-    subject to the table that states the value, because prose repeats the subject's
-    words and a table states them once. Which passage matched is retrieval's answer
-    to give (see `MatchEvidence`), not something to re-derive here.
-    """
-    if not text or not query_tokens:
-        return ""
-    words = text.split()
-    if not words:
-        return ""
-    if len(words) <= window:
-        return text
-
-    # Each word is tested against the query once, then the window score *rolls*: add the
-    # word entering on the right, subtract the one leaving on the left. Scoring each
-    # window from scratch re-tested all 25 words at every one of the N positions, so a
-    # word was examined 25 times over — O(N·window·tokens) to compute something that is
-    # O(N·tokens) plus a running total.
-    #
-    # It read as a detail because the docstring above promises this only ever sees a
-    # passage. `_scan_documents` does not keep that promise: on the lexical-only fallback
-    # it previews *whole attachments*, and the largest in the corpus is 99,321 words. That
-    # made this single function 87% of a search — 17.3 million inner comparisons for three
-    # queries, half a second for one document. Same snippet, verified byte-for-byte
-    # against the previous implementation across the attachment corpus.
-    strip_punctuation = re.compile(r"[^\w]").sub
-    hits = [
-        1 if any(qt in w for qt in query_tokens) else 0
-        for w in (strip_punctuation("", word).lower() for word in words)
-    ]
-
-    score = sum(hits[:window])
-    best_score = score
-    best_pos = 0
-    for i in range(1, len(words) - window + 1):
-        score += hits[i + window - 1] - hits[i - 1]
-        if score > best_score:
-            best_score = score
-            best_pos = i
-
-    end = min(len(words), best_pos + window)
-    snippet = " ".join(words[best_pos:end])
-    if best_pos > 0:
-        snippet = "…" + snippet
-    if end < len(words):
-        snippet += "…"
-    return snippet
+    """Return the densest run of matching words in a single passage, without markup."""
+    return SnippetScorer(query_tokens).score(text, window)[0]
 
 
-def highlight_terms(text: str, query_tokens: set[str]) -> str:
+def highlight_terms(text: str, query_tokens: set[str] | frozenset[str]) -> str:
     """Wrap query matches in ``<mark>`` for the search UI. Presentation only."""
     if not text or not query_tokens:
         return text or ""
@@ -159,7 +173,7 @@ def _token_scan_pattern(tokens: frozenset[str]):
 
 
 def _preview_region(
-    text: str, query_tokens: set[str], span: int = PREVIEW_REGION_CHARS
+    text: str, query_tokens: set[str] | frozenset[str], span: int = PREVIEW_REGION_CHARS
 ) -> tuple[str, bool, bool]:
     """The `span` characters around the first query match, and whether text was cut off.
 
@@ -207,7 +221,7 @@ def _preview_region(
 
 
 def make_preview(
-    text: str, query_tokens: set[str], window: int = SNIPPET_WINDOW
+    text: str, query_tokens: set[str] | SnippetScorer, window: int = SNIPPET_WINDOW
 ) -> str:
     """A short highlighted blurb for the search UI: locate a window, then mark it up.
 
@@ -215,8 +229,9 @@ def make_preview(
     chunk to quote (`_law_result`, `_scan_documents`). Callers holding a real passage go
     straight to `best_window`, which is what it is documented for.
     """
-    region, cut_before, cut_after = _preview_region(text, query_tokens)
-    snippet = best_window(region, query_tokens, window)
+    scorer = _scorer(query_tokens)
+    region, cut_before, cut_after = _preview_region(text, scorer.tokens)
+    snippet, _ = scorer.score(region, window)
     # `best_window` marks its own edges, but it only sees the region — so a window sitting
     # flush against a cut looks like the start or end of the document unless said here.
     if snippet:
@@ -224,17 +239,7 @@ def make_preview(
             snippet = "…" + snippet
         if cut_after and not snippet.endswith("…"):
             snippet = snippet + "…"
-    return highlight_terms(snippet, query_tokens)
-
-
-def _window_density(window_text: str, query_tokens: set[str]) -> int:
-    """How many words of a preview window match the query. Used only to choose
-    between passages retrieval already ranked as comparable."""
-    return sum(
-        1
-        for word in window_text.split()
-        if any(qt in re.sub(r"[^\w]", "", word).lower() for qt in query_tokens)
-    )
+    return scorer.render(snippet)
 
 
 @dataclass(frozen=True)
@@ -287,7 +292,7 @@ def _evidence_from_chunk(
 
 
 def choose_evidence(
-    evidence: list[MatchEvidence], query_tokens: set[str]
+    evidence: list[MatchEvidence], query_tokens: set[str] | SnippetScorer
 ) -> tuple[MatchEvidence, str] | None:
     """Pick which matched passage to show, and its preview.
 
@@ -304,17 +309,12 @@ def choose_evidence(
     them on density.
     """
     matched = [item for item in evidence if item.text and not item.is_neighbour]
-    scored = [
-        (item, best_window(item.text, query_tokens))
-        for item in (matched or evidence)
-        if item.text
-    ]
+    scorer = _scorer(query_tokens)
+    scored = [(item, scorer.score(item.text)) for item in (matched or evidence) if item.text]
     if not scored:
         return None
-    item, window = max(
-        scored, key=lambda pair: _window_density(pair[1], query_tokens)
-    )
-    return item, highlight_terms(window, query_tokens)
+    item, (window, _) = max(scored, key=lambda pair: pair[1][1])
+    return item, scorer.render(window)
 
 
 # Any numbered provision heading, used only to measure how many a chunk holds. A table
@@ -338,16 +338,16 @@ def is_listing_chunk(text: str) -> bool:
     )
 
 
-def _passage_density(item: MatchEvidence, query_tokens: set[str]) -> int:
+def _passage_density(item: MatchEvidence, scorer: SnippetScorer) -> int:
     # A listing chunk ranks below every real passage: it names the answer's heading
     # and holds none of its text, which is the one way density misleads badly.
     if is_listing_chunk(item.text):
         return -1
-    return _window_density(best_window(item.text, query_tokens), query_tokens)
+    return scorer.score(item.text)[1]
 
 
 def order_evidence(
-    evidence: list[MatchEvidence], query_tokens: set[str], *, radius: int = 1
+    evidence: list[MatchEvidence], query_tokens: set[str] | SnippetScorer, *, radius: int = 1
 ) -> list[MatchEvidence]:
     """Order a document's evidence for a reader: best run first, each run in page order.
 
@@ -372,6 +372,7 @@ def order_evidence(
     """
     if not evidence:
         return []
+    scorer = _scorer(query_tokens)
     position = {id(item): index for index, item in enumerate(evidence)}
     by_key: dict[tuple[str | None, int], MatchEvidence] = {}
     loose: list[MatchEvidence] = []
@@ -382,7 +383,7 @@ def order_evidence(
             by_key.setdefault((item.source_id, item.chunk_index), item)
     hits = sorted(
         (item for item in by_key.values() if not item.is_neighbour),
-        key=lambda item: (-_passage_density(item, query_tokens), position[id(item)]),
+        key=lambda item: (-_passage_density(item, scorer), position[id(item)]),
     )
     # Neighbours whose hit was dropped by `_collect_evidence`'s cap have no passage to
     # join; they are hits of their own, ranked last, rather than lost.

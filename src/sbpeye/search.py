@@ -4,8 +4,8 @@ import logging
 import re
 from datetime import datetime
 
-from sqlalchemy import column, table, text
-from sqlalchemy.orm import Session, defer, joinedload, selectinload
+from sqlalchemy import case, column, or_, select, table, text
+from sqlalchemy.orm import Session, defer, joinedload, load_only, selectinload
 
 from .database import collection, embedding_backend
 from .models import (
@@ -20,6 +20,7 @@ from .retrieval.evidence import (
     PREVIEW_REGION_CHARS as PREVIEW_REGION_CHARS,
     SNIPPET_WINDOW as SNIPPET_WINDOW,
     MatchEvidence,
+    SnippetScorer,
     _collect_evidence as _collect_evidence,
     _preview_region as _preview_region,
     best_window as best_window,
@@ -325,7 +326,7 @@ class SearchEngine(SemanticRetriever):
         tag: str | None = None,
     ):
         """Apply the circular-corpus filters to a query. Shared by every search path."""
-        from sqlalchemy import extract, or_
+        from sqlalchemy import extract
 
         if start_year:
             if 1 <= start_year <= 9998:
@@ -399,50 +400,66 @@ class SearchEngine(SemanticRetriever):
 
     def _law_scores(
         self, query: str, db: Session, query_tokens: list[str], expanded_tokens: list[str],
-        doc_type: str | None = None,
-    ) -> tuple[dict[str, float], dict[str, RegDocument], dict[str, list[MatchEvidence]]]:
-        """RRF scores for the law corpus, fused exactly like the circular arms.
-
-        Laws get no recency bonus: their listing dates are display metadata SBP fills with
-        placeholders (see the plan's §1.1), so ranking on them would be noise.
-
-        Returns ``(scores, documents, evidence)`` — the evidence being the matched
-        chunks the vector arm found, carried through for the caller to render.
-        """
+        doc_type: str | None = None, *, by_date: bool = False,
+    ) -> tuple[dict[str, float], dict[str, float], dict[str, list[MatchEvidence]]]:
+        """Score using titles and, for mixed date sorting, edition metadata only."""
         fts_ranks = self._law_fts_ranks(db, expanded_tokens, doc_type=doc_type)
         vector_ranks, evidence = self._law_vector_ranks(query, db, doc_type=doc_type)
         candidate_ids = set(fts_ranks) | set(vector_ranks)
         if not candidate_ids:
             return {}, {}, {}
 
-        documents_query = (
+        candidates = db.query(RegDocument).filter(
+            RegDocument.id.in_(candidate_ids), RegDocument.delisted_at.is_(None)
+        )
+        if doc_type and doc_type.strip():
+            candidates = candidates.filter(RegDocument.doc_type == doc_type.strip())
+
+        dates = {}
+        if by_date:
+            # Reuse current_version's ordering and manifest rules without fetching
+            # edition bodies for every candidate in the mixed list.
+            documents = candidates.options(
+                load_only(RegDocument.title, RegDocument.first_seen_at, RegDocument.delisted_at),
+                selectinload(RegDocument.versions).load_only(
+                    RegDocumentVersion.is_current, RegDocumentVersion.file_type,
+                    RegDocumentVersion.first_seen_at,
+                ),
+            ).all()
+            dates = {doc.id: _result_sort_date(doc) for doc in documents}
+            titles = [(doc.id, doc.title) for doc in documents]
+        else:
+            titles = candidates.with_entities(RegDocument.id, RegDocument.title).all()
+
+        query_words = set(query_tokens)
+        scores = {}
+        for document_id, title in titles:
+            score = reciprocal_rank_score(document_id, fts_ranks, vector_ranks, self.RRF_K)
+            score += len(query_words.intersection(tokenize(title or ""))) * self.TITLE_MATCH_BONUS
+            scores[document_id] = score
+        return scores, dates, evidence
+
+    @staticmethod
+    def _load_page_laws(db: Session, ids: list[str]) -> dict[str, RegDocument]:
+        if not ids:
+            return {}
+        documents = (
             db.query(RegDocument)
             .options(
                 selectinload(RegDocument.versions).defer(RegDocumentVersion.compliance_checklist),
                 selectinload(RegDocument.children),
                 selectinload(RegDocument.parent),
             )
-            .filter(RegDocument.id.in_(candidate_ids))
-            .filter(RegDocument.delisted_at.is_(None))
+            .filter(RegDocument.id.in_(ids), RegDocument.delisted_at.is_(None))
+            .all()
         )
-        if doc_type and doc_type.strip():
-            documents_query = documents_query.filter(RegDocument.doc_type == doc_type.strip())
-        documents = {document.id: document for document in documents_query.all()}
-
-        query_words = set(query_tokens)
-        scores: dict[str, float] = {}
-        for document_id, document in documents.items():
-            score = reciprocal_rank_score(document_id, fts_ranks, vector_ranks, self.RRF_K)
-            title_words = set(tokenize(document.title or ""))
-            score += len(query_words & title_words) * self.TITLE_MATCH_BONUS
-            scores[document_id] = score
-        return scores, documents, evidence
+        return {doc.id: doc for doc in documents}
 
     def _law_arm(
         self,
         query: str,
         db: Session,
-        query_tokens: list[str],
+        scorer: SnippetScorer,
         expanded_tokens: list[str],
         limit: int,
     ) -> list[dict]:
@@ -459,24 +476,24 @@ class SearchEngine(SemanticRetriever):
         if not candidate_ids:
             return []
 
-        documents = {
-            document.id: document
-            for document in db.query(RegDocument)
-            .options(selectinload(RegDocument.versions))
-            .filter(RegDocument.id.in_(candidate_ids))
-            .filter(RegDocument.delisted_at.is_(None))
-            .all()
-        }
+        # RRF depends only on ranks. Filter missing/delisted IDs before LIMIT,
+        # then selectinload fetches editions only for the winning documents.
         scores = {
-            document_id: reciprocal_rank_score(document_id, fts_ranks, vector_ranks, self.RRF_K)
-            for document_id in documents
+            did: reciprocal_rank_score(did, fts_ranks, vector_ranks, self.RRF_K)
+            for did in candidate_ids
         }
-        snippet_tokens = set(query_tokens) | set(expanded_tokens)
-        ordered = sorted(scores, key=lambda did: (-scores[did], did))[:limit]
-
+        documents = (
+            db.query(RegDocument)
+            .options(selectinload(RegDocument.versions).defer(RegDocumentVersion.compliance_checklist))
+            .filter(RegDocument.id.in_(candidate_ids), RegDocument.delisted_at.is_(None))
+            .order_by(case(scores, value=RegDocument.id).desc(), RegDocument.id)
+            .limit(limit)
+            .all()
+        )
         results = []
-        for document_id in ordered:
-            result = self._law_result(documents[document_id], snippet_tokens, evidence)
+        for document in documents:
+            document_id = document.id
+            result = self._law_result(document, scorer, evidence)
             result["lexical_rank"] = fts_ranks.get(document_id)
             result["semantic_rank"] = vector_ranks.get(document_id)
             results.append(result)
@@ -502,7 +519,7 @@ class SearchEngine(SemanticRetriever):
     def _circular_result(
         self,
         circular: Circular,
-        snippet_tokens: set[str],
+        scorer: SnippetScorer,
         evidence_by_id: dict[str, list[MatchEvidence]],
     ) -> dict:
         """Build one circular search result (snippet + provenance of the match).
@@ -522,7 +539,7 @@ class SearchEngine(SemanticRetriever):
         human scanning results, and the passage itself for a reader that will quote it.
         """
         evidence_list = order_evidence(
-            evidence_by_id.get(circular.id) or [], snippet_tokens,
+            evidence_by_id.get(circular.id) or [], scorer,
             radius=self.EVIDENCE_NEIGHBOURS,
         )
         passages = [
@@ -539,7 +556,7 @@ class SearchEngine(SemanticRetriever):
             for item in evidence_list
             if item.text
         ]
-        chosen = choose_evidence(evidence_list, snippet_tokens)
+        chosen = choose_evidence(evidence_list, scorer)
         if chosen is not None:
             evidence, snippet = chosen
             return {
@@ -558,7 +575,7 @@ class SearchEngine(SemanticRetriever):
         # to scanning the documents themselves. This path cannot cite a page — nothing
         # located the passage, so there is no page to name.
         snippet, source, attachment_id, filename = self._scan_documents(
-            circular, snippet_tokens
+            circular, scorer
         )
         return {
             "result_kind": "circular",
@@ -592,12 +609,13 @@ class SearchEngine(SemanticRetriever):
             .limit(limit)
             .all()
         )
-        return [self._law_result(document, set(), {}) for document in documents], total
+        scorer = SnippetScorer(set())
+        return [self._law_result(document, scorer, {}) for document in documents], total
 
     def _law_result(
         self,
         document: RegDocument,
-        snippet_tokens: set[str],
+        scorer: SnippetScorer,
         evidence_by_id: dict[str, list[MatchEvidence]],
     ) -> dict:
         """Build one law result. Same evidence rule as circulars.
@@ -612,7 +630,7 @@ class SearchEngine(SemanticRetriever):
         for eligible stubs and external listings).
         """
         version = searchable_law_version(document)
-        has_readable_text = bool(version is not None and (version.content_text or "").strip())
+        has_readable_text = bool(scorer.tokens and version is not None and (version.content_text or "").strip())
         evidence_list = [
             item
             for item in (evidence_by_id.get(document.id) or [])
@@ -635,7 +653,7 @@ class SearchEngine(SemanticRetriever):
             for item in evidence_list
             if item.text
         ]
-        chosen = choose_evidence(evidence_list, snippet_tokens)
+        chosen = choose_evidence(evidence_list, scorer)
         if chosen is not None:
             evidence, snippet = chosen
             return {
@@ -652,7 +670,7 @@ class SearchEngine(SemanticRetriever):
             "law": document,
             "version": version,
             "snippet": (
-                make_preview(version.content_text or "", snippet_tokens)
+                make_preview(version.content_text or "", scorer)
                 if has_readable_text
                 else ""
             ),
@@ -698,7 +716,7 @@ class SearchEngine(SemanticRetriever):
         is_plain   = bool(doc_type) and not is_letter   # explicitly said "circular" but not "letter"
 
 
-        from sqlalchemy import extract, or_
+        from sqlalchemy import extract
 
         # Search broadly in SQL, then parse candidate references in Python.
         # A raw LIKE for "04" also matches "14" and "24".
@@ -747,7 +765,8 @@ class SearchEngine(SemanticRetriever):
         )
 
         candidates = (
-            q_obj.order_by(Circular.date.desc(), Circular.id.asc())
+            q_obj.options(load_only(Circular.reference, Circular.title, Circular.date))
+            .order_by(Circular.date.desc(), Circular.id.asc())
             .limit(max(limit * 20, 100))
             .all()
         )
@@ -806,7 +825,7 @@ class SearchEngine(SemanticRetriever):
     # ------------------------------------------------------------------
 
     def _scan_documents(
-        self, circular: Circular, query_tokens: set[str],
+        self, circular: Circular, scorer: SnippetScorer,
     ) -> tuple[str, str, str | None, str | None]:
         """Pick a document by token overlap and preview it. Fallback only.
 
@@ -826,11 +845,11 @@ class SearchEngine(SemanticRetriever):
 
         def score(candidate: tuple[str, str, str | None, str | None]) -> int:
             candidate_tokens = tokenize(candidate[0])
-            return sum(token in query_tokens for token in candidate_tokens)
+            return sum(token in scorer.tokens for token in candidate_tokens)
 
         text, source, attachment_id, filename = max(candidates, key=score)
         return (
-            make_preview(text, query_tokens),
+            make_preview(text, scorer),
             source,
             attachment_id,
             filename,
@@ -896,13 +915,14 @@ class SearchEngine(SemanticRetriever):
             return empty
 
         expanded_tokens = expand_query_tokens(query_tokens)
-        snippet_tokens = set(query_tokens) | set(expanded_tokens)
+        # Chat and MCP send plain text. Only the search UI needs HTML highlights.
+        scorer = SnippetScorer(set(query_tokens) | set(expanded_tokens), highlight=False)
 
         # Computed before the circular arms so that the two short-circuits below cannot
         # discard it. A question answerable only from an Act typically matches no
         # circular at all, which is precisely the case that used to return nothing.
         law_results = (
-            self._law_arm(query, db, query_tokens, expanded_tokens, limit)
+            self._law_arm(query, db, scorer, expanded_tokens, limit)
             if include_laws
             else []
         )
@@ -955,19 +975,37 @@ class SearchEngine(SemanticRetriever):
         if not candidate_ids:
             return empty
 
+        # Select the two top-K sets and fetch their union in one statement.
+        # Stale IDs must not take a slot. Withdrawn rows DO take one, and are
+        # demoted later. A direct reference qualifies independently of rank.
+        def winners(ranks: dict[str, int]):
+            scoped = {cid: rank for cid, rank in ranks.items() if cid in candidate_ids}
+            if len(scoped) <= limit:
+                return Circular.id.in_(scoped)
+            return Circular.id.in_(
+                select(Circular.id)
+                .where(Circular.id.in_(scoped))
+                .order_by(case(scoped, value=Circular.id), Circular.id)
+                .limit(limit)
+            )
+
+        referenced = [c.id for c in ref_results if c.id in candidate_ids]
         id_to_circular = {
             c.id: c
             for c in db.query(Circular)
             .options(
+                defer(Circular.compliance_checklist),
                 joinedload(Circular.attachments),
                 # Eager, because the annotation below touches it on every row and a
                 # lazy load here is one query per result.
-                selectinload(Circular.amended_by).joinedload(CircularRelationship.source),
+                selectinload(Circular.amended_by).joinedload(CircularRelationship.source).load_only(
+                    Circular.reference, Circular.title, Circular.department, Circular.date
+                ),
                 # The evidence card's REFERENCES line reads these on every row, for the
                 # same reason.
                 selectinload(Circular.reg_links).joinedload(RegDocumentLink.document),
             )
-            .filter(Circular.id.in_(candidate_ids))
+            .filter(or_(winners(fts_ranks), winners(vector_ranks), Circular.id.in_(referenced)))
             .all()
         }
 
@@ -991,7 +1029,7 @@ class SearchEngine(SemanticRetriever):
             # Both lists share `vector_evidence`, so a circular appearing in each gets
             # the same passage quoted rather than two different ones.
             circular = id_to_circular[circular_id]
-            result = self._circular_result(circular, snippet_tokens, vector_evidence)
+            result = self._circular_result(circular, scorer, vector_evidence)
             result["lexical_rank"] = fts_ranks.get(circular_id)
             result["semantic_rank"] = vector_ranks.get(circular_id)
             annotation = _relationship_annotation(circular)
@@ -1118,25 +1156,26 @@ class SearchEngine(SemanticRetriever):
                 total,
             )
 
+        expanded_tokens = expand_query_tokens(query_tokens)
+        scorer = SnippetScorer(set(query_tokens) | set(expanded_tokens))
         if not include_circulars:
-            expanded_tokens = expand_query_tokens(query_tokens)
-            scores, documents, law_evidence = self._law_scores(
+            scores, _, law_evidence = self._law_scores(
                 query, db, query_tokens, expanded_tokens, doc_type
             )
             ordered_ids = sorted(scores, key=lambda did: (-scores[did], did))
             total = len(ordered_ids)
-            snippet_tokens = set(query_tokens) | set(expanded_tokens)
+            page_ids = ordered_ids[offset:offset + limit]
+            documents = self._load_page_laws(db, page_ids)
             return (
                 [
                     self._law_result(
-                        documents[document_id], snippet_tokens, law_evidence
+                        documents[document_id], scorer, law_evidence
                     )
-                    for document_id in ordered_ids[offset:offset + limit]
+                    for document_id in page_ids if document_id in documents
                 ],
                 total,
             )
 
-        expanded_tokens = expand_query_tokens(query_tokens)
         has_filters = self._has_circular_filters(
             start_year=start_year,
             end_year=end_year,
@@ -1233,8 +1272,8 @@ class SearchEngine(SemanticRetriever):
         # 5. Sort — with laws merged in when asked for. Both corpora produce RRF scores
         # on the same scale and constant, so one sorted list is meaningful.
         if include_laws:
-            law_scores, law_documents, law_evidence = self._law_scores(
-                query, db, query_tokens, expanded_tokens, doc_type
+            law_scores, law_dates, law_evidence = self._law_scores(
+                query, db, query_tokens, expanded_tokens, doc_type, by_date=sort_by == "date"
             )
             merged = [("circular", cid, score) for cid, score in rrf_scores.items()]
             merged += [("law", did, score) for did, score in law_scores.items()]
@@ -1244,7 +1283,7 @@ class SearchEngine(SemanticRetriever):
                         -(
                             (rank_meta[item[1]].date.timestamp() if rank_meta[item[1]].date else 0.0)
                             if item[0] == "circular"
-                            else _result_sort_date(law_documents.get(item[1]))
+                            else law_dates[item[1]]
                         ),
                         item[0],
                         item[1],
@@ -1257,20 +1296,24 @@ class SearchEngine(SemanticRetriever):
             page_circulars = _load_page_circulars(
                 [item_id for kind, item_id, _ in page_slice if kind == "circular"]
             )
-            snippet_tokens = set(query_tokens) | set(expanded_tokens)
+            law_documents = self._load_page_laws(
+                db, [item_id for kind, item_id, _ in page_slice if kind == "law"]
+            )
             ordered = []
             for kind, item_id, _score in page_slice:
                 if kind == "law":
+                    if item_id not in law_documents:
+                        continue
                     ordered.append(
                         self._law_result(
-                            law_documents[item_id], snippet_tokens, law_evidence
+                            law_documents[item_id], scorer, law_evidence
                         )
                     )
                     continue
                 circular = page_circulars.get(item_id)
                 if circular is not None:
                     ordered.append(
-                        self._circular_result(circular, snippet_tokens, vector_evidence)
+                        self._circular_result(circular, scorer, vector_evidence)
                     )
             return ordered, total
 
@@ -1297,13 +1340,12 @@ class SearchEngine(SemanticRetriever):
 
         # 6. Load full rows + attachments strictly for the selected page and generate snippets
         id_to_circular = _load_page_circulars(sorted_ids)
-        snippet_tokens = set(query_tokens) | set(expanded_tokens)
         ordered: list[dict] = []
         for cid in sorted_ids:
             c = id_to_circular.get(cid)
             if c:
                 ordered.append(
-                    self._circular_result(c, snippet_tokens, vector_evidence)
+                    self._circular_result(c, scorer, vector_evidence)
                 )
 
         return ordered, total

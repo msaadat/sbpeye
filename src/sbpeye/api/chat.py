@@ -65,7 +65,7 @@ def list_chat_sessions(
     app_db: Session = Depends(get_app_db),
     user: User = Depends(current_user),
 ):
-    """Every workspace, then the newest `limit` conversations."""
+    """The user's workspaces, then the newest `limit` conversations."""
     return _session_rows(db, app_db, user, limit)
 
 
@@ -123,16 +123,16 @@ def _messages_saying(app_db: Session, user: User, words: list[str]) -> dict[str,
 def _session_rows(
     db: Session, app_db: Session, user: User, limit: int, *filters,
 ) -> list[dict]:
-    _ensure_default_workspace(app_db)
-    workspaces = app_db.query(ResearchWorkspace).order_by(
+    _ensure_default_workspace(app_db, user.id)
+    workspaces = app_db.query(ResearchWorkspace).filter(
+        ResearchWorkspace.user_id == user.id
+    ).order_by(
         ResearchWorkspace.is_default.desc(),
         func.coalesce(ResearchWorkspace.updated_at, ResearchWorkspace.created_at).desc()
     ).all()
     circulars = _load_workspace_circulars(db, *workspaces)
-    # Workspaces are shared, so every user sees the same list of them; the conversation
-    # inside each one is their own, which is why the id carries the owner.
     workspace_session_ids = [
-        _workspace_chat_session_id(workspace.id, user.id) for workspace in workspaces
+        _workspace_chat_session_id(workspace, user.id) for workspace in workspaces
     ]
     workspace_sessions = app_db.query(ChatSession).filter(
         ChatSession.id.in_(workspace_session_ids),
@@ -154,7 +154,7 @@ def _session_rows(
                 workspace,
                 circulars,
                 workspace_session_by_id.get(
-                    _workspace_chat_session_id(workspace.id, user.id)
+                    _workspace_chat_session_id(workspace, user.id)
                 ),
                 user_id=user.id,
             )
@@ -179,7 +179,7 @@ def get_chat_session(
     run = chat_runs.get(session_id)
     running = {"running": run is not None,
                "running_for": round(time.time() - run.started, 1) if run else None}
-    workspace = _get_workspace_for_chat_session(app_db, session_id)
+    workspace = _get_workspace_for_chat_session(app_db, session_id, user.id)
     if workspace:
         circulars = _load_workspace_circulars(db, workspace)
         session = _owned_chat_session(app_db, session_id, user)
@@ -232,7 +232,7 @@ def export_chat_session(
     Server-side because only the database knows where a cited document lives on
     sbp.org.pk; the chat view has the labels but not the URLs behind them.
     """
-    workspace = _get_workspace_for_chat_session(app_db, session_id)
+    workspace = _get_workspace_for_chat_session(app_db, session_id, user.id)
     if workspace:
         title = workspace.name
     elif _workspace_id_from_chat_session(session_id):
@@ -245,7 +245,9 @@ def export_chat_session(
 
     # The corpus session: the citations being resolved are circulars and law versions.
     markdown = render_session_markdown(
-        db, title, _ordered_chat_messages(app_db, session_id)
+        db, title,
+        _ordered_chat_messages(app_db, session_id)
+        if _owned_chat_session(app_db, session_id, user) else [],
     )
     return StreamingResponse(
         iter([markdown]),
@@ -286,14 +288,14 @@ def delete_chat_session(
     app_db: Session = Depends(get_app_db),
     user: User = Depends(current_user),
 ):
-    workspace = _get_workspace_for_chat_session(app_db, session_id)
-    if _owned_chat_session(app_db, session_id, user):
+    workspace = _get_workspace_for_chat_session(app_db, session_id, user.id)
+    session = _owned_chat_session(app_db, session_id, user)
+    if session:
         chat_runs.stop(session_id, discard=True, wait=1)
     if workspace:
-        app_db.query(ChatMessage).filter(ChatMessage.session_id == session_id).delete()
-        app_db.query(ChatSession).filter(
-            ChatSession.id == session_id, ChatSession.user_id == user.id
-        ).delete()
+        if session:
+            app_db.query(ChatMessage).filter(ChatMessage.session_id == session_id).delete()
+            app_db.query(ChatSession).filter(ChatSession.id == session_id).delete()
         if workspace.is_default:
             app_db.query(WorkspaceCircular).filter(
                 WorkspaceCircular.workspace_id == workspace.id
@@ -307,7 +309,6 @@ def delete_chat_session(
     if _workspace_id_from_chat_session(session_id):
         return JSONResponse({"error": "Workspace not found"}, status_code=404)
 
-    session = _owned_chat_session(app_db, session_id, user)
     if not session:
         return JSONResponse({"error": "Session not found"}, status_code=404)
     app_db.query(ChatMessage).filter(ChatMessage.session_id == session_id).delete()
@@ -693,7 +694,7 @@ def chat_message(
 ):
     message = body.message or ""
     session_id = body.session_id
-    workspace = _get_workspace_for_chat_session(app_db, session_id)
+    workspace = _get_workspace_for_chat_session(app_db, session_id, user.id)
 
     if not message.strip():
         return JSONResponse({"error": "Message cannot be empty"}, status_code=400)
@@ -840,7 +841,7 @@ def chat_message_stream(
     message = body.message or ""
     session_id = body.session_id
     replace_message_id = body.replace_message_id
-    workspace = _get_workspace_for_chat_session(app_db, session_id)
+    workspace = _get_workspace_for_chat_session(app_db, session_id, user.id)
 
     if not message.strip():
         return JSONResponse({"error": "Message cannot be empty"}, status_code=400)

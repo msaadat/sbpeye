@@ -485,7 +485,12 @@ class ResearchWorkspace(AppBase):
     __tablename__ = "research_workspaces"
 
     id = Column(String, primary_key=True)
+    # Workspaces were shared until 2027-01. NULL marks a row from then; they are handed out
+    # at startup by `auth_routes.claim_shared_workspaces`, and until then nobody sees one.
+    user_id = Column(String, index=True, nullable=True)
     name = Column(String, nullable=False)
+    # One per user. Its id is an address, not a name: the API and the chat session ids say
+    # "default", which means the asking user's own (`serializers._owned_workspace`).
     is_default = Column(Integer, nullable=False, default=0)
     search_state = Column(Text, nullable=True)
     # A circular id, but not a ForeignKey: circulars live in the corpus database, and
@@ -807,8 +812,7 @@ class ChatSession(AppBase):
     __tablename__ = "chat_sessions"
 
     id = Column(String, primary_key=True)
-    # Chat is per-user; workspaces are shared (deployment plan, 10.2). This is the only
-    # ownership column in the schema, and it is where the privacy expectation sits.
+    # Chat is per-user, and so are workspaces (`ResearchWorkspace.user_id`).
     #
     # Nullable because rows predating authentication have no owner. Those are adopted by
     # the first admin at seed time rather than left dangling — see

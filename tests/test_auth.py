@@ -19,7 +19,7 @@ from sbpeye.auth import (
     read_session,
     verify_password,
 )
-from sbpeye.models import ChatSession, User
+from sbpeye.models import ChatMessage, ChatSession, User
 
 
 # --------------------------------------------------------------- the closed door
@@ -322,14 +322,19 @@ def test_deleting_a_user_takes_their_chat_with_them(client, db_factory):
     }).json()
 
     app_db = db()
-    app_db.add(ChatSession(id="s-leaver", user_id=created["id"], title="theirs"))
+    for session_id, owner in (("s-leaver", created["id"]), ("s-stayer", TEST_ADMIN_ID)):
+        app_db.add(ChatSession(id=session_id, user_id=owner, title="a chat"))
+        app_db.add(ChatMessage(
+            id=f"m-{session_id}", session_id=session_id, role="user", content="private",
+        ))
     app_db.commit()
     app_db.close()
 
     test_client.delete(f"/api/admin/users/{created['id']}")
 
     app_db = db()
-    assert app_db.query(ChatSession).filter(ChatSession.id == "s-leaver").first() is None
+    assert [row.id for row in app_db.query(ChatSession)] == ["s-stayer"]
+    assert [row.id for row in app_db.query(ChatMessage)] == ["m-s-stayer"]
     app_db.close()
 
 
@@ -367,23 +372,23 @@ def test_the_session_list_shows_only_your_own(client, db_factory):
     assert "s-theirs" not in ids
 
 
-def test_workspace_chat_session_ids_differ_per_user():
-    """Workspaces are shared and chat is not, so the derived id has to carry the owner.
+def test_workspace_chat_session_ids_name_their_owner():
+    """Everyone's Default is called "default" in a chat session id, so the id needs the owner.
 
-    Without this, every tester in the shared default workspace computes the same session
-    id and lands in one another's conversation.
+    That keeps the ids of conversations from when one Default was shared.
     """
     from sbpeye.api.serializers import (
         _workspace_chat_session_id,
         _workspace_id_from_chat_session,
     )
+    from sbpeye.models import ResearchWorkspace
 
-    mine = _workspace_chat_session_id("default", "user-a")
-    theirs = _workspace_chat_session_id("default", "user-b")
+    default = ResearchWorkspace(id="default:user-a", is_default=1)
+    named = ResearchWorkspace(id="ws-1", is_default=0)
 
-    assert mine != theirs
-    assert _workspace_id_from_chat_session(mine) == "default"
-    assert _workspace_id_from_chat_session(theirs) == "default"
+    assert _workspace_chat_session_id(default, "user-a") == "workspace:user-a:default"
+    assert _workspace_chat_session_id(named, "user-a") == "workspace:user-a:ws-1"
+    assert _workspace_id_from_chat_session("workspace:user-a:default") == "default"
     # The pre-authentication form still resolves, so old rows are not orphaned.
     assert _workspace_id_from_chat_session("workspace:default") == "default"
 

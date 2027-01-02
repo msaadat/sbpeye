@@ -673,6 +673,16 @@ def _ensure_app_columns(bind=None):
                 conn.execute(text(
                     "ALTER TABLE research_workspaces ADD COLUMN is_default INTEGER DEFAULT 0"
                 ))
+            # Rows from when workspaces were shared stay NULL here: who gets them depends on
+            # the users, and is decided by `auth_routes.claim_shared_workspaces` at startup.
+            if "user_id" not in existing:
+                conn.execute(text(
+                    "ALTER TABLE research_workspaces ADD COLUMN user_id VARCHAR"
+                ))
+                conn.execute(text(
+                    "CREATE INDEX IF NOT EXISTS ix_research_workspaces_user_id "
+                    "ON research_workspaces (user_id)"
+                ))
 
 
 _TRACE_TABLES = ("llm_traces", "llm_trace_events")

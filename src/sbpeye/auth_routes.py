@@ -13,9 +13,11 @@ route by route and the list is the one in the deployment plan, 7.3.
 from __future__ import annotations
 
 import logging
+import uuid
 
 from fastapi import APIRouter, Body, Depends, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from .auth import (
@@ -30,8 +32,12 @@ from .auth import (
     secret_key,
     seed_first_admin,
 )
+from .api.serializers import (
+    _workspace_chat_session_id,
+    default_workspace_id,
+)
 from .database import AppSessionLocal, get_app_db
-from .models import ChatSession, User
+from .models import ChatMessage, ChatSession, ResearchWorkspace, User, WorkspaceCircular
 
 router = APIRouter()
 
@@ -89,13 +95,85 @@ def adopt_orphaned_chat_sessions(app_db: Session, user: User) -> int:
     return len(orphaned)
 
 
+def claim_shared_workspaces(app_db: Session) -> int:
+    """Give every user their own copy of the workspaces that used to be shared.
+
+    Nothing recorded who made a workspace or pinned a circular, and everyone could see all
+    of them, so everyone keeps all of them: the oldest admin gets the originals and each
+    other user a copy, pins and saved search included. A conversation held in a workspace
+    follows its owner to the copy. One commit, and a no-op once no row is ownerless.
+    """
+    shared = app_db.query(ResearchWorkspace).filter(
+        ResearchWorkspace.user_id.is_(None)
+    ).all()
+    users = app_db.query(User).order_by(User.is_admin.desc(), User.created_at, User.id).all()
+    if not shared or not users:
+        return 0
+    has_default = {
+        user_id for (user_id,) in app_db.query(ResearchWorkspace.user_id).filter(
+            ResearchWorkspace.user_id.isnot(None), ResearchWorkspace.is_default == 1
+        )
+    }
+    first, *others = users
+    for workspace in shared:
+        # An old database file can bring the shared Default back after users have their own.
+        # It is then copied to everyone as an ordinary workspace.
+        hand_over = not (workspace.is_default and first.id in has_default)
+        for user in others if hand_over else users:
+            is_default = bool(workspace.is_default) and user.id not in has_default
+            copy = ResearchWorkspace(
+                id=default_workspace_id(user.id) if is_default else str(uuid.uuid4()),
+                user_id=user.id,
+                name=workspace.name,
+                is_default=int(is_default),
+                search_state=workspace.search_state,
+                last_circular_id=workspace.last_circular_id,
+                created_at=workspace.created_at,
+                updated_at=workspace.updated_at,
+                pinned_circulars=[
+                    WorkspaceCircular(
+                        circular_id=pin.circular_id, role=pin.role, note=pin.note,
+                        added_at=pin.added_at, last_viewed_at=pin.last_viewed_at,
+                    )
+                    for pin in workspace.pinned_circulars
+                ],
+            )
+            app_db.add(copy)
+            if workspace.is_default:
+                continue  # Its conversations are addressed as "default", which still holds.
+            old_id = _workspace_chat_session_id(workspace, user.id)
+            new_id = _workspace_chat_session_id(copy, user.id)
+            app_db.query(ChatMessage).filter(ChatMessage.session_id == old_id).update(
+                {"session_id": new_id}, synchronize_session=False
+            )
+            app_db.query(ChatSession).filter(ChatSession.id == old_id).update(
+                {"id": new_id, "updated_at": ChatSession.updated_at},
+                synchronize_session=False,
+            )
+        if not hand_over:
+            app_db.delete(workspace)
+            continue
+        # `updated_at` is named so that its onupdate leaves the real date alone.
+        app_db.query(ResearchWorkspace).filter(ResearchWorkspace.id == workspace.id).update(
+            {"user_id": first.id, "updated_at": ResearchWorkspace.updated_at},
+            synchronize_session=False,
+        )
+    app_db.commit()
+    logging.warning(
+        "Workspaces are per-user now: %d shared one(s) given to each of %d user(s)",
+        len(shared), len(users),
+    )
+    return len(shared)
+
+
 def bootstrap_admin() -> None:
-    """Seed the first admin at startup, and hand it anything left ownerless."""
+    """Seed the first admin at startup, and give anything left ownerless an owner."""
     app_db = AppSessionLocal()
     try:
         user = seed_first_admin(app_db)
         if user is not None:
             adopt_orphaned_chat_sessions(app_db, user)
+        claim_shared_workspaces(app_db)
     finally:
         app_db.close()
 
@@ -467,8 +545,16 @@ def delete_user(
                 status_code=400,
             )
 
-    # Their chat goes with them. It is theirs, nobody else can read it, and leaving it
-    # behind would leave rows pointing at a user id that resolves to nothing.
+    # Their workspaces and chat go with them. They are theirs, nobody else can read them,
+    # and keeping them would leave rows pointing at a user id that resolves to nothing.
+    for workspace in app_db.query(ResearchWorkspace).filter(
+        ResearchWorkspace.user_id == user.id
+    ):
+        app_db.delete(workspace)  # One at a time, so the pins cascade.
+    # Messages first: they are found through the sessions, and a bulk delete does not cascade.
+    app_db.query(ChatMessage).filter(ChatMessage.session_id.in_(
+        select(ChatSession.id).where(ChatSession.user_id == user.id)
+    )).delete(synchronize_session=False)
     app_db.query(ChatSession).filter(ChatSession.user_id == user.id).delete(
         synchronize_session=False
     )

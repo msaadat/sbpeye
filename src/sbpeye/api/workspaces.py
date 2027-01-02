@@ -8,6 +8,7 @@ from fastapi import APIRouter, Body, Depends
 from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 
+from ..auth_routes import current_user
 from ..database import get_app_db, get_db
 from ..identity_aliases import resolve_id as resolve_identity_id
 from ..models import (
@@ -15,13 +16,14 @@ from ..models import (
     ChatSession,
     Circular,
     ResearchWorkspace,
+    User,
     WorkspaceCircular,
 )
 from .serializers import (
-    DEFAULT_WORKSPACE_ID,
     WORKSPACE_CHAT_SESSION_PREFIX,
     _ensure_default_workspace,
     _load_workspace_circulars,
+    _owned_workspace,
     _workspace_id_from_chat_session,
     _workspace_payload,
 )
@@ -33,10 +35,14 @@ router = APIRouter()
 
 @router.get("/api/workspaces")
 def list_research_workspaces(
-    db: Session = Depends(get_db), app_db: Session = Depends(get_app_db)
+    db: Session = Depends(get_db),
+    app_db: Session = Depends(get_app_db),
+    user: User = Depends(current_user),
 ):
-    _ensure_default_workspace(app_db)
-    workspaces = app_db.query(ResearchWorkspace).order_by(
+    _ensure_default_workspace(app_db, user.id)
+    workspaces = app_db.query(ResearchWorkspace).filter(
+        ResearchWorkspace.user_id == user.id
+    ).order_by(
         ResearchWorkspace.is_default.desc(),
         ResearchWorkspace.created_at.asc(),
         ResearchWorkspace.id.asc(),
@@ -53,9 +59,11 @@ def list_research_workspaces(
 
 @router.get("/api/workspaces/default")
 def get_default_research_workspace(
-    db: Session = Depends(get_db), app_db: Session = Depends(get_app_db)
+    db: Session = Depends(get_db),
+    app_db: Session = Depends(get_app_db),
+    user: User = Depends(current_user),
 ):
-    workspace = _ensure_default_workspace(app_db)
+    workspace = _ensure_default_workspace(app_db, user.id)
     return _workspace_payload(workspace, _load_workspace_circulars(db, workspace))
 
 
@@ -64,6 +72,7 @@ def create_research_workspace(
     data: dict = Body(...),
     db: Session = Depends(get_db),
     app_db: Session = Depends(get_app_db),
+    user: User = Depends(current_user),
 ):
     name = data.get("name")
     if not isinstance(name, str) or not name.strip():
@@ -81,6 +90,7 @@ def create_research_workspace(
 
     workspace = ResearchWorkspace(
         id=str(uuid.uuid4()),
+        user_id=user.id,
         name=name.strip()[:120],
         is_default=0,
         search_state=json.dumps(search_state),
@@ -97,14 +107,9 @@ def get_research_workspace(
     workspace_id: str,
     db: Session = Depends(get_db),
     app_db: Session = Depends(get_app_db),
+    user: User = Depends(current_user),
 ):
-    if workspace_id == DEFAULT_WORKSPACE_ID:
-        workspace = _ensure_default_workspace(app_db)
-        return _workspace_payload(workspace, _load_workspace_circulars(db, workspace))
-
-    workspace = app_db.query(ResearchWorkspace).filter(
-        ResearchWorkspace.id == workspace_id
-    ).first()
+    workspace = _owned_workspace(app_db, workspace_id, user.id)
     if not workspace:
         return JSONResponse({"error": "Workspace not found"}, status_code=404)
     return _workspace_payload(workspace, _load_workspace_circulars(db, workspace))
@@ -116,13 +121,9 @@ def update_research_workspace(
     data: dict = Body(...),
     db: Session = Depends(get_db),
     app_db: Session = Depends(get_app_db),
+    user: User = Depends(current_user),
 ):
-    if workspace_id == DEFAULT_WORKSPACE_ID:
-        _ensure_default_workspace(app_db)
-
-    workspace = app_db.query(ResearchWorkspace).filter(
-        ResearchWorkspace.id == workspace_id
-    ).first()
+    workspace = _owned_workspace(app_db, workspace_id, user.id)
     if not workspace:
         return JSONResponse({"error": "Workspace not found"}, status_code=404)
 
@@ -153,10 +154,12 @@ def update_research_workspace(
 
 
 @router.delete("/api/workspaces/{workspace_id}")
-def delete_research_workspace(workspace_id: str, app_db: Session = Depends(get_app_db)):
-    workspace = app_db.query(ResearchWorkspace).filter(
-        ResearchWorkspace.id == workspace_id
-    ).first()
+def delete_research_workspace(
+    workspace_id: str,
+    app_db: Session = Depends(get_app_db),
+    user: User = Depends(current_user),
+):
+    workspace = _owned_workspace(app_db, workspace_id, user.id)
     if not workspace:
         return JSONResponse({"error": "Workspace not found"}, status_code=404)
     if workspace.is_default:
@@ -164,7 +167,8 @@ def delete_research_workspace(workspace_id: str, app_db: Session = Depends(get_a
     doomed = [
         session.id
         for session in app_db.query(ChatSession).filter(
-            ChatSession.id.startswith(WORKSPACE_CHAT_SESSION_PREFIX)
+            ChatSession.user_id == user.id,
+            ChatSession.id.startswith(WORKSPACE_CHAT_SESSION_PREFIX),
         ).all()
         if _workspace_id_from_chat_session(session.id) == workspace.id
     ]
@@ -186,10 +190,9 @@ def pin_workspace_circular(
     data: dict = Body(...),
     db: Session = Depends(get_db),
     app_db: Session = Depends(get_app_db),
+    user: User = Depends(current_user),
 ):
-    workspace = app_db.query(ResearchWorkspace).filter(
-        ResearchWorkspace.id == workspace_id
-    ).first()
+    workspace = _owned_workspace(app_db, workspace_id, user.id)
     if not workspace:
         return JSONResponse({"error": "Workspace not found"}, status_code=404)
 
@@ -203,12 +206,12 @@ def pin_workspace_circular(
         return JSONResponse({"error": "Circular not found"}, status_code=404)
 
     link = app_db.query(WorkspaceCircular).filter(
-        WorkspaceCircular.workspace_id == workspace_id,
+        WorkspaceCircular.workspace_id == workspace.id,
         WorkspaceCircular.circular_id == circular_id,
     ).first()
     if not link:
         link = WorkspaceCircular(
-            workspace_id=workspace_id,
+            workspace_id=workspace.id,
             circular_id=circular_id,
             role="pinned",
             added_at=datetime.utcnow(),
@@ -227,16 +230,15 @@ def unpin_workspace_circular(
     circular_id: str,
     db: Session = Depends(get_db),
     app_db: Session = Depends(get_app_db),
+    user: User = Depends(current_user),
 ):
     circular_id = resolve_identity_id(db, circular_id)
-    workspace = app_db.query(ResearchWorkspace).filter(
-        ResearchWorkspace.id == workspace_id
-    ).first()
+    workspace = _owned_workspace(app_db, workspace_id, user.id)
     if not workspace:
         return JSONResponse({"error": "Workspace not found"}, status_code=404)
 
     link = app_db.query(WorkspaceCircular).filter(
-        WorkspaceCircular.workspace_id == workspace_id,
+        WorkspaceCircular.workspace_id == workspace.id,
         WorkspaceCircular.circular_id == circular_id,
     ).first()
     if link:

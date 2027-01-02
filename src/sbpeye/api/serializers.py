@@ -10,6 +10,7 @@ from datetime import datetime
 import json
 
 from sqlalchemy import or_
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, defer, joinedload, selectinload
 
 from ..ai import AIConfig, get_provider_api_key, get_provider_definition, normalize_provider
@@ -630,36 +631,52 @@ def _sorted_workspace_pinned_links(
     )
 
 
-def _ensure_default_workspace(app_db: Session) -> ResearchWorkspace:
+def default_workspace_id(user_id: str) -> str:
+    """The id a user's Default workspace is created under.
+
+    Derived rather than random, so two first requests arriving together collide on the
+    primary key instead of leaving the user with two Defaults.
+    """
+    return f"{DEFAULT_WORKSPACE_ID}:{user_id}"
+
+
+def _ensure_default_workspace(app_db: Session, user_id: str) -> ResearchWorkspace:
     """Workspaces live in the application database; `db` here would be the corpus."""
-    workspace = app_db.query(ResearchWorkspace).filter(
-        ResearchWorkspace.is_default == 1
-    ).first()
+    mine = app_db.query(ResearchWorkspace).filter(
+        ResearchWorkspace.user_id == user_id, ResearchWorkspace.is_default == 1
+    )
+    workspace = mine.first()
     if workspace:
         return workspace
 
-    workspace = app_db.query(ResearchWorkspace).filter(
-        ResearchWorkspace.id == DEFAULT_WORKSPACE_ID
-    ).first()
-    if workspace:
-        workspace.is_default = 1
-        if not workspace.name:
-            workspace.name = DEFAULT_WORKSPACE_NAME
-        workspace.updated_at = datetime.utcnow()
-        app_db.commit()
-        app_db.refresh(workspace)
-        return workspace
-
-    workspace = ResearchWorkspace(
-        id=DEFAULT_WORKSPACE_ID,
+    app_db.add(ResearchWorkspace(
+        id=default_workspace_id(user_id),
+        user_id=user_id,
         name=DEFAULT_WORKSPACE_NAME,
         is_default=1,
         search_state=json.dumps({}),
-    )
-    app_db.add(workspace)
-    app_db.commit()
-    app_db.refresh(workspace)
-    return workspace
+    ))
+    try:
+        app_db.commit()
+    except IntegrityError:  # Another request of theirs created it first.
+        app_db.rollback()
+    return mine.one()
+
+
+def _owned_workspace(
+    app_db: Session, workspace_id: str, user_id: str
+) -> ResearchWorkspace | None:
+    """A workspace, but only if it belongs to this user.
+
+    Every route that loads one by id goes through here, as chat does with
+    `_owned_chat_session`, and None likewise covers both "no such workspace" and "not
+    yours". "default" means the user's own Default, whatever its row is called.
+    """
+    if workspace_id == DEFAULT_WORKSPACE_ID:
+        return _ensure_default_workspace(app_db, user_id)
+    return app_db.query(ResearchWorkspace).filter(
+        ResearchWorkspace.id == workspace_id, ResearchWorkspace.user_id == user_id
+    ).first()
 
 
 def _workspace_payload(
@@ -687,16 +704,15 @@ def _workspace_payload(
     }
 
 
-def _workspace_chat_session_id(workspace_id: str, user_id: str) -> str:
+def _workspace_chat_session_id(workspace: ResearchWorkspace, user_id: str) -> str:
     """The deterministic chat session id for one user's conversation in a workspace.
 
-    The owner is in the id because workspaces are shared and chat is not (deployment
-    plan, 10.2). Derived from the workspace alone — as this was before authentication —
-    every tester in a shared workspace would compute the same session id and land in one
-    another's conversation. The id is a convenience, not the access check: ownership is
-    still enforced by `user_id` on the row.
+    The Default workspace is called "default" here whatever its row's id, so conversations
+    from when everyone shared one keep their ids. That is why the owner is in the id. It is
+    a convenience, not the access check: ownership is enforced by `user_id` on the row.
     """
-    return f"{WORKSPACE_CHAT_SESSION_PREFIX}{user_id}:{workspace_id}"
+    key = DEFAULT_WORKSPACE_ID if workspace.is_default else workspace.id
+    return f"{WORKSPACE_CHAT_SESSION_PREFIX}{user_id}:{key}"
 
 
 def _workspace_id_from_chat_session(session_id: str | None) -> str | None:
@@ -755,7 +771,7 @@ def _workspace_chat_session_payload(
     user_id: str = "",
 ) -> dict:
     return {
-        "id": _workspace_chat_session_id(workspace.id, user_id),
+        "id": _workspace_chat_session_id(workspace, user_id),
         "title": workspace.name,
         "session_type": "workspace",
         "workspace_id": workspace.id,
@@ -772,15 +788,21 @@ def _workspace_chat_session_payload(
 def _get_workspace_for_chat_session(
     app_db: Session,
     session_id: str | None,
+    user_id: str,
 ) -> ResearchWorkspace | None:
+    """The user's workspace a chat session id names; None if it names another user's."""
     workspace_id = _workspace_id_from_chat_session(session_id)
     if not workspace_id:
         return None
-    if workspace_id == DEFAULT_WORKSPACE_ID:
-        return _ensure_default_workspace(app_db)
-    return app_db.query(ResearchWorkspace).filter(
-        ResearchWorkspace.id == workspace_id
-    ).first()
+    workspace = _owned_workspace(app_db, workspace_id, user_id)
+    # "default" resolves for everyone, so the owner written in the id is checked as well.
+    # The pre-authentication form names none.
+    if workspace and session_id not in (
+        f"{WORKSPACE_CHAT_SESSION_PREFIX}{workspace_id}",
+        f"{WORKSPACE_CHAT_SESSION_PREFIX}{user_id}:{workspace_id}",
+    ):
+        return None
+    return workspace
 
 
 # --- Settings ---

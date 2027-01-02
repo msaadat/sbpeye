@@ -98,6 +98,7 @@ SBPEye/
 - **ApiToken** (`api_tokens`, app DB): bearer token for the MCP server — `token_hash` (SHA-256; the secret is shown once), `prefix`, `user_id`, `scopes`, `last_used_at`, `revoked_at` (revocation is a timestamp, never a delete)
 - **McpToolCall** (`mcp_tool_calls`, debug DB): one audited MCP tool call — token, session, tool, arguments, result size, `max_chars_used`, `truncated`, latency, error
 - **LLMTrace** / **LLMTraceEvent** (`llm_traces`, `llm_trace_events`, debug DB): one AI operation and its ordered events. `level` (calls/full), `commit_sha`, `process_id`, `user_id`, `user_message_id`, `message_id`, `http_request_count`
+- **ResearchWorkspace** (`research_workspaces`): `user_id` (its owner), `name`, `is_default`, `search_state`, `last_circular_id`; its pins are **WorkspaceCircular** (`workspace_circulars`)
 - **ChatSession** (`chat_sessions`): `id` (UUID), `title`, `circular_ids` and `law_ids` (JSON, what is attached), `created_at`
 - **ChatMessage** (`chat_messages`): `id` (UUID), `session_id`, `role`, `content`, `circular_ids` and `law_ids` (JSON), `created_at`
 - **EcoRate** (`eco_rates`): one headline rate from SBP's homepage, latest value only: `key` (`kibor_6m_offer`), `value` or `value_text` ("Bids Rejected"), `unit`, `as_of` (null where SBP prints no date, as for the policy rate), `checked_at`
@@ -597,6 +598,12 @@ cd frontend && npm run typecheck  # TypeScript type checking
   `circular_ai.run_sync_generation` and durable generation jobs; none are selected by default.
   Relationships run before chain consolidation. Results and failures are stored in DB.
 - `api/admin.py` **reports** and writes nothing. Reading corpus or index state must never mutate either — the audit route calls `reconcile(write=False)` for exactly that reason, and `tests/test_admin_status.py` asserts it. A new admin route that writes belongs behind a POST and an explicit operator action, not on a page that reloads; the job controls live in `main.py` and the console calls across to them, which is what keeps this module's guarantee literally true
+- Workspaces belong to one user, as chats do. Load one by id only through `_owned_workspace`, which
+  answers 404 for another user's. Everyone's Default is called `default` in the API and in chat
+  session ids (`workspace:<user_id>:default`), whatever its row's id, so resolving an id proves
+  nothing about who owns the conversation: check `_owned_chat_session` too. They were shared until
+  2027-01; `claim_shared_workspaces` gives every user a copy of the shared ones at the first start
+  after that. Pinned by `tests/test_workspace_ownership.py`
 - A route handler that touches the database is a plain **`def`**, never `async def`. FastAPI runs `async def` *on the event loop* and `def` in a threadpool, and this application's ORM is synchronous — so `async def` around a query does not make it concurrent, it stops every other request in the process until the query returns. Measured through this app: five concurrent 300 ms requests took 1.50 s and served 1 other request as `async def`, against 0.30 s and 39 as `def`. `async def` is right only when the body genuinely `await`s (`/api/chat/stream`, anything reading `await request.json()`). This was the default for all 34 routes in the initial commit and took until P6 to undo; `tests/test_route_concurrency.py` now fails the build rather than letting it drift back. Middleware cannot drop its `async`, so blocking work there goes through `run_in_threadpool` — see `require_authentication`
 - The databases run in **WAL** (`database.py`), so `sbpeye.db` alone is not the whole database — recent commits sit in `sbpeye.db-wal` until checkpointed. Anything that *copies* the corpus (the volume upload, `scripts/sync_volume.py`) must checkpoint first; `checkpoint_sqlite()` runs on clean shutdown, a killed process leaves the sidecar full
 

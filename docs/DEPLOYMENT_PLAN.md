@@ -582,12 +582,11 @@ Two writers do not fit the rule and are handled individually: a plain document c
 (§3.9), and the scheduled EcoData refresh, which is the application refreshing its own scraped
 index on a timer rather than anyone acting.
 
-**4.4 Workspaces are shared, chat is per-user.** Chat is where the privacy expectation actually
-sits, and sharing workspaces avoids the `DEFAULT_WORKSPACE_ID` rework until it buys something.
-Because of the combination, the workspace chat session id carries the owner
-(`workspace:<user_id>:<workspace_id>`) — derived from the workspace alone, every tester in the
-default workspace would have landed in one another's conversation. Revisit before any wider
-release.
+**4.4 Workspaces and chat are per-user.** Workspaces were shared at first, to avoid reworking
+`DEFAULT_WORKSPACE_ID`; changed in 2027-01. Each user has a Default workspace of their own, which
+the API and the chat session ids (`workspace:<user_id>:<workspace_id>`) still call `default`. At
+the first start after the change every user is given a copy of each workspace that was shared,
+because nothing recorded who had made it (`auth_routes.claim_shared_workspaces`).
 
 **4.5 The corpus is uploaded, not shipped.** No seeding code, no `.corpus-seed` marker, no
 `SBPEYE_RESEED` opt-in. `chroma_db/` is gitignored and cannot be tracked anyway — `chroma.sqlite3`

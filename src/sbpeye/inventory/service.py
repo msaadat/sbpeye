@@ -6,6 +6,8 @@ that is what keeps one set of numbers behind every surface.
 """
 
 import logging
+import time
+from collections.abc import Callable
 from datetime import datetime
 
 import numpy as np
@@ -136,6 +138,30 @@ class InventorySearchService:
     def _search(
         self, request: InventorySearchRequest, db: Session
     ) -> InventorySearchResponse:
+        # One trace write per sweep. Keep the last stage on failures too.
+        metrics: dict[str, float | int | bool] = {"success": False}
+        started = time.monotonic()
+        stage = "scope"
+
+        def advance(next_stage: str) -> None:
+            nonlocal started, stage
+            now = time.monotonic()
+            metrics[stage + "_ms"] = round((now - started) * 1000, 3)
+            started, stage = now, next_stage
+
+        try:
+            response = self._run_search(request, db, advance, metrics)
+            metrics["success"] = True
+            metrics["returned_count"] = len(response.results)
+            return response
+        finally:
+            advance("done")
+            emit_event("inventory_timing", metrics, stage="inventory.search")
+
+    def _run_search(
+        self, request: InventorySearchRequest, db: Session, advance: Callable[[str], None],
+        metrics: dict[str, float | int | bool],
+    ) -> InventorySearchResponse:
         request.validate()
         warnings: list[str] = []
 
@@ -149,6 +175,7 @@ class InventorySearchService:
             law_document_ids=allowed_laws,
             include_delisted_laws=request.filters.include_delisted_laws,
         )
+        advance("ledger")
         snapshot_key = compute_snapshot_id(db)
         # Read per call, never cached on the instance: a long-lived process would
         # otherwise keep reporting coverage from whenever it first ran a search.
@@ -170,6 +197,7 @@ class InventorySearchService:
             coverage.unsearchable[status] = coverage.unsearchable.get(status, 0) + 1
 
         in_scope = scope.logical_documents()
+        advance("fts_coverage")
         lexical_indexed = lexical_indexed_documents(
             db,
             include_circulars=request.include_circulars,
@@ -195,18 +223,23 @@ class InventorySearchService:
                 f"{sum(coverage.unsearchable.values())} unsearchable"
             )
 
+        advance("fingerprint")
         self._assert_fingerprint_current(db)
 
         # ---- layer 0: term set -------------------------------------------
+        advance("terms")
         term_set, term_warnings = build_term_set(
             request.query,
             request.alternate_queries,
             llm=self._llm,
             generate=request.generate_terms,
         )
+        metrics["term_count"] = len(term_set.all_terms)
+        metrics["term_warnings"] = len(term_warnings)
         warnings.extend(term_warnings)
 
         # ---- layer 1: retrieval ------------------------------------------
+        advance("lexical")
         lexical = lexical_candidates(
             db,
             term_set.all_terms,
@@ -215,6 +248,7 @@ class InventorySearchService:
             allowed_keys=allowed_keys,
         )
 
+        advance("hyde")
         hyde_passage = ""
         query_texts = [request.query, *request.alternate_queries]
         if request.use_hyde and self._llm is not None:
@@ -223,10 +257,13 @@ class InventorySearchService:
             if hyde_passage:
                 query_texts.append(hyde_passage)
 
+        advance("embedding")
         query_vectors = self._query_vectors(query_texts)
+        advance("snapshot")
         snapshot = SNAPSHOT_CACHE.get(
             self._collection, snapshot_key, indexed_source_ids
         )
+        advance("dense")
         if snapshot.excluded_orphans:
             warnings.append(
                 f"{snapshot.excluded_orphans} stored chunk(s) had no current ledger "
@@ -242,11 +279,13 @@ class InventorySearchService:
             allowed_keys=allowed_keys,
         )
 
+        advance("merge")
         candidates, truncated = union_candidates(lexical, dense, request.max_candidates)
         coverage.candidates_lexical = len(lexical)
         coverage.candidates_semantic = len(dense)
         coverage.candidates_union = len(candidates) + truncated
         coverage.candidates_truncated = truncated
+        metrics["candidate_count"] = coverage.candidates_union
         if truncated:
             warnings.append(
                 f"{truncated} candidate(s) beyond max_candidates were not adjudicated; "
@@ -255,14 +294,18 @@ class InventorySearchService:
 
         # Filters were applied before retrieval, so nothing is discarded here beyond
         # candidates whose database row has disappeared since the index was written.
+        advance("records")
         records = self._load_records(db, candidates)
         candidates = [c for c in candidates if c.key in records]
+        advance("locate")
         self._locate_lexical_chunks(
             snapshot, candidates, max(1, request.evidence_per_result)
         )
 
         # ---- layer 2: adjudication ---------------------------------------
+        advance("passages")
         passages = [self._best_passage(snapshot, c, records) for c in candidates]
+        advance("adjudication")
         if request.skip_adjudication:
             verdicts = [
                 adjudicate_module.Verdict(VERDICT_INCLUDED, "adjudication skipped")
@@ -306,10 +349,12 @@ class InventorySearchService:
                 f"{results_truncated} matching document(s) beyond max_results were not "
                 "returned; raise max_results to see the complete inventory"
             )
+        advance("results")
         results = self._build_results(
             request, snapshot, included, records, warnings
         )
 
+        advance("response")
         coverage.warnings = warnings
         return InventorySearchResponse(
             query=request.query,

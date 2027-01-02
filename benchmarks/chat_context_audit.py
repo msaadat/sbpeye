@@ -2,7 +2,7 @@
 
 Every figure in `docs/CHAT_CONTEXT_PLAN.md` comes from here. It reads
 `sbpeye_debug.db` — the LLM trace recorder's own file, written when
-`llm_debug_enabled` is true — and never touches the corpus or a provider.
+AI requests are recorded in full (Admin → Settings) — and never touches the corpus or a provider.
 
     .venv/bin/python benchmarks/chat_context_audit.py
 
@@ -60,7 +60,7 @@ HANDLE_RE = re.compile(r"\[\[c:([^\]|]*)\]\]")
 
 def connect(path: Path) -> sqlite3.Connection:
     if not path.exists():
-        raise SystemExit(f"no trace database at {path} — set llm_debug_enabled and run some chats")
+        raise SystemExit(f"no trace database at {path} — record AI requests in full and run some chats")
     return sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True)
 
 

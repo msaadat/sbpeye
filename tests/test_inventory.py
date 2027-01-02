@@ -1248,3 +1248,37 @@ def test_response_serializes_without_law_keys_on_circulars(indexed):
 
     circular_rows = [r for r in payload["results"] if r["result_kind"] == "circular"]
     assert circular_rows and "version_id" not in circular_rows[0]
+
+
+def test_inventory_stage_measurements(indexed, monkeypatch):
+    from sbpeye import llm_debug
+    from sbpeye.inventory import service
+
+    db, collection = indexed
+    _install_inventory_backends(monkeypatch, collection)
+    events = {}
+
+    def capture(kind, data, **kwargs):
+        events[kind] = data
+
+    monkeypatch.setattr(service, "emit_event", capture)
+    monkeypatch.setattr(llm_debug, "emit_event", capture)
+    result = json.loads(_offline_chat_client()._inventory_tool(
+        {"query": "anti-money laundering", "sources": "circulars"}, db
+    ))
+    timing = events["inventory_timing"]
+    assert timing["success"] and timing["candidate_count"] == result["documents_matched"]
+    assert timing["term_count"] == len(result["search_terms"])
+    for phase in ("scope", "ledger", "fts_coverage", "fingerprint", "terms",
+                  "lexical", "embedding", "snapshot", "dense",
+                  "merge", "records", "locate", "passages", "adjudication", "results", "response"):
+        assert timing[phase + "_ms"] >= 0
+    output = events["inventory_output"]
+    assert output["returned_count"] == result["documents_returned"]
+    assert output["assembly_ms"] >= 0 and output["serialization_ms"] >= 0
+
+    with pytest.raises(InvalidQuery):
+        make_service(collection).search(InventorySearchRequest(query=""), db)
+    failed = events["inventory_timing"]
+    assert failed["success"] is False
+    assert "scope_ms" in failed and "terms_ms" not in failed

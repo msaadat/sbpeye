@@ -420,10 +420,10 @@ SOURCE BLOCKS:
                 }, stage="checklist.parse")
                 first = self._response_excerpt(result)
                 second = self._response_excerpt(retry_result)
-                raise ValueError(
-                    "The model returned an invalid checklist response after retry. "
-                    f"First: {first!r}; retry: {second!r}"
-                ) from exc
+                message = "The model returned an invalid checklist response after retry."
+                error = ValueError(f"{message} First: {first!r}; retry: {second!r}")
+                error.trace_message = message  # Without the answers it quotes.
+                raise error from exc
 
     @staticmethod
     def _best_excerpt(requirement: str, source_text: str) -> str:

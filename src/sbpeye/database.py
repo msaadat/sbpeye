@@ -746,9 +746,14 @@ def _relocate_tables(
                 for table in tables:
                     if table not in legacy_tables:
                         continue
+                    # Named, because the target may have gained columns since.
+                    columns = ", ".join(
+                        f'"{row[1]}"' for row in conn.execute(text(f"PRAGMA main.table_info({table})"))
+                    )
                     # OR IGNORE: a half-finished earlier attempt must not abort the move.
                     result = conn.execute(text(
-                        f"INSERT OR IGNORE INTO moved_db.{table} SELECT * FROM main.{table}"
+                        f"INSERT OR IGNORE INTO moved_db.{table} ({columns}) "
+                        f"SELECT {columns} FROM main.{table}"
                     ))
                     moved += result.rowcount or 0
                     conn.execute(text(f"DROP TABLE main.{table}"))

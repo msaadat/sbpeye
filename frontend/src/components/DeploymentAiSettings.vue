@@ -25,7 +25,7 @@ type ModelSelectOption = {
 }
 
 const toast = useToast()
-const { refreshLlmDebugState, setLlmDebugState } = useLlmDebugState()
+const { refreshLlmDebugState } = useLlmDebugState()
 
 const loading = ref(true)
 const saving = ref(false)
@@ -55,8 +55,6 @@ const embeddingApiKeyConfigured = ref(false)
 const embeddingApiKeyEnvVar = ref('EMBEDDING_API_KEY')
 const clearEmbeddingApiKey = ref(false)
 const managedEnvFile = ref('.env.local')
-const llmDebugAllowed = ref(true)
-const llmDebugEnabled = ref(false)
 const discoveredModels = ref<ModelSelectOption[]>([])
 let modelRefreshTimer: ReturnType<typeof setTimeout> | undefined
 let modelRefreshRequestId = 0
@@ -172,13 +170,6 @@ async function loadSettings() {
     embeddingApiKeyEnvVar.value = settings.embedding_api_key_env_var || 'EMBEDDING_API_KEY'
     clearEmbeddingApiKey.value = false
     managedEnvFile.value = settings.managed_env_file || '.env.local'
-    llmDebugAllowed.value = settings.llm_debug_allowed !== false
-    llmDebugEnabled.value = !!settings.llm_debug_enabled
-    setLlmDebugState({
-      allowed: llmDebugAllowed.value,
-      enabled: llmDebugEnabled.value,
-      effective: !!settings.llm_debug_effective,
-    })
     void refreshLlmDebugState()
     shouldRefreshModels = true
   } catch (err) {
@@ -282,7 +273,6 @@ async function handleSave() {
       embedding_base_url: embeddingBaseUrl.value,
       embedding_api_key: embeddingApiKey.value,
       clear_embedding_api_key: clearEmbeddingApiKey.value,
-      llm_debug_enabled: llmDebugEnabled.value,
     })
 
     apiKey.value = ''
@@ -295,13 +285,6 @@ async function handleSave() {
     embeddingApiKeyEnvVar.value = result.settings.embedding_api_key_env_var || 'EMBEDDING_API_KEY'
     clearEmbeddingApiKey.value = false
     managedEnvFile.value = result.settings.managed_env_file || '.env.local'
-    llmDebugAllowed.value = result.settings.llm_debug_allowed !== false
-    llmDebugEnabled.value = !!result.settings.llm_debug_enabled
-    setLlmDebugState({
-      allowed: llmDebugAllowed.value,
-      enabled: llmDebugEnabled.value,
-      effective: !!result.settings.llm_debug_effective,
-    })
     void refreshLlmDebugState()
 
     toast.add({ severity: 'success', summary: 'Saved', detail: result.message, life: 3000 })

@@ -138,7 +138,7 @@ from .link_routing import (
     normalize_sbp_url as _normalize_sbp_url,
     rewrite_document_links as _rewrite_document_links,
 )
-from .llm_debug import fail_interrupted_traces
+from .llm_debug import fail_interrupted_traces, prune_traces
 from .maintenance import MaintenanceMiddleware, maintenance, web_process_lease
 from .mcp_server import MCP_ROUTE, mcp_lifespan
 from .models import (
@@ -295,6 +295,8 @@ async def _serving_lifespan(_app: FastAPI):
         target=_circular_schedule_loop, name="circular-sync-schedule", daemon=True
     )
     circular_schedule_thread.start()
+    _trace_prune_stop.clear()
+    threading.Thread(target=_trace_prune_loop, name="trace-prune", daemon=True).start()
     try:
         yield
     finally:
@@ -302,6 +304,7 @@ async def _serving_lifespan(_app: FastAPI):
         # not leave a scraper running against a database the next process owns.
         _ecodata_stop.set()
         _circular_schedule_stop.set()
+        _trace_prune_stop.set()
         if chat_runs.active():
             await run_in_threadpool(chat_runs.stop_all)
         ecodata_thread.join(timeout=5)
@@ -917,6 +920,9 @@ CIRCULAR_SCHEDULE_POLL_SECONDS = 60
 CIRCULAR_SCHEDULE_RETRY_SECONDS = 600
 
 _circular_schedule_stop = threading.Event()
+_trace_prune_stop = threading.Event()
+TRACE_PRUNE_FIRST_SECONDS = 60
+TRACE_PRUNE_SECONDS = 24 * 60 * 60
 
 
 def _start_scheduled_circular_sync() -> bool:
@@ -941,6 +947,19 @@ def _start_scheduled_circular_sync() -> bool:
 def _saved_schedule() -> Schedule:
     with AppSessionLocal() as app_db:
         return load_schedule(app_db)
+
+
+def _trace_prune_loop() -> None:
+    """Prune recorded AI requests a minute after starting, then once a day."""
+    wait = TRACE_PRUNE_FIRST_SECONDS
+    while not _trace_prune_stop.wait(wait):
+        wait = TRACE_PRUNE_SECONDS
+        try:
+            pruned = prune_traces()
+            if any(pruned.values()):
+                logging.info("Pruned AI request traces: %s", pruned)
+        except Exception:
+            logging.exception("AI request traces could not be pruned")
 
 
 def _circular_schedule_loop() -> None:

@@ -24,7 +24,7 @@ from sbpeye.models import (
 from sbpeye.api import debug as debug_api
 
 
-def _debug_database(tmp_path: Path, monkeypatch):
+def _debug_database(tmp_path: Path, monkeypatch, level: str = "full"):
     engine = create_engine(
         f"sqlite:///{tmp_path / 'debug.db'}",
         connect_args={"check_same_thread": False},
@@ -34,12 +34,12 @@ def _debug_database(tmp_path: Path, monkeypatch):
     DebugBase.metadata.create_all(engine)
     factory = sessionmaker(bind=engine)
     # Production splits these across three files; one factory here so a test can read
-    # the `llm_debug_enabled` setting and the traces it produced from the same place.
+    # the `llm_debug_level` setting and the traces it produced from the same place.
     monkeypatch.setattr(llm_debug, "AppSessionLocal", factory)
     monkeypatch.setattr(llm_debug, "DebugSessionLocal", factory)
     monkeypatch.setenv("LLM_DEBUG_ALLOWED", "true")
     db = factory()
-    db.add(Settings(key="llm_debug_enabled", value="true"))
+    db.add(Settings(key="llm_debug_level", value=level))
     db.commit()
     db.close()
     return factory
@@ -51,7 +51,7 @@ def test_trace_persists_ordered_events_and_active_snapshot(tmp_path, monkeypatch
     with llm_debug.trace_operation("circular.summary", "cli", target_id="c1"):
         llm_debug.emit_event("context", {"prompt": "complete evidence"})
         db = factory()
-        db.query(Settings).filter(Settings.key == "llm_debug_enabled").one().value = "false"
+        db.query(Settings).filter(Settings.key == "llm_debug_level").one().value = "off"
         db.commit()
         db.close()
         llm_debug.emit_event("normalized_result", {"summary": "done"})

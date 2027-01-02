@@ -10,7 +10,10 @@ from typing import Any
 import httpx
 import requests
 
+from openai import DefaultHttpxClient
+
 from ..env import resolve_env_value
+from ..llm_debug import note_http_attempt
 from .budget import InputTooLarge
 
 
@@ -314,6 +317,30 @@ def get_provider_api_key(provider: str | None) -> tuple[str, str | None]:
     )
 
 
+class ObservedHttpClient(DefaultHttpxClient):
+    """The SDK's own HTTP client, reporting each request it sends.
+
+    The SDK retries inside itself, so this is the only place a refused first try is seen.
+    """
+
+    def send(self, request: httpx.Request, **kwargs: Any) -> httpx.Response:
+        started = time.monotonic()
+        try:
+            response = super().send(request, **kwargs)
+        except Exception as exc:
+            note_http_attempt(started, error=exc)
+            raise
+        note_http_attempt(started, status=response.status_code, headers=response.headers)
+        return response
+
+    def __del__(self) -> None:
+        # As the SDK's default client does; one is made for every chat request.
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
 class OllamaCloudClient:
     """Minimal OpenAI-shaped adapter for Ollama's native cloud API."""
 
@@ -352,6 +379,7 @@ class OllamaCloudClient:
     def _request(self, method: str, path: str, **kwargs: Any) -> requests.Response:
         last_exc: Exception | None = None
         for attempt in range(self.max_retries + 1):
+            started = time.monotonic()
             try:
                 response = requests.request(
                     method,
@@ -361,9 +389,15 @@ class OllamaCloudClient:
                     **kwargs,
                 )
                 response.raise_for_status()
+                note_http_attempt(started, status=response.status_code)
                 return response
             except Exception as exc:
                 last_exc = exc
+                refused = getattr(exc, "response", None)
+                note_http_attempt(
+                    started, error=exc, status=getattr(refused, "status_code", None),
+                    headers=getattr(refused, "headers", None),
+                )
                 # Stop immediately on a 429 (rate exceeded) — retrying just walks
                 # further into the provider's rate limit.
                 if attempt >= self.max_retries or is_rate_limit_error(exc):

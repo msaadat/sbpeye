@@ -61,11 +61,29 @@ function formatDuration(trace: LlmTraceSummary) {
   return duration < 1000 ? `${duration} ms` : `${(duration / 1000).toFixed(1)} s`
 }
 
+function attempts(trace: LlmTraceSummary) {
+  const calls = `${trace.attempt_count} call${trace.attempt_count === 1 ? '' : 's'}`
+  // The provider's client retries by itself, so there can be more requests than calls.
+  return trace.http_request_count > trace.attempt_count
+    ? `${calls}, ${trace.http_request_count} HTTP requests`
+    : calls
+}
+
+function context(trace: LlmTraceSummary) {
+  return [
+    trace.level === 'full' ? 'Full recording' : 'Calls only',
+    trace.commit && `Commit ${trace.commit.slice(0, 7)}`,
+    trace.user_id && `User ${trace.user_id}`,
+    trace.message_id && `Message ${trace.message_id}`,
+    trace.process_id && `Process ${trace.process_id.split(':')[0]}`,
+  ].filter(Boolean).join(' · ')
+}
+
 function eventTone(kind: string) {
   if (kind.includes('error') || kind.includes('failed')) return 'is-error'
   if (kind === 'provider_request' || kind === 'tool_request') return 'is-request'
   if (kind === 'provider_response' || kind === 'tool_result') return 'is-response'
-  if (kind === 'retry' || kind === 'structured_mode_changed') return 'is-warn'
+  if (kind === 'retry' || kind === 'http_attempt' || kind === 'structured_mode_changed') return 'is-warn'
   return 'is-context'
 }
 
@@ -78,7 +96,7 @@ async function refresh(initial = false) {
   error.value = ''
   try {
     await refreshLlmDebugState()
-    if (!gate.value.effective) {
+    if (!gate.value.allowed) {
       traces.value = []
       detail.value = null
       return
@@ -224,7 +242,7 @@ onBeforeUnmount(() => {
     <PageHeader
       eyebrow="Diagnostics"
       title="LLM debug console"
-      description="Every request sent to a model, with its prompt, tool calls and response."
+      description="Every request sent to a model: its timing, tokens, tool calls and errors, and its text when recorded in full."
     >
       <Button :label="paused ? 'Resume' : 'Pause'" :icon="paused ? 'pi pi-play' : 'pi pi-pause'" severity="secondary" outlined @click="togglePause" />
       <Button label="Refresh" icon="pi pi-refresh" severity="secondary" outlined :loading="loading" @click="refresh(true)" />
@@ -235,19 +253,22 @@ onBeforeUnmount(() => {
       LLM tracing is disabled by the server. Set <code>LLM_DEBUG_ALLOWED=true</code> to permit it.
     </Message>
     <Message v-else-if="!gate.effective" severity="secondary" :closable="false">
-      LLM tracing is off. <RouterLink to="/settings">Enable it in Settings</RouterLink> to capture new requests and view saved traces.
+      Recording is off, so only saved traces are shown. <RouterLink to="/admin/settings?open=ai-log">Turn it on in Settings</RouterLink>.
+    </Message>
+    <Message v-else-if="gate.level === 'calls'" severity="secondary" :closable="false">
+      New traces hold no prompts or answers. <RouterLink to="/admin/settings?open=ai-log">Record them in full</RouterLink> to see what was said.
     </Message>
     <Message v-if="paused && gate.effective" severity="info" :closable="false">Inspector polling is paused. Capture continues on the server.</Message>
     <Message v-if="error" severity="error" :closable="false">{{ error }}</Message>
 
-    <template v-if="gate.effective">
+    <template v-if="gate.allowed">
       <div class="debug-filters glass-panel">
         <Select v-model="filters.status" :options="statusOptions" option-label="label" option-value="value" show-clear placeholder="Status" @change="applyFilters" />
         <Select v-model="filters.operation" :options="operationOptions" option-label="label" option-value="value" show-clear placeholder="Operation" @change="applyFilters" />
         <Select v-model="filters.origin" :options="originOptions" option-label="label" option-value="value" show-clear placeholder="Origin" @change="applyFilters" />
         <Select v-model="filters.provider" :options="providerOptions" option-label="label" option-value="value" show-clear placeholder="Provider" @change="applyFilters" />
         <Select v-model="filters.model" :options="modelOptions" option-label="label" option-value="value" show-clear placeholder="Model" @change="applyFilters" />
-        <InputText v-model="filters.correlation" placeholder="Exact trace, job, session, or target ID" @keyup.enter="applyFilters" />
+        <InputText v-model="filters.correlation" placeholder="Exact trace, job, session, message, user or target ID" @keyup.enter="applyFilters" />
         <Button label="Apply" icon="pi pi-filter" @click="applyFilters" />
       </div>
 
@@ -268,7 +289,7 @@ onBeforeUnmount(() => {
             </span>
             <span>{{ friendly(trace.origin) }} · {{ trace.provider || 'provider pending' }}</span>
             <span class="debug-muted">{{ trace.model || 'model pending' }}</span>
-            <span class="debug-row-meta">{{ formatDate(trace.started_at) }} · {{ formatDuration(trace) }} · {{ trace.attempt_count }} attempt(s)</span>
+            <span class="debug-row-meta">{{ formatDate(trace.started_at) }} · {{ formatDuration(trace) }} · {{ attempts(trace) }}</span>
             <span v-if="trace.target_id" class="debug-id">{{ trace.target_kind }}: {{ trace.target_id }}</span>
           </button>
           <div v-if="!traces.length && !loading" class="debug-empty">No traces match these filters.</div>
@@ -286,8 +307,10 @@ onBeforeUnmount(() => {
                 <span class="debug-status" :class="`is-${selected.status}`">{{ selected.status }}</span>
                 <h2>{{ friendly(selected.operation) }}</h2>
               </div>
-              <p>{{ selected.provider || '—' }} · {{ selected.model || '—' }} · {{ selected.attempt_count }} attempt(s) · {{ selected.total_tokens ?? '—' }} tokens</p>
+              <p>{{ selected.provider || '—' }} · {{ selected.model || '—' }} · {{ attempts(selected) }} · {{ selected.total_tokens ?? '—' }} tokens</p>
               <code>{{ selected.id }}</code>
+              <p v-if="selected.error_message">{{ selected.error_message }}</p>
+              <p class="debug-muted">{{ context(selected) }}</p>
             </div>
             <div class="button-row">
               <Button icon="pi pi-copy" label="Copy trace" size="small" severity="secondary" outlined @click="copyTrace" />

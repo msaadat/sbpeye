@@ -3965,6 +3965,7 @@ body.sbp-pane-resizing iframe {
   color: var(--sbp-muted);
   font-size: var(--sbp-fs-sm);
   margin-block: 0.35rem;
+  overflow-wrap: anywhere;
 }
 
 .debug-event-rail {

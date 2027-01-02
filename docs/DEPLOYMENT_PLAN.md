@@ -245,7 +245,7 @@ nothing may re-fetch (invariant 3.7), so it is copied to the server by hand
 | `EMBEDDING_PROVIDER` | Leave at `fastembed`. It must match the model the uploaded Chroma index was built with (`BAAI/bge-base-en-v1.5`) or search returns nonsense rather than an error |
 | `FASTEMBED_CACHE_PATH` | `/opt/models` — the weights baked into the image. Set in the `Dockerfile`; must stay in step with `EMBEDDING_MODEL` |
 | `SOURCE_COMMIT` | Set by Coolify, not by hand. The commit shown in the admin console header |
-| `LLM_DEBUG_ALLOWED` | `false` unless actively debugging — traces store full prompts, including other users' chat turns |
+| `LLM_DEBUG_ALLOWED` | `calls` — records timing, tokens, retries and errors, never prompts or answers. `true` also allows full recording, which stores other users' chat turns; `false` records nothing |
 
 **Only the first three rows are required.** Since per-user provider keys, the AI variables are
 optional: the admin signs in, sets their own provider under Settings, and presses **Use my

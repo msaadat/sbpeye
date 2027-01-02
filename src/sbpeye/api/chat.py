@@ -24,7 +24,7 @@ from ..chat_runs import ChatRun, Event, TurnStopped, chat_runs
 from ..chat_steps import STEP_SCHEMA_VERSION
 from ..database import AppSessionLocal, SessionLocal, get_app_db, get_db
 from ..identity_aliases import resolve_ids as resolve_identity_ids
-from ..llm_debug import emit_event, trace_operation
+from ..llm_debug import TraceHandle, emit_event, trace_operation
 from ..models import (
     ChatMessage,
     ChatSession,
@@ -33,6 +33,7 @@ from ..models import (
     User,
     WorkspaceCircular,
 )
+from ..trace_content import describe_failure
 from .serializers import (
     _chat_session_payload,
     _circular_summary,
@@ -496,6 +497,14 @@ def _message_verification(message: ChatMessage, user: User) -> dict:
     return {"verification": warnings} if warnings else {}
 
 
+def _log_failed_turn(exc: Exception, session_id: str, trace: TraceHandle | None) -> None:
+    """Keep the reason an answer failed. The reader is told only what they can act on."""
+    logging.error(
+        "Chat answer failed (session %s, trace %s): %s",
+        session_id, trace.trace_id if trace else "not recorded", describe_failure(exc),
+    )
+
+
 def _finish_answer(client, answer: str, db: Session) -> str:
     """What is done to an answer before it is saved: its citations' pages, and its charts."""
     try:
@@ -713,6 +722,8 @@ def chat_message(
         "chat_session_id": session_id,
         "target_kind": "chat_session",
         "target_id": session_id,
+        "user_id": user.id,
+        "user_message_id": user_msg.id,
         "metadata": {
             "user_message_id": user_msg.id,
             "selected_circular_ids": turn_circular_ids,
@@ -720,8 +731,9 @@ def chat_message(
             "workspace_id": workspace.id if workspace else None,
         },
     }
+    trace = None
     try:
-        with trace_operation("chat.turn", "web_chat", **trace_kwargs):
+        with trace_operation("chat.turn", "web_chat", **trace_kwargs) as trace:
             emit_event("context", {
                 "user_message": message,
                 "selected_circular_ids": turn_circular_ids,
@@ -762,6 +774,7 @@ def chat_message(
                 "chat_session_id": session_id,
             }, stage="chat.persist")
     except Exception as exc:
+        _log_failed_turn(exc, session_id, trace)
         response_text = friendly_chat_error(exc)
         assistant_msg = ChatMessage(
             id=str(uuid.uuid4()), session_id=session_id,
@@ -899,6 +912,7 @@ def chat_message_stream(
         # "Let me pull the circular…" is the best label a step has, but it is
         # assembled here from streamed tokens, so it is stitched on at the end.
         note_marks: list[tuple[int, str]] = []
+        trace = None
 
         def collected_steps() -> list[dict]:
             if client is None:
@@ -942,6 +956,7 @@ def chat_message_stream(
             with trace_operation(
                 "chat.turn", "web_chat", chat_session_id=session_id,
                 target_kind="chat_session", target_id=session_id,
+                user_id=user_id, user_message_id=user_message_id,
                 metadata={
                     "user_message_id": user_message_id,
                     "selected_circular_ids": turn_circular_ids,
@@ -949,7 +964,7 @@ def chat_message_stream(
                     "workspace_id": workspace_id,
                     "stream": True,
                 },
-            ):
+            ) as trace:
                 emit_event("context", {
                     "user_message": message,
                     "selected_circular_ids": turn_circular_ids,
@@ -1012,6 +1027,7 @@ def chat_message_stream(
         except TurnStopped:
             pass  # Saved below, with every other way a turn is stopped.
         except Exception as e:
+            _log_failed_turn(e, session_id, trace)
             stream_db.rollback()
             stream_app_db.rollback()
             # A stream that dies mid-answer used to discard everything the model had

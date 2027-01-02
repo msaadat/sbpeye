@@ -668,6 +668,16 @@ class LLMTrace(DebugBase):
     updated_at = Column(DateTime, nullable=False, default=datetime.utcnow, index=True)
     completed_at = Column(DateTime, nullable=True)
     duration_ms = Column(Integer, nullable=True)
+    # Added later, so all nullable: `llm_debug._ensure_trace_columns` adds them to a
+    # database that has none. NULL `level` is a trace from before there were levels, which
+    # holds whole prompts and answers, as `full` does.
+    level = Column(String, nullable=True)
+    commit_sha = Column(String, nullable=True)
+    process_id = Column(String, nullable=True)
+    user_id = Column(String, nullable=True)
+    user_message_id = Column(String, nullable=True)
+    message_id = Column(String, nullable=True)
+    http_request_count = Column(Integer, nullable=True)
 
 
 class LLMTraceEvent(DebugBase):
@@ -696,8 +706,8 @@ class LLMTraceEvent(DebugBase):
 class McpToolCall(DebugBase):
     """One MCP tool call, for the audit view (`docs/MCP_SERVER_PLAN.md` §5).
 
-    On ``DebugBase`` beside the LLM traces, so it shares their retention and never ships
-    with the corpus. Arguments are kept (query text included); file bytes never are.
+    On ``DebugBase`` beside the LLM traces, so it never ships with the corpus. An access
+    record, so `llm_debug.prune_traces` leaves it alone. Arguments are kept (query text included); file bytes never are.
     """
 
     __tablename__ = "mcp_tool_calls"

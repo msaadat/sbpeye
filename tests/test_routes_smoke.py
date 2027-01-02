@@ -6,6 +6,8 @@ split and the Phase 1c chat-session dedup can be proven behavior-preserving.
 
 import json
 from datetime import datetime
+
+import pytest
 from bs4 import BeautifulSoup
 import sbpeye.database as database_module
 import sbpeye.main as main_module
@@ -26,8 +28,9 @@ from sbpeye.models import (
     SyncStatus,
 )
 from sbpeye.scraper.circulars import circular_identity
+from sbpeye.trace_content import register_secret
 
-from conftest import FakeAIClient, make_circular, use_tmp_data_root
+from conftest import TEST_ADMIN_ID, FakeAIClient, make_circular, use_tmp_data_root
 
 
 def _seed_circular(db_factory, **overrides):
@@ -610,7 +613,7 @@ def test_chat_stream_records_one_complete_trace(client, monkeypatch):
     test_client, db_factory = client
     monkeypatch.setenv("LLM_DEBUG_ALLOWED", "true")
     db = db_factory()
-    db.add(Settings(key="llm_debug_enabled", value="true"))
+    db.add(Settings(key="llm_debug_level", value="full"))
     db.commit()
     db.close()
 
@@ -657,6 +660,10 @@ def test_chat_stream_records_one_complete_trace(client, monkeypatch):
         trace = traces[0]
         assert (trace.origin, trace.status) == ("web_chat", "succeeded")
         assert trace.chat_session_id == session_id
+        question, answer = db.query(ChatMessage).order_by(ChatMessage.created_at).all()
+        assert (trace.user_id, trace.user_message_id, trace.message_id) == (
+            TEST_ADMIN_ID, question.id, answer.id,
+        )
 
         kinds = [
             event.kind
@@ -673,6 +680,56 @@ def test_chat_stream_records_one_complete_trace(client, monkeypatch):
         ]
     finally:
         db.close()
+
+
+@pytest.mark.parametrize("path", ["/api/chat", "/api/chat/stream"])
+@pytest.mark.parametrize("recorded", [True, False])
+def test_a_failed_answer_is_logged_with_its_trace(client, monkeypatch, caplog, path, recorded):
+    """The reader is told something they can act on; the real reason must not be lost."""
+    test_client, db_factory = client
+    monkeypatch.setenv("LLM_DEBUG_ALLOWED", "true" if recorded else "false")
+    secret = "provider-key-0123456789"
+    register_secret(secret)
+
+    class FailingClient(FakeAIClient):
+        def chat(self, messages, db, **kwargs):
+            try:
+                raise OSError("name or service not known")
+            except OSError as cause:
+                raise RuntimeError(f"Connection error for {secret}") from cause
+
+        def stream_chat(self, messages, db, **kwargs):
+            yield "partial "
+            self.chat(messages, db)
+
+    monkeypatch.setattr(chat_routes, "get_ai_client_for_user", lambda user: FailingClient())
+    response = test_client.post(path, json={"message": "A private question"})
+    assert response.status_code == 200 and secret not in response.text
+
+    (record,) = [item for item in caplog.records if "Chat answer failed" in item.getMessage()]
+    logged = record.getMessage()
+    assert "RuntimeError: Connection error" in logged and "OSError: name or service" in logged
+    assert "tests/test_routes_smoke.py" in logged
+    assert secret not in logged and "A private question" not in logged
+    with db_factory() as db:
+        trace = db.query(LLMTrace).one_or_none()
+        assert (trace is not None) is recorded
+        assert (trace.id if recorded else "trace not recorded") in logged
+        if recorded:
+            assert (trace.status, trace.level) == ("failed", "calls")
+
+
+def test_recording_level_is_saved_on_its_own(client):
+    test_client, db_factory = client
+    saved = test_client.get("/api/settings").json()
+    assert saved["llm_debug_level"] == "calls"
+    assert test_client.post("/api/settings", json={"llm_debug_level": "loud"}).status_code == 400
+
+    saved = test_client.post("/api/settings", json={"llm_debug_level": "off"}).json()["settings"]
+    assert saved["llm_debug_level"] == "off"
+    # Saving the AI provider says nothing about recording, so it must not change it.
+    saved = test_client.post("/api/settings", json={"provider": "lmstudio"}).json()["settings"]
+    assert saved["llm_debug_level"] == "off"
 
 
 def test_chat_sessions_list_includes_default_workspace(client):

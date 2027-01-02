@@ -32,6 +32,8 @@ KEEP_ALIVE_SECONDS = 15.0
 class TurnStopped(Exception):
     """Raised inside a turn that has been stopped, where it would otherwise wait on."""
 
+    trace_status = "cancelled"  # The reader's choice, not a failure (`llm_debug`).
+
 
 def sse(event: str, payload: dict) -> str:
     return f"event: {event}\ndata: {json.dumps(payload)}\n\n"

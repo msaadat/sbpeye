@@ -75,6 +75,7 @@ from .intelligence.providers import (
     _status_code,
     classify_provider_state,
     encrypt_key_for_storage as encrypt_key_for_storage,
+    ObservedHttpClient,
     friendly_chat_error as friendly_chat_error,
     get_provider_api_key as get_provider_api_key,
     get_provider_definition as get_provider_definition,
@@ -90,7 +91,9 @@ from .llm_debug import (
     finish_trace,
     to_jsonable,
     trace_operation,
+    watch_http_attempts,
 )
+from .trace_content import register_secret
 
 load_app_env()
 
@@ -270,6 +273,7 @@ class AIClient(GenerationMixin, CorpusTools):
         if config is None:
             config = AIConfig.from_env()
         self.config = config
+        register_secret(config.api_key)
         self._client = self._create_client()
         # Negotiated lazily; capable providers start at strict schema, others at
         # json_object so weaker models avoid a guaranteed-to-fail first call.
@@ -336,6 +340,7 @@ class AIClient(GenerationMixin, CorpusTools):
             # Bound each request so a stuck connection cannot hang generation for
             # the SDK default (~10 min) and then retry. Matches OllamaCloudClient.
             "timeout": 120.0,
+            "http_client": ObservedHttpClient(),
         }
         if self.config.provider == "openrouter":
             kwargs["default_headers"] = {"X-Title": "SBPEye"}
@@ -535,6 +540,7 @@ class AIClient(GenerationMixin, CorpusTools):
         attempt_number: int | None,
         stage: str,
         started: float,
+        http_requests: int,
     ):
         content_parts: list[str] = []
         tool_calls: dict[int, dict[str, Any]] = {}
@@ -587,7 +593,7 @@ class AIClient(GenerationMixin, CorpusTools):
                 "tool_calls": [tool_calls[key] for key in sorted(tool_calls)],
                 "finish_reason": finish_reason, "usage": usage,
                 "stream": True, "first_token_ms": first_delta_ms,
-                "duration_ms": elapsed,
+                "duration_ms": elapsed, "http_requests": http_requests,
             }, stage=stage, attempt_id=attempt_id, attempt_number=attempt_number,
                elapsed_ms=elapsed, handle=handle)
             close_implicit_trace(handle, owns_trace, context_token)
@@ -595,7 +601,7 @@ class AIClient(GenerationMixin, CorpusTools):
             elapsed = round((time.monotonic() - started) * 1000)
             emit_event("provider_response", {
                 "content": "".join(content_parts), "stream": True,
-                "abandoned": True, "duration_ms": elapsed,
+                "abandoned": True, "duration_ms": elapsed, "http_requests": http_requests,
             }, stage=stage, attempt_id=attempt_id, attempt_number=attempt_number,
                elapsed_ms=elapsed, handle=handle)
             close_implicit_trace(handle, owns_trace, context_token, error=exc, cancelled=True)
@@ -603,7 +609,7 @@ class AIClient(GenerationMixin, CorpusTools):
         except BaseException as exc:
             elapsed = round((time.monotonic() - started) * 1000)
             emit_event("provider_error", {
-                **exception_payload(exc), "duration_ms": elapsed,
+                **exception_payload(exc), "duration_ms": elapsed, "http_requests": http_requests,
             }, stage=stage, attempt_id=attempt_id, attempt_number=attempt_number,
                elapsed_ms=elapsed, handle=handle)
             close_implicit_trace(handle, owns_trace, context_token, error=exc)
@@ -617,6 +623,9 @@ class AIClient(GenerationMixin, CorpusTools):
         **kwargs: Any,
     ) -> Any:
         """The sole text-generation provider boundary in SBPEye."""
+        if kwargs.get("stream") and self.config.provider in _STREAMED_USAGE_PROVIDERS:
+            # A streamed answer reports its token counts only when asked.
+            kwargs.setdefault("stream_options", {"include_usage": True})
         handle, owns_trace, context_token = ensure_implicit_trace(
             self.config.provider, str(kwargs.get("model") or "") or None
         )
@@ -629,11 +638,12 @@ class AIClient(GenerationMixin, CorpusTools):
         }, stage=stage, attempt_id=attempt_id, handle=handle)
         started = time.monotonic()
         try:
-            response = self._client.chat.completions.create(**kwargs)
+            with watch_http_attempts(stage, attempt_id) as http:
+                response = self._client.chat.completions.create(**kwargs)
         except BaseException as exc:
             elapsed = round((time.monotonic() - started) * 1000)
             emit_event("provider_error", {
-                **exception_payload(exc), "duration_ms": elapsed,
+                **exception_payload(exc), "duration_ms": elapsed, "http_requests": http["count"],
             }, stage=stage, attempt_id=attempt_id, attempt_number=attempt_number,
                elapsed_ms=elapsed, handle=handle)
             close_implicit_trace(handle, owns_trace, context_token, error=exc)
@@ -643,11 +653,13 @@ class AIClient(GenerationMixin, CorpusTools):
                 response, handle=handle, owns_trace=owns_trace,
                 context_token=context_token, attempt_id=attempt_id,
                 attempt_number=attempt_number, stage=stage, started=started,
+                http_requests=http["count"],
             )
         elapsed = round((time.monotonic() - started) * 1000)
         normalized = self._normalized_completion_response(response)
         normalized["duration_ms"] = elapsed
         normalized["stream"] = False
+        normalized["http_requests"] = http["count"]
         emit_event("provider_response", normalized, stage=stage,
                    attempt_id=attempt_id, attempt_number=attempt_number,
                    elapsed_ms=elapsed, handle=handle)
@@ -758,8 +770,6 @@ class AIClient(GenerationMixin, CorpusTools):
                 mode=mode,
             )
             try:
-                if self.config.provider in _STREAMED_USAGE_PROVIDERS:
-                    kwargs["stream_options"] = {"include_usage": True}
                 content = self._read_stream(self._create_traced_completion(
                     stage="completion", structured_mode=mode, stream=True, **kwargs
                 ))
@@ -1219,6 +1229,7 @@ class AIClient(GenerationMixin, CorpusTools):
         for tc in tool_call_dicts:
             self._check_stopped()
             emit_event("tool_request", {
+                "round": self._turn_round,
                 "tool_call_id": tc.get("id"),
                 "name": (tc.get("function") or {}).get("name"),
                 "raw_arguments": (tc.get("function") or {}).get("arguments"),
@@ -1252,11 +1263,13 @@ class AIClient(GenerationMixin, CorpusTools):
                     # actually handed, handles and all.
                     result = handles.to_handles(result)
                 emit_event("tool_result", {
+                    "round": self._turn_round,
                     "tool_call_id": tc.get("id"), "name": tc["function"]["name"],
                     "arguments": args, "result": result, "success": True,
                 }, stage="chat.tools", elapsed_ms=round((time.monotonic() - tool_started) * 1000))
             except Exception as exc:
                 emit_event("tool_result", {
+                    "round": self._turn_round,
                     "tool_call_id": tc.get("id"), "name": tc["function"]["name"],
                     "arguments": args, "success": False, "error": exception_payload(exc),
                 }, stage="chat.tools", elapsed_ms=round((time.monotonic() - tool_started) * 1000))
@@ -1465,10 +1478,29 @@ class AIClient(GenerationMixin, CorpusTools):
         with trace_operation(
             "chat.turn", "implicit", provider=self.config.provider,
             model=self.config.effective_chat_model,
-        ):
-            yield from self._stream_chat_impl(
+        ) as trace:
+            stream = self._stream_chat_impl(
                 messages, db, circulars_context, selected_circular_ids, earlier_steps
             )
+
+            if trace is None:
+                yield from stream
+                return
+            # A later tools marker reclassifies the preceding prose as a research
+            # note. Only the last segment becomes the saved answer.
+            first_text = first_answer = None
+            for chunk in stream:
+                if isinstance(chunk, dict) and chunk.get("phase") == "tools":
+                    first_answer = None
+                elif first_answer is None and isinstance(chunk, str) and chunk.strip():
+                    first_answer = round((time.monotonic() - trace.started_monotonic) * 1000)
+                    if first_text is None:
+                        first_text = first_answer
+                yield chunk
+            emit_event("chat_timing", {
+                "first_text_ms": first_text, "first_answer_ms": first_answer,
+                "tool_rounds": self._turn_round,
+            }, stage="chat.stream")
 
     def _check_stopped(self) -> None:
         if self.stop_requested is not None and self.stop_requested.is_set():

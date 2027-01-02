@@ -788,12 +788,11 @@ def _get_workspace_for_chat_session(
 def _settings_payload(
     config: AIConfig, embedding: EmbeddingConfig, app_db=None
 ) -> dict:
-    from ..llm_debug import debug_allowed, debug_setting_enabled
+    from ..llm_debug import OFF, debug_ceiling, saved_level, trace_level
 
     ai_secret = AIConfig.secret_state(config.provider)
     embedding_secret = EmbeddingConfig.secret_state(embedding.provider)
-    debug_is_allowed = debug_allowed()
-    debug_is_enabled = debug_setting_enabled(app_db)
+    ceiling, level = debug_ceiling(), saved_level(app_db)
     return {
         "provider": config.provider,
         "base_url": config.base_url,
@@ -818,9 +817,10 @@ def _settings_payload(
         "embedding_api_key_configured": embedding_secret["api_key_configured"],
         "embedding_api_key_env_var": embedding_secret["api_key_env_var"],
         "managed_env_file": str(managed_env_path().name),
-        "llm_debug_allowed": debug_is_allowed,
-        "llm_debug_enabled": debug_is_enabled,
-        "llm_debug_effective": debug_is_allowed and debug_is_enabled,
+        "llm_debug_allowed": ceiling != OFF,
+        "llm_debug_ceiling": ceiling,
+        "llm_debug_level": level,
+        "llm_debug_effective": trace_level(app_db) != OFF,
     }
 
 

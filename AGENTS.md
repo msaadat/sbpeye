@@ -63,6 +63,8 @@ SBPEye/
 │   ├── admin_console.py            # What the admin console shows: counts, lists and activity (reads only)
 │   ├── admin_maintenance.py        # Per-circular repair and AI batches, and what each circular needs
 │   ├── laws_jobs.py                # Laws sync (shared by the CLI and the console) and scanned pages of laws, as jobs
+│   ├── llm_debug.py                # Recording AI requests: traces, levels, HTTP attempts, pruning
+│   ├── trace_content.py            # What a trace may hold: key redaction, and the `calls` level
 │   ├── api_tokens.py               # Bearer tokens for /mcp and the file routes it links to
 │   ├── api/
 │   │   ├── __init__.py
@@ -95,6 +97,7 @@ SBPEye/
 - **OcrPage** (`ocr_pages`): one scanned page as a vision model read it, keyed by the file's sha256 and the page number; `text` (empty means the page has none), `model`, `created_at`. `Attachment` and `RegDocumentVersion` carry `ocr_state`, JSON `{"read": [pages], "blank": [pages]}`
 - **ApiToken** (`api_tokens`, app DB): bearer token for the MCP server — `token_hash` (SHA-256; the secret is shown once), `prefix`, `user_id`, `scopes`, `last_used_at`, `revoked_at` (revocation is a timestamp, never a delete)
 - **McpToolCall** (`mcp_tool_calls`, debug DB): one audited MCP tool call — token, session, tool, arguments, result size, `max_chars_used`, `truncated`, latency, error
+- **LLMTrace** / **LLMTraceEvent** (`llm_traces`, `llm_trace_events`, debug DB): one AI operation and its ordered events. `level` (calls/full), `commit_sha`, `process_id`, `user_id`, `user_message_id`, `message_id`, `http_request_count`
 - **ChatSession** (`chat_sessions`): `id` (UUID), `title`, `circular_ids` and `law_ids` (JSON, what is attached), `created_at`
 - **ChatMessage** (`chat_messages`): `id` (UUID), `session_id`, `role`, `content`, `circular_ids` and `law_ids` (JSON), `created_at`
 - **EcoRate** (`eco_rates`): one headline rate from SBP's homepage, latest value only: `key` (`kibor_6m_offer`), `value` or `value_text` ("Bids Rejected"), `unit`, `as_of` (null where SBP prints no date, as for the policy rate), `checked_at`
@@ -280,6 +283,18 @@ stored in `chat_messages.verification_json`, returned on the session payload and
 behind the same admin gate as research steps. **Only `_CHAT_VISIBLE_CHECKS` (main.py) reach the
 chat: supersession is turned off there** (stored and traced, not shown). Pinned by
 `tests/test_answer_checks.py`.
+
+## AI request traces (`llm_debug.py`, `trace_content.py`)
+
+Every model call goes through `_create_traced_completion` and is recorded in `sbpeye_debug.db`.
+The level is `llm_debug_level` in Settings, capped by `LLM_DEBUG_ALLOWED` (`true`/`calls`/`false`).
+`calls`, the default, is meant to stay on in production, so **it must never store what was said**:
+`reduce_event` names what it keeps of each kind of event, and a kind it does not know is withheld. A
+new `emit_event` kind needs a rule there. An exception that quotes an answer sets `trace_message`, and
+one that means a person stopped the work sets `trace_status = "cancelled"`. Keys are removed by value
+(`register_secret`), because a provider can repeat one in an error. The SDK retries inside itself, so
+`ObservedHttpClient` counts the requests. `prune_traces` reduces full traces to `calls` after 14 days
+and deletes them after 180; MCP audit rows are kept. Pinned by `tests/test_llm_debug_levels.py`.
 
 ## MCP server (`mcp_server.py`, `corpus_tools.py`)
 

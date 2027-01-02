@@ -19,16 +19,10 @@ async function refreshLlmDebugState() {
   return state.value
 }
 
-function setLlmDebugState(next: LlmDebugStatus) {
-  state.value = next
-  loaded.value = true
-}
-
 export function useLlmDebugState() {
   return {
     state: readonly(state),
     loaded: readonly(loaded),
     refreshLlmDebugState,
-    setLlmDebugState,
   }
 }

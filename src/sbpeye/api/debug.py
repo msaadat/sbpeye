@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 
 from ..database import get_app_db, get_debug_db
 from ..auth_routes import require_admin
-from ..llm_debug import debug_allowed, debug_setting_enabled
+from ..llm_debug import OFF, debug_allowed, debug_ceiling, delete_traces, saved_level, trace_level
 from ..models import LLMTrace, LLMTraceEvent
 
 # Admin on top of the existing `LLM_DEBUG_ALLOWED` gate, per the deployment plan (7.3).
@@ -33,7 +33,8 @@ def _parsed(value: str, fallback: Any) -> Any:
 
 
 def _iso(value):
-    return value.isoformat() if value else None
+    # Stored in UTC without saying so; a browser takes such a time as its own.
+    return f"{value.isoformat()}Z" if value else None
 
 
 def _summary(row: LLMTrace) -> dict[str, Any]:
@@ -49,13 +50,15 @@ def _summary(row: LLMTrace) -> dict[str, Any]:
         "error_type": row.error_type, "error_message": row.error_message,
         "started_at": _iso(row.started_at), "updated_at": _iso(row.updated_at),
         "completed_at": _iso(row.completed_at), "duration_ms": row.duration_ms,
+        "level": row.level or "full", "commit": row.commit_sha, "process_id": row.process_id,
+        "user_id": row.user_id, "user_message_id": row.user_message_id,
+        "message_id": row.message_id, "http_request_count": row.http_request_count or 0,
     }
 
 
-def require_debug_enabled(app_db: Session = Depends(get_app_db)) -> None:
-    # The application database, not the corpus: `llm_debug_enabled` is a setting, and
-    # settings moved out of `sbpeye.db` when runtime state was split off.
-    if not debug_allowed() or not debug_setting_enabled(app_db):
+def require_debug_allowed() -> None:
+    """Saved traces stay readable with recording off; only the deployment can hide them."""
+    if not debug_allowed():
         raise HTTPException(status_code=404, detail="Not found")
 
 
@@ -65,12 +68,13 @@ def status(
     debug_db: Session = Depends(get_debug_db),
 ):
     allowed = debug_allowed()
-    enabled = debug_setting_enabled(app_db)
-    effective = allowed and enabled
+    # `level` is what is recorded now; `enabled` is whether Settings asks for any recording.
+    level = trace_level(app_db)
     payload: dict[str, Any] = {
-        "allowed": allowed, "enabled": enabled, "effective": effective,
+        "allowed": allowed, "ceiling": debug_ceiling(), "level": level,
+        "enabled": saved_level(app_db) != OFF, "effective": level != OFF,
     }
-    if effective:
+    if allowed:
         count, size = debug_db.query(
             func.count(LLMTrace.id), func.coalesce(func.sum(LLMTrace.payload_bytes), 0)
         ).one()
@@ -78,7 +82,7 @@ def status(
     return payload
 
 
-@router.get("/traces", dependencies=[Depends(require_debug_enabled)])
+@router.get("/traces", dependencies=[Depends(require_debug_allowed)])
 def list_traces(
     status: str | None = None,
     operation: str | None = None,
@@ -102,6 +106,8 @@ def list_traces(
         query = query.filter(or_(
             LLMTrace.id == correlation, LLMTrace.job_id == correlation,
             LLMTrace.chat_session_id == correlation, LLMTrace.target_id == correlation,
+            LLMTrace.user_id == correlation, LLMTrace.user_message_id == correlation,
+            LLMTrace.message_id == correlation,
         ))
     total = query.count()
     rows = query.order_by(LLMTrace.started_at.desc(), LLMTrace.id.desc()).offset(
@@ -127,7 +133,7 @@ def list_traces(
     }
 
 
-@router.get("/traces/{trace_id}", dependencies=[Depends(require_debug_enabled)])
+@router.get("/traces/{trace_id}", dependencies=[Depends(require_debug_allowed)])
 def trace_detail(
     trace_id: str,
     after_sequence: int = Query(0, ge=0),
@@ -157,7 +163,7 @@ def trace_detail(
     }
 
 
-@router.delete("/traces/{trace_id}", dependencies=[Depends(require_debug_enabled)])
+@router.delete("/traces/{trace_id}", dependencies=[Depends(require_debug_allowed)])
 def delete_trace(trace_id: str, db: Session = Depends(get_debug_db)):
     trace = db.query(LLMTrace).filter(LLMTrace.id == trace_id).first()
     if not trace:
@@ -172,21 +178,8 @@ def delete_trace(trace_id: str, db: Session = Depends(get_debug_db)):
     return {"deleted": 1}
 
 
-@router.delete("/traces", dependencies=[Depends(require_debug_enabled)])
+@router.delete("/traces", dependencies=[Depends(require_debug_allowed)])
 def delete_all_traces(db: Session = Depends(get_debug_db)):
-    running_ids = [row[0] for row in db.query(LLMTrace.id).filter(
-        LLMTrace.status == "running"
-    ).all()]
-    completed_ids = [row[0] for row in db.query(LLMTrace.id).filter(
-        LLMTrace.status != "running"
-    ).all()]
-    if completed_ids:
-        db.query(LLMTraceEvent).filter(LLMTraceEvent.trace_id.in_(completed_ids)).delete(
-            synchronize_session=False
-        )
-        db.query(LLMTrace).filter(LLMTrace.id.in_(completed_ids)).delete(
-            synchronize_session=False
-        )
-    db.commit()
-    return {"deleted": len(completed_ids), "skipped_running": len(running_ids)}
-
+    deleted = delete_traces(db, LLMTrace.status != "running")
+    running = db.query(LLMTrace).filter(LLMTrace.status == "running").count()
+    return {"deleted": deleted, "skipped_running": running}

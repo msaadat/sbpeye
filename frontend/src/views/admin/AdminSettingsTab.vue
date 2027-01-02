@@ -79,6 +79,12 @@ const providerText = computed(() => (settings.value ? `${settings.value.provider
 
 const { maintenance, refresh } = useAdminJobs()
 /** The rest of the console opens again as soon as the tool is done, not at the next poll. */
+function aiLogSummary(saved: SettingsPayload): string {
+  if (!saved.llm_debug_effective) return 'Off'
+  return saved.llm_debug_level === 'full' && saved.llm_debug_ceiling === 'full'
+    ? 'Full prompts and answers' : 'Calls only'
+}
+
 function onMaintenance(active: boolean): void {
   if (active !== maintenance.value) void refresh()
 }
@@ -214,7 +220,7 @@ onMounted(async () => {
             <div v-if="opened.has('storage')" class="inside"><AdminStoragePanel /></div>
           </details>
           <details id="setting-ai-log" class="setting" :open="startsOpen('ai-log')" @toggle="onToggle('ai-log', $event)">
-            <summary><strong>AI request log</strong><span>{{ settings ? (settings.llm_debug_enabled ? 'On' : 'Off') : '' }}</span></summary>
+            <summary><strong>AI request log</strong><span>{{ settings ? aiLogSummary(settings) : '' }}</span></summary>
             <div v-if="opened.has('ai-log')" class="inside"><AdminTracingPanel @changed="settings = $event" /></div>
           </details>
           <details id="setting-old-ids" class="setting" :open="startsOpen('old-ids')" @toggle="onToggle('old-ids', $event)">

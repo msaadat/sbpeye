@@ -2015,6 +2015,8 @@ class CorpusTools:
         inventory package's import path when the tool is never called.
         """
         from ..database import collection, embedding_backend, embedding_config
+        import time
+        from ..llm_debug import emit_event
         from ..inventory.llm import AIClientAdapter
         from ..inventory.schemas import (
             InventoryError,
@@ -2071,6 +2073,7 @@ class CorpusTools:
         except InventoryError as exc:
             return json.dumps({"error": f"[{exc.code}] {exc}"})
 
+        started = time.monotonic()
         # Roughly four characters per token, matching `_estimate_tokens` elsewhere. A
         # quarter of the window is the same share `search_selected_documents` takes.
         budget = max(1, self.config.max_context_tokens // 4) * 4
@@ -2140,4 +2143,11 @@ class CorpusTools:
                 "were not included. Tell the user the list was cut short and how many "
                 "were left out."
             )
-        return json.dumps(payload)
+        assembled = time.monotonic()
+        result_json = json.dumps(payload)
+        emit_event("inventory_output", {
+            "assembly_ms": round((assembled - started) * 1000, 3),
+            "serialization_ms": round((time.monotonic() - assembled) * 1000, 3),
+            "returned_count": len(results), "omitted_count": dropped,
+        }, stage="inventory.output")
+        return result_json

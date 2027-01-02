@@ -75,7 +75,7 @@ second.
 ```
 
 It reads `sbpeye_debug.db` — the trace recorder's own file, written whenever
-`llm_debug_enabled` is true — and touches neither the corpus nor a provider. `--section`
+AI requests are recorded in full — and touches neither the corpus nor a provider. `--section`
 narrows to `peak`, `fields`, `waste`, `cache`, `simulate` or `turn`; `--session` and
 `--trace` dump one turn in full.
 

@@ -558,14 +558,21 @@ export interface SettingsPayload {
   clear_embedding_api_key?: boolean
   managed_env_file?: string
   llm_debug_allowed?: boolean
-  llm_debug_enabled?: boolean
+  /** The most this deployment may record, from `LLM_DEBUG_ALLOWED`. */
+  llm_debug_ceiling?: LlmDebugLevel
+  llm_debug_level?: LlmDebugLevel
   llm_debug_effective?: boolean
 }
+
+/** `calls` records timing, tokens, status and retries; `full` adds prompts and answers. */
+export type LlmDebugLevel = 'off' | 'calls' | 'full'
 
 export interface LlmDebugStatus {
   allowed: boolean
   enabled: boolean
   effective: boolean
+  /** What is recorded now: the saved level, within what the deployment allows. */
+  level?: LlmDebugLevel
   trace_count?: number
   payload_bytes?: number
 }
@@ -595,6 +602,13 @@ export interface LlmTraceSummary {
   updated_at: string
   completed_at?: string | null
   duration_ms?: number | null
+  level: LlmDebugLevel
+  commit?: string | null
+  process_id?: string | null
+  user_id?: string | null
+  user_message_id?: string | null
+  message_id?: string | null
+  http_request_count: number
 }
 
 export interface LlmTraceEvent {

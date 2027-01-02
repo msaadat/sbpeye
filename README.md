@@ -144,17 +144,24 @@ Environment variables:
 
 ### LLM debug console
 
-The Settings page can opt in to persistent LLM tracing. When enabled, `/debug`
-shows complete provider-facing text-generation requests, reconstructed responses,
-retries, tool activity, parsing, and persistence events. Traces are stored in
-`sbpeye.db`, may contain full prompts/chat context and tracebacks, and are retained
-until manually deleted from the console; there is no automatic pruning.
+Every AI request is recorded in `sbpeye_debug.db` and shown at `/debug` (admins only). Admin →
+Settings → AI request log sets how much:
 
-`LLM_DEBUG_ALLOWED` is the operator gate and defaults to `true`. Set it to `false`
-to disable new trace capture, hide the console navigation, and make trace-data APIs
-return 404 regardless of the saved Settings preference. Operations already being
-captured finish their traces. On startup, traces left running by a process restart
-are marked failed as interrupted.
+- **Calls only** (the default): model, timing, tokens, tool names, retries and errors. No prompts
+  or answers, though an error message can quote a few words of either.
+- **Full prompts and answers**: everything sent and received, including other users' chats.
+- **Off**: nothing. Traces already saved stay readable.
+
+Known API keys are removed from everything recorded. Each trace also names the commit, process,
+user and chat message it belongs to. A failed chat answer is written to the server log with its
+trace ID, at every level.
+
+`LLM_DEBUG_ALLOWED` is the operator's limit: `true` (the default) allows any level, `calls` never
+records prompts or answers whatever Settings says, and `false` records nothing and hides the console.
+
+Prompts and answers are removed after `LLM_DEBUG_PAYLOAD_DAYS` (14) and whole traces after
+`LLM_DEBUG_TRACE_DAYS` (180); 0 keeps them for good. The server prunes once a day. Traces left
+running by a process that has gone are marked failed when the server starts.
 
 ## CLI Usage
 

@@ -20,7 +20,7 @@ from ..auth_routes import require_admin
 from ..database import get_app_db, get_db
 from ..embeddings import EmbeddingConfig, create_embedding_backend
 from ..intelligence.providers import normalize_ocr_reasoning
-from ..llm_debug import trace_operation
+from ..llm_debug import LEVEL_SETTING, LEVELS, trace_operation
 from ..models import upsert_settings
 from .serializers import _save_ai_secret, _save_embedding_secret, _settings_payload
 
@@ -95,6 +95,10 @@ def adopt_my_provider(request: Request, db: Session = Depends(get_app_db)):
 
 @router.post("/api/settings", dependencies=[Depends(require_admin)])
 def save_settings(data: dict = Body(...), db: Session = Depends(get_app_db)):
+    if "llm_debug_level" in data and data["llm_debug_level"] not in LEVELS:
+        return JSONResponse(
+            {"error": f"The recording level must be one of: {', '.join(LEVELS)}."}, status_code=400
+        )
     provider = normalize_provider(data.get("provider", data.get("ai_provider", "lmstudio")))
     provider_definition = get_provider_definition(provider)
     saved = AIConfig.from_db(db) or AIConfig.from_env()
@@ -130,12 +134,8 @@ def save_settings(data: dict = Body(...), db: Session = Depends(get_app_db)):
         api_key="",
     )
     embedding.save_to_db(db)
-    if "llm_debug_enabled" in data:
-        upsert_settings(db, {
-            "llm_debug_enabled": (
-                "true" if bool(data.get("llm_debug_enabled")) else "false"
-            )
-        })
+    if "llm_debug_level" in data:
+        upsert_settings(db, {LEVEL_SETTING: data["llm_debug_level"]})
     _save_embedding_secret(
         api_key=data.get("embedding_api_key"),
         clear_secret=bool(data.get("clear_embedding_api_key")),
